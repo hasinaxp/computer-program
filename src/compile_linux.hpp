@@ -68,6 +68,7 @@ struct codegen_t
     list_t<int>     inl_start;           // inlined bodies: code range ...
     list_t<int>     inl_end;
     list_t<int>     inl_func;            // ... and which function (innermost first)
+    bool *          regcall;             // optimized: functions taking arguments in registers
 };
 
 static void b1(codegen_t & cg, uint8_t v) { push(cg.code, v); }

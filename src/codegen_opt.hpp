@@ -41,6 +41,11 @@
 //      the internal calling convention, and no caller-saved register is live.
 //    - r11 is never allocated: it is the scratch for spilling and copies.
 //
+//  Calls: a function of at most 6 argument words whose address is never
+//  taken takes its arguments in rdi rsi rdx rcx r8 r9 (left to right, floats
+//  as raw bits). everything else - and every -O0 build - keeps the pushed
+//  convention, which is what _start, the trampolines and indirect calls use.
+//
 //  Frame: scalar 8-byte locals and parameters whose address never escapes
 //  (only ever loaded / stored / zeroed directly) live in registers that every
 //  function preserves: rbx, r12..r15 for integers and pointers, xmm8..xmm15
@@ -302,6 +307,8 @@ static bool is_pool(int r) { return r >= 0 && r != RBX && r != RSP && r != RBP &
 #define XMM_SAVED_FIRST 8
 #define XREG(n) (16 + (n))  // how a promoted float local's register is recorded
 
+static const int g_arg_regs[6] = { RDI, RSI, RDX, RCX, R8, R9 };
+
 struct frame_plan_t
 {
     int    nslots;
@@ -312,6 +319,7 @@ struct frame_plan_t
     int *  cell_reg;    // per field of a split slot: register or -1 (memory)
     int    nparams;
     int *  param_reg;   // per parameter word: promoted register or -1
+    int *  param_home;  // register arguments not promoted: their frame slot (0: none)
 };
 
 struct opt_t
@@ -319,6 +327,7 @@ struct opt_t
     codegen_t *     cg;
     ir_func_t *     fn;
     frame_plan_t *  plan;
+    bool            regcall;     // this function takes its arguments in registers
     int             at;          // index of the instruction being generated
     list_t<vval_t>  stack;
     bool            dead;        // after an unconditional jump / return
@@ -870,6 +879,13 @@ static frame_plan_t plan_frame(opt_t & o)
     for (int i = 0; i < o.nxsaved; i++) { at += 8; o.xsave_off[i] = -at; }
     o.abi_save_off = 0;
     if (calls_c) { at += 64; o.abi_save_off = -at; }
+    p.param_home = allocate<int>(g_arena, p.nparams + 1);
+    for (int w = 0; w < p.nparams && o.regcall; w++)  // arguments that arrive in
+        if (used[ncells + w] && p.param_reg[w] < 0)   // registers but stay in memory
+        {
+            at += 8;
+            p.param_home[w] = -at;
+        }
     for (int sl = 0; sl < p.nslots; sl++)
     {
         int cells = p.sra[sl] ? fn->slots[sl].size / 8 : 1;
@@ -1520,6 +1536,99 @@ static void gen_zero_sra(opt_t & o, int n)
 
 static void compute_label_depths(opt_t & o, int * depth_of) { ir_label_depths(o.cg->ir, o.fn, depth_of); }
 
+// a call to a function taking its arguments in registers. the top ins.b
+// stack entries are the arguments, left to right.
+static void gen_regcall(opt_t & o, ir_ins_t & ins)
+{
+    codegen_t & cg = *o.cg;
+    int n = (int)ins.b;
+    int base = o.stack.count - n;
+    for (int i = 0; i < base; i++) spill_entry(o, i); // these must survive the call
+
+    // an address expression reading an argument register (which the moves
+    // below may overwrite) becomes one plain register first; others are
+    // lea'd straight into place
+    uint32_t targets = 0;
+    for (int i = 0; i < n; i++) targets |= reg_bit(g_arg_regs[i]);
+    for (int i = 0; i < n; i++)
+    {
+        vval_t & v = o.stack[base + i];
+        bool reads_target = v.kind == V_REG && !is_plain(v) && ((reg_bit(v.base) | reg_bit(v.idx)) & targets);
+        if (v.kind == V_CMP || reads_target) to_reg(o, o.stack[base + i], 0);
+    }
+    bool spilled = false;
+    for (int i = 0; i < n; i++) if (o.stack[base + i].kind == V_SPILL) spilled = true;
+
+    if (spilled) // some argument is on the machine stack: push the rest, pop all into place
+    {
+        spill_all(o);
+        for (int i = n - 1; i >= 0; i--) x_pop(cg, g_arg_regs[i]);
+    }
+    else
+    {
+        // register to register moves as a parallel move (a cycle is broken
+        // through r11), then everything that reads no argument register
+        int src[6];
+        bool pending[6];
+        for (int i = 0; i < n; i++)
+        {
+            vval_t & v = o.stack[base + i];
+            src[i] = is_plain(v) ? v.base : -1;
+            pending[i] = src[i] >= 0 && src[i] != g_arg_regs[i];
+        }
+        for (;;)
+        {
+            bool any = false, progress = false;
+            for (int i = 0; i < n; i++)
+            {
+                if (!pending[i]) continue;
+                any = true;
+                bool blocked = false;
+                for (int j = 0; j < n; j++)
+                    if (j != i && pending[j] && src[j] == g_arg_regs[i]) blocked = true;
+                if (blocked) continue;
+                o_mov_rr(cg, g_arg_regs[i], src[i]);
+                pending[i] = false;
+                progress = true;
+            }
+            if (!any) break;
+            if (progress) continue;
+            for (int i = 0; i < n; i++) // a cycle: park one destination's value in r11
+            {
+                if (!pending[i]) continue;
+                int d = g_arg_regs[i];
+                o_mov_rr(cg, R11, d);
+                for (int j = 0; j < n; j++) if (pending[j] && src[j] == d) src[j] = R11;
+                break;
+            }
+        }
+        for (int i = 0; i < n; i++)
+            if (src[i] < 0) move_to(o, o.stack[base + i], g_arg_regs[i]);
+    }
+    o.stack.count = base;
+    b1(cg, OP_CALL_REL32);
+    add_fixup(cg, fixup_t::FUNC_REL32, ins.a);
+    b4(cg, 0);
+    vpush(o, v_reg(RAX));
+}
+
+// which functions take their arguments in registers: those that are only
+// ever called directly (their address never taken), with at most 6 words
+static void plan_calls(codegen_t & cg)
+{
+    ir_t * ir = cg.ir;
+    cg.regcall = allocate<bool>(g_arena, ir->funcs.count + 1);
+    for (int f = 0; f < ir->funcs.count; f++) cg.regcall[f] = ir->funcs[f]->arg_words <= 6;
+    int entry[4] = { ir->main_index, ir->init_index, ir->runtime_init_index, ir->crash_index };
+    for (int k = 0; k < 4; k++) if (entry[k] >= 0) cg.regcall[entry[k]] = false;
+    for (int f = 0; f < ir->funcs.count; f++)
+    {
+        ir_func_t * fn = ir->funcs[f];
+        for (int i = 0; i < fn->code.count; i++)
+            if (fn->code[i].op == IR_PUSH_FUNC) cg.regcall[fn->code[i].a] = false;
+    }
+}
+
 // is `label` among the labels directly after instruction i?
 static bool falls_into(opt_t & o, int i, int label)
 {
@@ -1591,6 +1700,11 @@ static void gen_ins_opt(opt_t & o, int i)
             {
                 int s = find_slot(fn, off);
                 off = plan.new_offset[s] + (off - fn->slots[s].offset);
+            }
+            else if (o.regcall)
+            {
+                int w = (int)(off - 16) / 8;
+                off = plan.param_home[w] + (off - (16 + 8 * w));
             }
             vpush(o, v_reg(RBP, off));
             break;
@@ -1861,6 +1975,7 @@ static void gen_ins_opt(opt_t & o, int i)
 
         case IR_CALL:
         {
+            if (cg.regcall[ins.a]) { gen_regcall(o, ins); break; }
             spill_all(o);
             b1(cg, OP_CALL_REL32);
             add_fixup(cg, fixup_t::FUNC_REL32, ins.a);
@@ -1918,9 +2033,11 @@ static void gen_func_code_opt(codegen_t & cg, int index)
     cg.func_offsets[index] = cg.code.count;
     for (int i = 0; i < cg.ir->label_count; i++) cg.label_offsets[i] = -1;
 
+    if (!cg.regcall) plan_calls(cg);
     opt_t o = {};
     o.cg = &cg;
     o.fn = fn;
+    o.regcall = cg.regcall[index];
     o.label_depth = (int *)malloc(((size_t)cg.ir->label_count + 1) * sizeof(int));
     for (int i = 0; i < cg.ir->label_count; i++) o.label_depth[i] = -1;
     o.label_depth_pre = (int *)malloc(((size_t)cg.ir->label_count + 1) * sizeof(int));
@@ -1940,8 +2057,15 @@ static void gen_func_code_opt(codegen_t & cg, int index)
     for (int w = 0; w < plan.nparams; w++)
     {
         int r = plan.param_reg[w];
-        if (r >= 16)     o_sse_rm(cg, PFX_F2, OP2_MOVSD_LOAD, r - 16, M(RBP, 16 + 8 * w));
-        else if (r >= 0) o_load(cg, 8, r, M(RBP, 16 + 8 * w));
+        if (o.regcall) // word w is argument nparams-1-w, in its register
+        {
+            int in = g_arg_regs[plan.nparams - 1 - w];
+            if (r >= 16)     o_movq_xr(cg, r - 16, in);
+            else if (r >= 0) o_mov_rr(cg, r, in);
+            else if (plan.param_home[w]) o_store(cg, 8, in, M(RBP, plan.param_home[w]));
+        }
+        else if (r >= 16) o_sse_rm(cg, PFX_F2, OP2_MOVSD_LOAD, r - 16, M(RBP, 16 + 8 * w));
+        else if (r >= 0)  o_load(cg, 8, r, M(RBP, 16 + 8 * w));
     }
 
     for (int i = 0; i < fn->code.count; i++)

@@ -48,7 +48,7 @@ Optimized builds (the default) against gcc on equivalent C programs
 | mandel    | float arithmetic               | 0.221s  | 0.394s  | 0.178s  | 0.179s  |
 | vec       | small structs by value, operators | 0.022s | 0.124s | 0.016s  | 0.018s  |
 | strings   | f-strings, alloc / free        | 0.166s  | 0.126s  | 0.123s  | 0.130s  |
-| fib       | call overhead                  | 0.208s  | 0.161s  | 0.159s  | 0.086s  |
+| fib       | call overhead                  | 0.193s  | 0.161s  | 0.159s  | 0.086s  |
 
 Peak memory is lower than C across the board (about 200 KB against about
 1.3 MB for the non-allocating ones), since there is no libc to load.
@@ -462,8 +462,8 @@ time, and f-strings work identically on both targets.
   price of optional semicolons) - wrap multi-line expressions in parens.
 - `enum` members are plain int constants; switches over them are not
   exhaustiveness-checked.
-- Arguments are passed on the stack (simple, but calls cost more than in C:
-  see `fib` above). There is no auto-vectorization.
+- Directly called functions take up to 6 arguments in registers; calls through
+  function values (and `-O0` builds) push them. There is no auto-vectorization.
 - Threads, sockets, crash traces and the dynamic loader are Linux-only; on
   Windows `spawn` reports failure and `argc()`/`arg()` are unavailable
   (time, files, print and everything else work there).
