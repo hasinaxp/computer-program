@@ -308,12 +308,66 @@ void __sb_add(__sb_t & b, int v)
     else __sb_add(b, (uint)v)
 }
 
+// the integer value of a float of at least 2^63, exactly (a little bignum:
+// the 53 bit mantissa shifted left by the exponent, then 9 digits at a time)
+void __sb_bigfloat(__sb_t & b, float f)
+{
+    float tmp = f
+    let bits = *(uint *)&tmp
+    let e = (int)((bits >> 52u) & 2047u) - 1075
+    uint limb[40]                   // little endian, 32 bits each
+    let n = 2
+    limb[0] = bits & 4294967295u
+    limb[1] = ((bits >> 32u) & 1048575u) | 1048576u   // + the implicit 1 bit
+    for (let k = 0; k < e; k++)
+    {
+        let carry = 0u
+        for (let i = 0; i < n; i++)
+        {
+            let v = (limb[i] << 1u) | carry
+            limb[i] = v & 4294967295u
+            carry = v >> 32u
+        }
+        if (carry != 0u) { limb[n] = carry; n++ }
+    }
+    char digits[320]
+    let nd = 0
+    while (n > 0)
+    {
+        let rem = 0u
+        for (let i = n - 1; i >= 0; i--)
+        {
+            let cur = (rem << 32u) | limb[i]
+            limb[i] = cur / 1000000000u
+            rem = cur % 1000000000u
+        }
+        while (n > 0 && limb[n - 1] == 0u) n--
+        for (let k = 0; k < 9; k++)  // a full 9 digits, except the leading group
+        {
+            digits[nd] = (char)('0' + rem % 10u)
+            rem = rem / 10u
+            nd++
+            if (n == 0 && rem == 0u) break
+        }
+    }
+    while (nd > 0) { nd--; __sb_char(b, digits[nd]) }
+}
+
 // a float with prec decimal places
 void __sb_float(__sb_t & b, float f, int prec)
 {
     if (f != f) { __sb_put(b, "nan", 3); return }
     let neg = f < 0.0
     if (neg) f = -f
+    if (f >= 9223372036854775808.0)  // beyond int: inf, or an integer valued float
+    {
+        if (neg) __sb_char(b, '-')
+        if (f > 1.7976931348623157e308) { __sb_put(b, "inf", 3); return }
+        __sb_bigfloat(b, f)
+        if (prec > 0) __sb_char(b, '.')
+        for (let z = 0; z < prec; z++) __sb_char(b, '0')
+        return
+    }
 
     let scale = 1
     for (let i = 0; i < prec; i++) scale *= 10

@@ -346,7 +346,9 @@ allocated with `alloc`, which the caller may `free`.
 
 How a hole becomes text:
 - A hole of a built-in type (`int uint float bool char char*`) is formatted
-  exactly like `to_str` of it.
+  exactly like `to_str` of it. Floats print with 6 decimals (or the spec's
+  precision), like C's `%f`, including exact digits beyond the `int` range.
+  `nan`, `inf` and `-inf` print as those words.
 - `{x:spec}` is formatted like `format(x, spec)`. The supported specs are
   listed in the README.
 - Any other type goes through overload resolution on `to_str(T)` (or
@@ -430,9 +432,13 @@ innermost switch). Using them outside one is an error.
   - `break` and `continue` run the defers registered inside the loop (or
     switch) being left;
   - `return` runs **every** pending defer in the function, innermost first.
-- Only defers whose `defer` statement was actually reached at runtime are
-  meant to run. The current implementation re-emits the deferred code at each
-  exit point, based on the source position: see Q5.
+- **A defer directly in a `switch` case body belongs to that case body.** It
+  runs when control leaves the body: at `break`, at `return`, or when falling
+  through into the next case. Case bodies still share the switch's scope for
+  *variables*.
+- Only defers whose `defer` statement was actually reached at runtime run.
+  The deferred code is re-emitted at each exit point of the region it was
+  registered in, after the statement in source order.
 - Inside a defer body these are errors: `defer`, `return`, and
   `break`/`continue` that would leave the defer body.
 
@@ -607,10 +613,21 @@ but these rules hold at every boundary.
 
 ### 11.1 Internal calling convention
 
-- Arguments are pushed **left to right**, one 8-byte slot each. The **caller
-  pops them** after the call.
-- In the callee, parameter `i` of `N` total slots is at
-  `[rbp + 16 + 8*(N-1-i)]`. The last argument is at `[rbp+16]`.
+- **Pushed convention** (every call in `-O0`; in the optimized build, every
+  call to a function whose address is taken, or that has more than 6
+  argument words, or that is `main`, `__global_init` or a runtime hook):
+  - Arguments are pushed **left to right**, one 8-byte slot each. The
+    **caller pops them** after the call.
+  - In the callee, parameter `i` of `N` total slots is at
+    `[rbp + 16 + 8*(N-1-i)]`. The last argument is at `[rbp+16]`.
+  - This is the convention `_start`, the crash trampoline, the thread child,
+    `CALL_PTR` and function values use, so a function reachable through any
+    of them must take it.
+- **Register convention** (optimized build, every other function): argument
+  word `i` (left to right, sret last as usual) is in `rdi, rsi, rdx, rcx, r8,
+  r9`, nothing is pushed, and floats travel as raw bits. The callee moves
+  them into its register locals, or into frame slots if a parameter's
+  address escapes.
 - Floats travel as raw bits in integer slots and in `rax`. No xmm registers
   cross a call.
 - Return value in `rax`. A `void` function sets `rax = 0`.
@@ -810,21 +827,6 @@ Current behavior. Keep it unless you change it on purpose.
 - **Q4** — Falling off the end of a non-void function returns 0. For a
   struct-returning function this returns a **null** result address, and the
   caller then reads through it (a crash).
-- **Q5** — Defers are emitted based on source position, not on runtime
-  reachability. Each exit re-emits the defers registered *earlier in the
-  source* than that exit.
-  - In ordinary blocks this matches runtime behavior. For example, an early
-    `return` placed before a `defer` correctly doesn't run it (verified).
-  - **It is wrong for `defer` inside a `switch` case** (verified bug). Case
-    bodies aren't scopes, so the defer belongs to the block around the
-    switch. In `case 1: defer print("d1"); break / case 2: ...`:
-    - with x=1, `d1` prints **twice**: once at `break`, and again when the
-      enclosing block exits;
-    - with x=2, `d1` prints at case 2's `break` and again at block exit,
-      even though its `defer` never executed.
-
-  Avoid `defer` directly inside case bodies (wrap the body in `{ }`) until
-  this is fixed.
 - **Q6** — Arithmetic on two `char`s is done in `int`. The result is `int`
   until it is stored back.
 - **Q7** — Pointer comparisons and `ptr - ptr` mix kinds: comparisons are
@@ -910,3 +912,6 @@ The default build runs these stages; `-O0` skips all of them.
        call happens while they live, otherwise to `xmm8`–`xmm15`.
    - Rare operations (syscalls, `clone`, `__ccall`, big copies) spill
      everything and reuse the `-O0` code.
+   - Direct calls to functions taking register arguments (11.1) move the
+     arguments into place as one parallel move, with a cycle broken through
+     `r11`.

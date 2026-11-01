@@ -4,3 +4,26 @@ after switch
 -- x=2
 in case 2
 after switch
+-- cases 1
+in case 1
+leaving case 1
+after switch
+-- cases 2
+in case 2, falling through
+leaving case 2
+in case 3
+leaving case 3
+after switch
+-- cases 3
+in case 3
+leaving case 3
+after switch
+-- cases 4
+in default
+leaving default
+after switch
+leaving case 1 by return
+leaving early()
+10
+leaving early()
+20

@@ -2166,16 +2166,22 @@ static void gen_switch(genfn_t & g, ast_node_t * node)
     }
     emit(g, IR_JMP, l_default >= 0 ? l_default : l_end);
 
-    // bodies, in order (fallthrough works like c)
+    // bodies, in order (fallthrough works like c). a defer in a case body
+    // belongs to that body: it runs when control leaves it - break, return,
+    // or falling through into the next case - and only if it was reached.
+    // (variables still share the switch's scope.)
     push(g.break_labels, l_end);
     push(g.break_defer_base, g.defers.count);
     for (int i = 1; i < node->children.count; i++)
     {
         ast_node_t * c = node->children[i];
         emit(g, IR_LABEL, body_labels[i - 1]);
+        int dbase = g.defers.count;
         int first_stmt = c->kind == AST_CASE ? 1 : 0;
         for (int s = first_stmt; s < c->children.count; s++)
             gen_stmt(g, c->children[s]);
+        gen_defers(g, dbase);
+        g.defers.count = dbase;
     }
     pop(g.break_labels);
     pop(g.break_defer_base);
