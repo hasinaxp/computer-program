@@ -1,0 +1,2607 @@
+#pragma once
+
+// ============================================================================
+//  ir.hpp
+//
+//  The semantic heart of the compiler: ast -> typed stack machine ir.
+//
+//  This stage owns:
+//    - hoisting            : all top level declarations are registered before
+//                            any body is compiled, so file order never matters.
+//    - type resolution     : ast type nodes -> type_t (incl. struct layout)
+//    - type inference      : `let x = expr`
+//    - overload resolution : print(int) vs print(char*) vs print(float) ...
+//    - operator overloading: `a + b` on structs -> operator+(a, b)
+//    - UFCS                : v.norm()  ->  norm(v&)     p->push(1) -> push(p, 1)
+//    - templates           : max<T> instantiated on demand from call sites
+//    - lambdas             : hoisted into anonymous functions
+//    - f-strings           : lowered to concat(to_str(...), ...) calls
+//    - switch on char*     : lowered to str_eq(...) chains
+//
+//  The ir itself is a tiny stack machine (see dtypes.hpp): every value is one
+//  64 bit word; structs travel as addresses with copy semantics enforced here.
+// ============================================================================
+
+#include "ast.hpp"
+
+static ir_t * generate_ir(ast_node_t * program);
+static void   dump_ir(ir_t * ir);
+
+// ============================================================================
+// types
+// ============================================================================
+
+static type_t * type_prim(type_kind_t kind)
+{
+    static type_t prims[6];
+    static bool init = false;
+    if (!init)
+    {
+        for (int i = 0; i <= TYPE_FLOAT; i++) prims[i].kind = (type_kind_t)i;
+        init = true;
+    }
+    return &prims[kind];
+}
+
+static type_t * type_ptr(type_t * inner)
+{
+    type_t * t = allocate<type_t>(g_arena);
+    t->kind = TYPE_PTR;
+    t->inner = inner;
+    return t;
+}
+
+static type_t * type_ref(type_t * inner)
+{
+    type_t * t = allocate<type_t>(g_arena);
+    t->kind = TYPE_REF;
+    t->inner = inner;
+    return t;
+}
+
+static type_t * type_array(type_t * inner, int size)
+{
+    type_t * t = allocate<type_t>(g_arena);
+    t->kind = TYPE_ARRAY;
+    t->inner = inner;
+    t->array_size = size;
+    return t;
+}
+
+static type_t * type_struct(struct_info_t * info)
+{
+    type_t * t = allocate<type_t>(g_arena);
+    t->kind = TYPE_STRUCT;
+    t->strct = info;
+    return t;
+}
+
+static bool type_equal(type_t * a, type_t * b)
+{
+    if (a == b) return true;
+    if (a->kind != b->kind) return false;
+    switch (a->kind)
+    {
+        case TYPE_PTR: case TYPE_REF: return type_equal(a->inner, b->inner);
+        case TYPE_ARRAY:  return a->array_size == b->array_size && type_equal(a->inner, b->inner);
+        case TYPE_STRUCT: return a->strct == b->strct;
+        case TYPE_FUNC:
+        {
+            if (!type_equal(a->inner, b->inner)) return false;
+            if (a->params.count != b->params.count) return false;
+            for (int i = 0; i < a->params.count; i++)
+                if (!type_equal(a->params[i], b->params[i])) return false;
+            return true;
+        }
+        default: return true;
+    }
+}
+
+static int type_size(type_t * t)
+{
+    switch (t->kind)
+    {
+        case TYPE_VOID:   return 0;
+        case TYPE_BOOL:   case TYPE_CHAR: return 1;
+        case TYPE_ARRAY:  return type_size(t->inner) * t->array_size;
+        case TYPE_STRUCT: return t->strct->size;
+        default:          return 8;
+    }
+}
+
+static int type_align(type_t * t)
+{
+    switch (t->kind)
+    {
+        case TYPE_BOOL: case TYPE_CHAR: return 1;
+        case TYPE_ARRAY:  return type_align(t->inner);
+        case TYPE_STRUCT: return t->strct->align;
+        default:          return 8;
+    }
+}
+
+static bool is_int_family(type_t * t)
+{
+    return t->kind == TYPE_INT || t->kind == TYPE_UINT || t->kind == TYPE_CHAR || t->kind == TYPE_BOOL;
+}
+
+static const char * type_to_string(type_t * t)
+{
+    switch (t->kind)
+    {
+        case TYPE_VOID:  return "void";
+        case TYPE_BOOL:  return "bool";
+        case TYPE_CHAR:  return "char";
+        case TYPE_INT:   return "int";
+        case TYPE_UINT:  return "uint";
+        case TYPE_FLOAT: return "float";
+        case TYPE_PTR:   return str_format("%s*", type_to_string(t->inner));
+        case TYPE_REF:   return str_format("%s&", type_to_string(t->inner));
+        case TYPE_ARRAY: return str_format("%s[%d]", type_to_string(t->inner), t->array_size);
+        case TYPE_STRUCT: return t->strct->name;
+        case TYPE_FUNC:
+        {
+            sb_t sb = {};
+            sb_append(sb, "fn(");
+            for (int i = 0; i < t->params.count; i++)
+                sb_printf(sb, "%s%s", i ? ", " : "", type_to_string(t->params[i]));
+            sb_printf(sb, ") -> %s", type_to_string(t->inner));
+            return sb_finish(sb);
+        }
+    }
+    return "?";
+}
+
+// ============================================================================
+// semantic context
+// ============================================================================
+
+struct binding_t // template parameter binding: T -> int
+{
+    const char * name;
+    type_t *     type;
+};
+
+struct global_var_t
+{
+    const char * name;
+    type_t *     type;
+    int          offset; // in bss
+};
+
+struct func_inst_t // one concrete, compilable function
+{
+    ast_node_t *      node;      // AST_FUNC or AST_LAMBDA
+    list_t<binding_t> bindings;  // template arguments (empty for plain funcs)
+    const char *      display;   // "max<int>", "print", "__lambda_3"
+    list_t<type_t*>   param_types;
+    list_t<const char*> param_names;
+    type_t *          ret;       // null while a lambda's return is being inferred
+    bool              has_sret;  // struct return via hidden pointer arg
+    int               index;     // index into ir->funcs
+    bool              generated;
+};
+
+struct string_entry_t { int offset; int len; };
+
+struct constant_t { const char * name; int64_t value; }; // enum members
+
+// --safe: insert bounds / null checks at every risky access
+static bool g_safe_mode = false;
+
+struct sema_t
+{
+    list_t<ast_node_t*>    func_srcs;    // AST_FUNC decls (incl. templates & operators)
+    list_t<ast_node_t*>    struct_srcs;  // AST_STRUCT decls (incl. templates)
+    list_t<struct_info_t*> structs;      // resolved / instantiated structs
+    list_t<global_var_t>   globals;
+    list_t<constant_t>     constants;    // enum members
+    list_t<const char*>    enum_names;   // enum type names (aliases for int)
+    list_t<func_inst_t*>   instances;
+    list_t<func_inst_t*>   queue;        // instances waiting for body generation
+    list_t<string_entry_t> strings;      // interned literals in ir->data
+    ir_t *                 ir;
+    int                    lambda_count;
+};
+
+struct local_t
+{
+    const char * name;
+    type_t *     type;
+    int          offset; // rbp relative: params > 0, locals < 0
+};
+
+struct scope_t
+{
+    list_t<local_t> locals;
+    scope_t *       parent;
+};
+
+struct genfn_t // per-function generation state
+{
+    sema_t *          sema;
+    ir_func_t *       out;
+    func_inst_t *     inst;      // null for __global_init
+    list_t<binding_t> bindings;
+    scope_t *         scope;
+    int               frame_size;
+    type_t *          ret;       // null => inferring (lambda)
+    bool              is_lambda;
+    list_t<int>       break_labels;
+    list_t<int>       continue_labels;
+
+    // defer: pending statements, re-emitted at every exit from their scope.
+    list_t<ast_node_t*> defers;
+    list_t<int>         break_defer_base;    // defers alive when the loop began
+    list_t<int>         continue_defer_base;
+    bool                in_defer;
+};
+
+// ---- small helpers ----------------------------------------------------------
+
+static void emit(genfn_t & g, ir_op_t op, int64_t a = 0, int64_t b = 0)
+{
+    ir_ins_t ins = { op, a, b };
+    push(g.out->code, ins);
+}
+
+static int new_label(genfn_t & g)
+{
+    return g.sema->ir->label_count++;
+}
+
+static void push_scope(genfn_t & g)
+{
+    scope_t * s = allocate<scope_t>(g_arena);
+    s->parent = g.scope;
+    g.scope = s;
+}
+
+static void pop_scope(genfn_t & g)
+{
+    g.scope = g.scope->parent;
+}
+
+static local_t * find_local(genfn_t & g, const char * name)
+{
+    for (scope_t * s = g.scope; s; s = s->parent)
+        for (int i = 0; i < s->locals.count; i++)
+            if (str_eq(s->locals[i].name, name)) return &s->locals[i];
+    return 0;
+}
+
+static local_t * add_local(genfn_t & g, const char * name, type_t * type, src_pos_t pos)
+{
+    for (int i = 0; i < g.scope->locals.count; i++)
+        if (str_eq(g.scope->locals[i].name, name))
+            error_at(pos, "redefinition of '%s'", name);
+    int size  = type_size(type) < 8 ? 8 : type_size(type);
+    g.frame_size = (g.frame_size + size + 7) & ~7;
+    local_t local = { name, type, -g.frame_size };
+    push(g.scope->locals, local);
+    return &g.scope->locals[g.scope->locals.count - 1];
+}
+
+static int alloc_temp(genfn_t & g, int size)
+{
+    size = (size + 7) & ~7;
+    g.frame_size = (g.frame_size + size + 7) & ~7;
+    return -g.frame_size;
+}
+
+static global_var_t * find_global(sema_t & sema, const char * name)
+{
+    for (int i = 0; i < sema.globals.count; i++)
+        if (str_eq(sema.globals[i].name, name)) return &sema.globals[i];
+    return 0;
+}
+
+static constant_t * find_constant(sema_t & sema, const char * name)
+{
+    for (int i = 0; i < sema.constants.count; i++)
+        if (str_eq(sema.constants[i].name, name)) return &sema.constants[i];
+    return 0;
+}
+
+static bool is_enum_name(sema_t & sema, const char * name)
+{
+    for (int i = 0; i < sema.enum_names.count; i++)
+        if (str_eq(sema.enum_names[i], name)) return true;
+    return false;
+}
+
+static int intern_string(sema_t & sema, const char * s, int len)
+{
+    for (int i = 0; i < sema.strings.count; i++)
+    {
+        string_entry_t & e = sema.strings[i];
+        if (e.len == len && memcmp(sema.ir->data.data + e.offset, s, (size_t)len) == 0)
+            return e.offset;
+    }
+    int offset = sema.ir->data.len;
+    sb_append(sema.ir->data, s, len);
+    sb_append_char(sema.ir->data, 0);
+    string_entry_t e = { offset, len };
+    push(sema.strings, e);
+    return offset;
+}
+
+// ============================================================================
+// type resolution (ast type nodes -> type_t, template aware)
+// ============================================================================
+
+static type_t * resolve_type(sema_t & sema, ast_node_t * node, list_t<binding_t> & bindings);
+
+static ast_node_t * find_struct_src(sema_t & sema, const char * name)
+{
+    for (int i = 0; i < sema.struct_srcs.count; i++)
+        if (str_eq(sema.struct_srcs[i]->name, name)) return sema.struct_srcs[i];
+    return 0;
+}
+
+static struct_info_t * find_struct_info(sema_t & sema, const char * mangled)
+{
+    for (int i = 0; i < sema.structs.count; i++)
+        if (str_eq(sema.structs[i]->name, mangled)) return sema.structs[i];
+    return 0;
+}
+
+// instantiate (or fetch) a struct: `node` is its AST_STRUCT, `args` bind its
+// template parameters (empty for plain structs).
+static struct_info_t * instantiate_struct(sema_t & sema, ast_node_t * node,
+                                          list_t<type_t*> & args, src_pos_t pos)
+{
+    if (node->template_params.count != args.count)
+        error_at(pos, "struct '%s' expects %d template argument(s), got %d",
+                 node->name, node->template_params.count, args.count);
+
+    const char * mangled = node->name;
+    if (args.count)
+    {
+        sb_t sb = {};
+        sb_printf(sb, "%s<", node->name);
+        for (int i = 0; i < args.count; i++)
+            sb_printf(sb, "%s%s", i ? ", " : "", type_to_string(args[i]));
+        sb_append(sb, ">");
+        mangled = sb_finish(sb);
+    }
+
+    struct_info_t * info = find_struct_info(sema, mangled);
+    if (info)
+    {
+        if (!info->complete)
+            error_at(pos, "struct '%s' contains itself by value (use a pointer)", mangled);
+        return info;
+    }
+
+    info = allocate<struct_info_t>(g_arena);
+    info->name       = mangled;
+    info->templ_name = node->name;
+    info->templ_args = args;
+    push(sema.structs, info); // register before fields: self pointers are fine
+
+    list_t<binding_t> bindings = {};
+    for (int i = 0; i < node->template_params.count; i++)
+    {
+        binding_t b = { node->template_params[i], args[i] };
+        push(bindings, b);
+    }
+
+    int offset = 0, align = 1;
+    for (int i = 0; i < node->children.count; i++)
+    {
+        ast_node_t * field = node->children[i];
+        field_info_t f = {};
+        f.name = field->name;
+        f.type = resolve_type(sema, field->children[0], bindings);
+        int fa = type_align(f.type);
+        int fs = type_size(f.type);
+        if (fs == 0) error_at(field->pos, "field '%s' has incomplete type", f.name);
+        offset = (offset + fa - 1) & ~(fa - 1);
+        f.offset = offset;
+        offset += fs;
+        if (fa > align) align = fa;
+        push(info->fields, f);
+    }
+    info->size     = (offset + align - 1) & ~(align - 1);
+    if (info->size == 0) info->size = 1;
+    info->align    = align;
+    info->complete = true;
+    return info;
+}
+
+static field_info_t * find_field(struct_info_t * info, const char * name)
+{
+    for (int i = 0; i < info->fields.count; i++)
+        if (str_eq(info->fields[i].name, name)) return &info->fields[i];
+    return 0;
+}
+
+// multiple return values are lowered to an anonymous struct "(int, int)" with
+// fields _0, _1, ... - after that the whole struct machinery just works.
+static type_t * tuple_type(sema_t & sema, list_t<type_t*> & types)
+{
+    sb_t sb = {};
+    sb_append(sb, "(");
+    for (int i = 0; i < types.count; i++)
+        sb_printf(sb, "%s%s", i ? ", " : "", type_to_string(types[i]));
+    sb_append(sb, ")");
+    const char * name = sb_finish(sb);
+
+    struct_info_t * info = find_struct_info(sema, name);
+    if (!info)
+    {
+        info = allocate<struct_info_t>(g_arena);
+        info->name = name;
+        int offset = 0, align = 1;
+        for (int i = 0; i < types.count; i++)
+        {
+            field_info_t f = {};
+            f.name = str_format("_%d", i);
+            f.type = types[i];
+            int fa = type_align(f.type);
+            offset = (offset + fa - 1) & ~(fa - 1);
+            f.offset = offset;
+            offset += type_size(f.type);
+            if (fa > align) align = fa;
+            push(info->fields, f);
+        }
+        info->size     = (offset + align - 1) & ~(align - 1);
+        info->align    = align;
+        info->complete = true;
+        push(sema.structs, info);
+    }
+    return type_struct(info);
+}
+
+static bool is_tuple(type_t * t)
+{
+    return t->kind == TYPE_STRUCT && t->strct->name[0] == '(';
+}
+
+static type_t * resolve_type(sema_t & sema, ast_node_t * node, list_t<binding_t> & bindings)
+{
+    switch (node->kind)
+    {
+        case AST_TYPE_TUPLE:
+        {
+            list_t<type_t*> types = {};
+            for (int i = 0; i < node->children.count; i++)
+                push(types, resolve_type(sema, node->children[i], bindings));
+            type_t * t = tuple_type(sema, types);
+            free(types.items);
+            return t;
+        }
+        case AST_TYPE_PTR:   return type_ptr(resolve_type(sema, node->children[0], bindings));
+        case AST_TYPE_REF:   return type_ref(resolve_type(sema, node->children[0], bindings));
+        case AST_TYPE_ARRAY: return type_array(resolve_type(sema, node->children[0], bindings),
+                                               (int)node->int_val);
+        case AST_TYPE_FUNC:
+        {
+            type_t * t = allocate<type_t>(g_arena);
+            t->kind  = TYPE_FUNC;
+            t->inner = resolve_type(sema, node->children[0], bindings);
+            for (int i = 1; i < node->children.count; i++)
+                push(t->params, resolve_type(sema, node->children[i], bindings));
+            return t;
+        }
+        case AST_TYPE_NAME:
+        {
+            const char * n = node->name;
+            if (node->children.count == 0)
+            {
+                if (str_eq(n, "void"))  return type_prim(TYPE_VOID);
+                if (str_eq(n, "bool"))  return type_prim(TYPE_BOOL);
+                if (str_eq(n, "char"))  return type_prim(TYPE_CHAR);
+                if (str_eq(n, "int"))   return type_prim(TYPE_INT);
+                if (str_eq(n, "uint"))  return type_prim(TYPE_UINT);
+                if (str_eq(n, "float")) return type_prim(TYPE_FLOAT);
+                for (int i = 0; i < bindings.count; i++)
+                    if (str_eq(bindings[i].name, n)) return bindings[i].type;
+                if (is_enum_name(sema, n)) return type_prim(TYPE_INT); // enums alias int
+            }
+            ast_node_t * src = find_struct_src(sema, n);
+            if (!src) error_at(node->pos, "unknown type '%s'", n);
+            list_t<type_t*> args = {};
+            for (int i = 0; i < node->children.count; i++)
+                push(args, resolve_type(sema, node->children[i], bindings));
+            return type_struct(instantiate_struct(sema, src, args, node->pos));
+        }
+        default:
+            error_at(node->pos, "expected a type");
+            return 0;
+    }
+}
+
+// ============================================================================
+// function instances, overload resolution, template unification
+// ============================================================================
+
+static void gen_function(sema_t & sema, func_inst_t * inst); // fwd
+
+static bool bindings_equal(list_t<binding_t> & a, list_t<binding_t> & b)
+{
+    if (a.count != b.count) return false;
+    for (int i = 0; i < a.count; i++)
+        if (!str_eq(a[i].name, b[i].name) || !type_equal(a[i].type, b[i].type)) return false;
+    return true;
+}
+
+static ast_node_t * func_params_node(ast_node_t * fn)
+{
+    return fn->children[fn->kind == AST_LAMBDA || fn->is_lambda ? 0 : 1];
+}
+
+static ast_node_t * func_body_node(ast_node_t * fn)
+{
+    return fn->children[fn->kind == AST_LAMBDA || fn->is_lambda ? 1 : 2];
+}
+
+static func_inst_t * get_instance(sema_t & sema, ast_node_t * node, list_t<binding_t> bindings, src_pos_t pos)
+{
+    for (int i = 0; i < sema.instances.count; i++)
+        if (sema.instances[i]->node == node && bindings_equal(sema.instances[i]->bindings, bindings))
+            return sema.instances[i];
+
+    func_inst_t * inst = allocate<func_inst_t>(g_arena);
+    inst->node     = node;
+    inst->bindings = bindings;
+
+    bool lambda = node->kind == AST_LAMBDA || node->is_lambda;
+    if (lambda)
+    {
+        inst->display = str_format("__lambda_%d", sema.lambda_count++);
+        inst->ret     = 0; // inferred from the body
+    }
+    else
+    {
+        inst->ret = resolve_type(sema, node->children[0], bindings);
+        if (bindings.count)
+        {
+            sb_t sb = {};
+            sb_printf(sb, "%s<", node->name);
+            for (int i = 0; i < bindings.count; i++)
+                sb_printf(sb, "%s%s", i ? ", " : "", type_to_string(bindings[i].type));
+            sb_append(sb, ">");
+            inst->display = sb_finish(sb);
+        }
+        else inst->display = node->name;
+    }
+
+    ast_node_t * params = func_params_node(node);
+    bool saw_default = false;
+    for (int i = 0; i < params->children.count; i++)
+    {
+        ast_node_t * param = params->children[i];
+        type_t * t = resolve_type(sema, param->children[0], bindings);
+        if (t->kind == TYPE_ARRAY) t = type_ptr(t->inner); // arrays decay
+        if (param->children.count > 1) // has a default value
+        {
+            saw_default = true;
+            if (t->kind == TYPE_REF)
+                error_at(param->pos, "reference parameter '%s' cannot have a default", param->name);
+        }
+        else if (saw_default)
+            error_at(param->pos, "parameter '%s' needs a default (defaults must be trailing)", param->name);
+        push(inst->param_types, t);
+        push(inst->param_names, param->name);
+    }
+
+    inst->has_sret = inst->ret && inst->ret->kind == TYPE_STRUCT;
+
+    ir_func_t * f = allocate<ir_func_t>(g_arena);
+    f->name      = inst->display;
+    f->arg_words = inst->param_types.count + (inst->has_sret ? 1 : 0);
+    inst->index  = sema.ir->funcs.count;
+    push(sema.ir->funcs, f);
+
+    push(sema.instances, inst);
+    push(sema.queue, inst);
+    return inst;
+}
+
+// try to make `param_ast` (a template function's parameter type) match the
+// concrete `arg` type, filling in bindings for the template parameters.
+static bool unify_type(sema_t & sema, ast_node_t * param_ast, type_t * arg,
+                       list_t<const char*> & tparams, list_t<binding_t> & bindings)
+{
+    switch (param_ast->kind)
+    {
+        case AST_TYPE_REF:
+            return unify_type(sema, param_ast->children[0], arg, tparams, bindings);
+        case AST_TYPE_PTR:
+        {
+            if (arg->kind == TYPE_PTR)   return unify_type(sema, param_ast->children[0], arg->inner, tparams, bindings);
+            if (arg->kind == TYPE_ARRAY) return unify_type(sema, param_ast->children[0], arg->inner, tparams, bindings);
+            return false;
+        }
+        case AST_TYPE_ARRAY:
+            return arg->kind == TYPE_ARRAY
+                && (param_ast->int_val == 0 || param_ast->int_val == arg->array_size)
+                && unify_type(sema, param_ast->children[0], arg->inner, tparams, bindings);
+        case AST_TYPE_FUNC:
+        {
+            if (arg->kind != TYPE_FUNC) return false;
+            if (arg->params.count != param_ast->children.count - 1) return false;
+            if (!unify_type(sema, param_ast->children[0], arg->inner, tparams, bindings)) return false;
+            for (int i = 0; i < arg->params.count; i++)
+                if (!unify_type(sema, param_ast->children[i + 1], arg->params[i], tparams, bindings))
+                    return false;
+            return true;
+        }
+        case AST_TYPE_NAME:
+        {
+            // is it one of the function's template parameters?
+            bool is_tparam = false;
+            for (int i = 0; i < tparams.count; i++)
+                if (str_eq(tparams[i], param_ast->name)) { is_tparam = true; break; }
+
+            if (is_tparam)
+            {
+                if (param_ast->children.count) return false; // T<...> is meaningless
+                for (int i = 0; i < bindings.count; i++)
+                    if (str_eq(bindings[i].name, param_ast->name))
+                        return type_equal(bindings[i].type, arg);
+                binding_t b = { param_ast->name, arg };
+                push(bindings, b);
+                return true;
+            }
+
+            if (param_ast->children.count) // e.g. vec_t<T> against vec_t<int>
+            {
+                if (arg->kind != TYPE_STRUCT || !arg->strct->templ_name) return false;
+                if (!str_eq(arg->strct->templ_name, param_ast->name)) return false;
+                if (arg->strct->templ_args.count != param_ast->children.count) return false;
+                for (int i = 0; i < param_ast->children.count; i++)
+                {
+                    // template args unify structurally: wrap concrete arg types
+                    ast_node_t * sub = param_ast->children[i];
+                    if (!unify_type(sema, sub, arg->strct->templ_args[i], tparams, bindings))
+                        return false;
+                }
+                return true;
+            }
+
+            // a concrete type name: resolve and compare
+            list_t<binding_t> none = {};
+            if (str_eq(param_ast->name, "int"))   return arg->kind == TYPE_INT;
+            if (str_eq(param_ast->name, "uint"))  return arg->kind == TYPE_UINT;
+            if (str_eq(param_ast->name, "float")) return arg->kind == TYPE_FLOAT;
+            if (str_eq(param_ast->name, "char"))  return arg->kind == TYPE_CHAR;
+            if (str_eq(param_ast->name, "bool"))  return arg->kind == TYPE_BOOL;
+            if (str_eq(param_ast->name, "void"))  return arg->kind == TYPE_VOID;
+            if (!find_struct_src(sema, param_ast->name)) return false;
+            return type_equal(resolve_type(sema, param_ast, none), arg);
+        }
+        default: return false;
+    }
+}
+
+// how expensive is passing `from` where `to` is expected? -1 = impossible.
+// `ufcs_obj` marks the object argument of a `x.f()` / `p->f()` call, which may
+// implicitly move between T* and T&/T.
+static int conv_cost(type_t * from, type_t * to, bool lvalue, bool ufcs_obj)
+{
+    if (to->kind == TYPE_REF)
+    {
+        if (type_equal(from, to->inner) && (lvalue || from->kind == TYPE_STRUCT)) return 0;
+        if (ufcs_obj && from->kind == TYPE_PTR && type_equal(from->inner, to->inner)) return 0;
+        return -1;
+    }
+    if (type_equal(from, to)) return 0;
+    if (to->kind == TYPE_STRUCT)
+    {
+        if (ufcs_obj && from->kind == TYPE_PTR && type_equal(from->inner, to)) return 1;
+        return -1;
+    }
+    if (is_int_family(from) && is_int_family(to)) return 1;
+    if (is_int_family(from) && to->kind == TYPE_FLOAT) return 2;
+    if (from->kind == TYPE_ARRAY && to->kind == TYPE_PTR
+        && (type_equal(from->inner, to->inner) || to->inner->kind == TYPE_VOID)) return 1;
+    if (from->kind == TYPE_PTR && to->kind == TYPE_PTR)
+    {
+        if (from->inner->kind == TYPE_VOID || to->inner->kind == TYPE_VOID) return 1;
+        return 2; // c style laxness
+    }
+    if (from->kind == TYPE_FUNC && to->kind == TYPE_PTR && to->inner->kind == TYPE_VOID) return 1;
+    return -1;
+}
+
+struct candidate_t
+{
+    ast_node_t *      node;
+    list_t<binding_t> bindings;
+    int               cost;
+};
+
+// resolve `name(arg_types...)` over all declared functions.
+static bool resolve_overload(sema_t & sema, const char * name,
+                             list_t<type_t*> & arg_types, list_t<bool> & arg_lvalue,
+                             bool ufcs_obj, src_pos_t pos, bool required,
+                             candidate_t * out)
+{
+    candidate_t best = {};
+    best.cost = 1 << 30;
+    int best_count = 0;
+
+    for (int i = 0; i < sema.func_srcs.count; i++)
+    {
+        ast_node_t * fn = sema.func_srcs[i];
+        if (!str_eq(fn->name, name)) continue;
+        ast_node_t * params = func_params_node(fn);
+        int required = 0; // parameters without default values
+        for (int k = 0; k < params->children.count; k++)
+            if (params->children[k]->children.count < 2) required = k + 1;
+        if (arg_types.count < required || arg_types.count > params->children.count) continue;
+
+        candidate_t cand = {};
+        cand.node = fn;
+        bool ok = true;
+
+        if (fn->template_params.count)
+        {
+            for (int a = 0; a < arg_types.count && ok; a++)
+            {
+                type_t * arg = arg_types[a];
+                if (arg->kind == TYPE_REF) arg = arg->inner;
+                // ufcs object: `s.push(x)` hands a stack_t<int>* to a
+                // `stack_t<T> &` parameter - unify against the pointee.
+                if (ufcs_obj && a == 0 && arg->kind == TYPE_PTR
+                    && params->children[a]->children[0]->kind == AST_TYPE_REF)
+                    arg = arg->inner;
+                ok = unify_type(sema, params->children[a]->children[0], arg,
+                                fn->template_params, cand.bindings);
+            }
+            if (ok && cand.bindings.count != fn->template_params.count) ok = false;
+            cand.cost = 1; // prefer exact non-template matches
+            if (ok)
+            {
+                // template params must still respect ref lvalue rules
+                for (int a = 0; a < arg_types.count && ok; a++)
+                {
+                    ast_node_t * pt = params->children[a]->children[0];
+                    if (pt->kind == AST_TYPE_REF && !arg_lvalue[a]
+                        && arg_types[a]->kind != TYPE_STRUCT
+                        && !(ufcs_obj && a == 0))
+                        ok = false;
+                }
+            }
+        }
+        else
+        {
+            cand.cost = 0;
+            for (int a = 0; a < arg_types.count && ok; a++)
+            {
+                type_t * pt = resolve_type(sema, params->children[a]->children[0], cand.bindings);
+                if (pt->kind == TYPE_ARRAY) pt = type_ptr(pt->inner);
+                int c = conv_cost(arg_types[a], pt, arg_lvalue[a], ufcs_obj && a == 0);
+                if (c < 0) ok = false;
+                else cand.cost += c;
+            }
+        }
+        if (!ok) continue;
+
+        if (cand.cost < best.cost) { best = cand; best_count = 1; }
+        else if (cand.cost == best.cost) best_count++;
+    }
+
+    if (best_count == 0)
+    {
+        if (!required) return false;
+        sb_t sb = {};
+        for (int i = 0; i < arg_types.count; i++)
+            sb_printf(sb, "%s%s", i ? ", " : "", type_to_string(arg_types[i]));
+        error_at(pos, "no matching function '%s(%s)'", name, sb_finish(sb));
+    }
+    if (best_count > 1)
+        error_at(pos, "ambiguous call to '%s' (%d equally good overloads)", name, best_count);
+    *out = best;
+    return true;
+}
+
+// ============================================================================
+// expression / statement generation
+// ============================================================================
+
+static type_t * gen_expr(genfn_t & g, ast_node_t * node);
+static type_t * gen_addr(genfn_t & g, ast_node_t * node);
+static void     gen_stmt(genfn_t & g, ast_node_t * node);
+static void     gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_pos_t pos);
+
+// generate `node` into a throwaway fragment just to learn its type.
+static type_t * infer_type(genfn_t & g, ast_node_t * node)
+{
+    list_t<ir_ins_t> saved = g.out->code;
+    g.out->code = {};
+    type_t * t = gen_expr(g, node);
+    free(g.out->code.items);
+    g.out->code = saved;
+    return t;
+}
+
+static bool is_lvalue_node(genfn_t & g, ast_node_t * node)
+{
+    switch (node->kind)
+    {
+        case AST_IDENT:  return find_local(g, node->name) || find_global(*g.sema, node->name);
+        case AST_MEMBER: case AST_ARROW: case AST_INDEX: return true;
+        case AST_UNOP:   return str_eq(node->op, "*");
+        default:         return false;
+    }
+}
+
+// value is on the stack; make sure it is a clean 0/1 style truth value where
+// needed (floats compare against 0.0, everything else tests raw bits).
+static void gen_truthy(genfn_t & g, type_t * t)
+{
+    if (t->kind == TYPE_FLOAT)
+    {
+        emit(g, IR_PUSH_INT, 0); // bits of 0.0
+        emit(g, IR_FNE);
+    }
+}
+
+static void emit_conversion(genfn_t & g, type_t * from, type_t * to)
+{
+    if (type_equal(from, to)) return;
+    if (to->kind == TYPE_FLOAT && is_int_family(from))
+    {
+        emit(g, from->kind == TYPE_UINT ? IR_U2F : IR_I2F);
+        return;
+    }
+    if (to->kind == TYPE_CHAR && is_int_family(from))
+    {
+        emit(g, IR_PUSH_INT, 0xff);
+        emit(g, IR_AND);
+        return;
+    }
+    if (to->kind == TYPE_BOOL && is_int_family(from))
+    {
+        emit(g, IR_PUSH_INT, 0);
+        emit(g, IR_NE);
+        return;
+    }
+    // remaining legal conversions (ptr<->ptr, array->ptr, int<->uint, ...)
+    // are representation-identical: nothing to emit.
+}
+
+// convert with legality check (used by assignments, returns, initializers)
+static void convert_or_error(genfn_t & g, type_t * from, type_t * to, src_pos_t pos)
+{
+    if (conv_cost(from, to, true, false) < 0)
+        error_at(pos, "cannot convert '%s' to '%s'", type_to_string(from), type_to_string(to));
+    emit_conversion(g, from, to);
+}
+
+// load the value at the address on the stack (structs stay as addresses)
+static type_t * load_value(genfn_t & g, type_t * t)
+{
+    if (t->kind == TYPE_STRUCT || t->kind == TYPE_ARRAY) return t;
+    if (t->kind == TYPE_FUNC) { emit(g, IR_LOAD, 8); return t; }
+    emit(g, IR_LOAD, type_size(t));
+    return t;
+}
+
+// ---- calls ------------------------------------------------------------------
+
+static ast_node_t * synth_node(ast_kind_t kind, src_pos_t pos) { return make_node(kind, pos); }
+
+static ast_node_t * synth_ident(const char * name, src_pos_t pos)
+{
+    ast_node_t * n = make_node(AST_IDENT, pos);
+    n->name = name;
+    return n;
+}
+
+// emit the argument pushes for a call with known parameter types.
+// `ufcs_obj` marks args[0] as a UFCS object (T* may feed T& / T params).
+static void emit_call_args(genfn_t & g, list_t<type_t*> & params,
+                           list_t<ast_node_t*> & args, bool ufcs_obj)
+{
+    for (int i = 0; i < args.count; i++)
+    {
+        type_t * pt = params[i];
+        if (pt->kind == TYPE_REF)
+        {
+            type_t * at = infer_type(g, args[i]);
+            if (ufcs_obj && i == 0 && at->kind == TYPE_PTR)
+                gen_expr(g, args[i]); // already a pointer: pass through
+            else
+                gen_addr(g, args[i]);
+        }
+        else if (pt->kind == TYPE_STRUCT)
+        {
+            type_t * at = gen_expr(g, args[i]); // address of the struct (or T*)
+            (void)at;
+            int tmp = alloc_temp(g, type_size(pt));
+            emit(g, IR_LOCAL_ADDR, tmp);
+            emit(g, IR_COPY, type_size(pt)); // by-value: copy into a fresh temp
+        }
+        else
+        {
+            type_t * at = gen_expr(g, args[i]);
+            emit_conversion(g, at, pt);
+        }
+    }
+}
+
+static type_t * finish_call(genfn_t & g, func_inst_t * inst, int pushed_args)
+{
+    int words = pushed_args;
+    if (inst->has_sret)
+    {
+        int tmp = alloc_temp(g, type_size(inst->ret));
+        emit(g, IR_LOCAL_ADDR, tmp);
+        words++;
+    }
+    emit(g, IR_CALL, inst->index, words);
+    return inst->ret;
+}
+
+// call through a function pointer value; `callee` pushed after the args.
+static type_t * gen_call_ptr(genfn_t & g, ast_node_t * callee, type_t * fn_type,
+                             list_t<ast_node_t*> & args, src_pos_t pos)
+{
+    if (args.count != fn_type->params.count)
+        error_at(pos, "function takes %d argument(s), got %d", fn_type->params.count, args.count);
+    emit_call_args(g, fn_type->params, args, false);
+    int words = args.count;
+    if (fn_type->inner->kind == TYPE_STRUCT)
+    {
+        int tmp = alloc_temp(g, type_size(fn_type->inner));
+        emit(g, IR_LOCAL_ADDR, tmp);
+        words++;
+    }
+    gen_expr(g, callee); // the function address, on top
+    emit(g, IR_CALL_PTR, 0, words);
+    return fn_type->inner;
+}
+
+// the general named call path: overloads, templates, ufcs.
+static type_t * gen_call_named(genfn_t & g, const char * name,
+                               list_t<ast_node_t*> & args, bool ufcs_obj, src_pos_t pos)
+{
+    // ---- builtins ----
+    if (str_eq(name, "syscall"))
+    {
+        if (args.count < 1 || args.count > 7)
+            error_at(pos, "syscall takes 1..7 arguments (number, up to 6 args)");
+        for (int i = 0; i < args.count; i++)
+        {
+            type_t * t = gen_expr(g, args[i]);
+            if (t->kind == TYPE_FLOAT || t->kind == TYPE_STRUCT)
+                error_at(args[i]->pos, "syscall arguments must be integers or pointers");
+        }
+        emit(g, IR_SYSCALL, args.count);
+        return type_prim(TYPE_INT);
+    }
+    if (str_eq(name, "__clone"))
+    {
+        if (args.count != 5)
+            error_at(pos, "__clone(flags, stack_top, ctid_ptr, fn, arg) takes 5 arguments");
+        for (int i = 0; i < args.count; i++) gen_expr(g, args[i]);
+        emit(g, IR_CLONE);
+        return type_prim(TYPE_INT);
+    }
+    if (str_eq(name, "__atomic_xchg")) // atomically swap *p and v, return the old value
+    {
+        if (args.count != 2) error_at(pos, "__atomic_xchg(ptr, value) takes 2 arguments");
+        type_t * pt = gen_expr(g, args[0]);
+        if (pt->kind != TYPE_PTR) error_at(args[0]->pos, "__atomic_xchg needs a pointer");
+        gen_expr(g, args[1]);
+        emit(g, IR_XCHG);
+        return type_prim(TYPE_INT);
+    }
+    // runtime anchors used by std's crash tracer (0 when the target lacks them)
+    if (str_eq(name, "__func_table") || str_eq(name, "__crash_entry") || str_eq(name, "__sigreturn_entry"))
+    {
+        if (args.count != 0) error_at(pos, "%s takes no arguments", name);
+        int which = str_eq(name, "__func_table") ? 0 : str_eq(name, "__crash_entry") ? 1 : 2;
+        emit(g, IR_PUSH_RT, which);
+        return which == 0 ? type_ptr(type_prim(TYPE_CHAR)) : type_prim(TYPE_INT);
+    }
+    if (str_eq(name, "__ccall")) // call into C code (system v abi): __ccall(fn, a, b, ...)
+    {
+        if (args.count < 1 || args.count > 7)
+            error_at(pos, "__ccall takes a function address plus up to 6 arguments");
+        for (int i = 1; i < args.count; i++)
+        {
+            type_t * t = gen_expr(g, args[i]);
+            if (t->kind == TYPE_FLOAT || t->kind == TYPE_STRUCT)
+                error_at(args[i]->pos, "__ccall arguments must be integers or pointers");
+        }
+        gen_expr(g, args[0]); // function address on top
+        emit(g, IR_CALL_ABI, args.count - 1);
+        return type_prim(TYPE_INT);
+    }
+
+    // ---- infer argument types (throwaway generation) ----
+    list_t<type_t*> arg_types = {};
+    list_t<bool>    arg_lvalue = {};
+    for (int i = 0; i < args.count; i++)
+    {
+        push(arg_types, infer_type(g, args[i]));
+        push(arg_lvalue, is_lvalue_node(g, args[i]));
+    }
+
+    candidate_t cand;
+    resolve_overload(*g.sema, name, arg_types, arg_lvalue, ufcs_obj, pos, true, &cand);
+    func_inst_t * inst = get_instance(*g.sema, cand.node, cand.bindings, pos);
+
+    emit_call_args(g, inst->param_types, args, ufcs_obj);
+
+    // fill in trailing default values the caller left out
+    ast_node_t * params = func_params_node(inst->node);
+    for (int i = args.count; i < inst->param_types.count; i++)
+    {
+        type_t * pt = inst->param_types[i];
+        type_t * at = gen_expr(g, params->children[i]->children[1]);
+        if (pt->kind == TYPE_STRUCT)
+        {
+            int tmp = alloc_temp(g, type_size(pt));
+            emit(g, IR_LOCAL_ADDR, tmp);
+            emit(g, IR_COPY, type_size(pt));
+        }
+        else emit_conversion(g, at, pt);
+    }
+
+    free(arg_types.items);
+    free(arg_lvalue.items);
+    return finish_call(g, inst, inst->param_types.count);
+}
+
+static type_t * gen_call(genfn_t & g, ast_node_t * node)
+{
+    ast_node_t * callee = node->children[0];
+    list_t<ast_node_t*> args = {};
+    for (int i = 1; i < node->children.count; i++) push(args, node->children[i]);
+
+    // f(...) where f is a variable holding a function
+    if (callee->kind == AST_IDENT)
+    {
+        local_t * local = find_local(g, callee->name);
+        global_var_t * global = local ? 0 : find_global(*g.sema, callee->name);
+        type_t * vt = local ? local->type : (global ? global->type : 0);
+        if (vt && vt->kind == TYPE_REF) vt = vt->inner;
+        if (vt && vt->kind == TYPE_FUNC)
+            return gen_call_ptr(g, callee, vt, args, node->pos);
+        if (vt)
+            error_at(node->pos, "'%s' is not a function", callee->name);
+        return gen_call_named(g, callee->name, args, false, node->pos);
+    }
+
+    // obj.f(...) / ptr->f(...): field call or ufcs
+    if (callee->kind == AST_MEMBER || callee->kind == AST_ARROW)
+    {
+        ast_node_t * obj = callee->children[0];
+        type_t * ot = infer_type(g, obj);
+        struct_info_t * info = 0;
+        if (ot->kind == TYPE_STRUCT) info = ot->strct;
+        else if (ot->kind == TYPE_PTR && ot->inner->kind == TYPE_STRUCT) info = ot->inner->strct;
+
+        if (info)
+        {
+            field_info_t * field = find_field(info, callee->name);
+            if (field && field->type->kind == TYPE_FUNC)
+                return gen_call_ptr(g, callee, field->type, args, node->pos);
+        }
+
+        // ufcs: v.f(a) -> f(&v, a)      p->f(a) -> f(p, a)
+        list_t<ast_node_t*> full = {};
+        if (callee->kind == AST_MEMBER && ot->kind != TYPE_PTR)
+        {
+            ast_node_t * addr = make_node(AST_UNOP, callee->pos);
+            addr->op = "&";
+            add_child(addr, obj);
+            push(full, addr);
+        }
+        else push(full, obj);
+        for (int i = 0; i < args.count; i++) push(full, args[i]);
+        type_t * result = gen_call_named(g, callee->name, full, true, node->pos);
+        free(full.items);
+        free(args.items);
+        return result;
+    }
+
+    // anything else: an expression producing a function value
+    type_t * ft = infer_type(g, callee);
+    if (ft->kind != TYPE_FUNC)
+        error_at(node->pos, "called value is not a function (type '%s')", type_to_string(ft));
+    return gen_call_ptr(g, callee, ft, args, node->pos);
+}
+
+// ---- binary operations ------------------------------------------------------
+
+struct binop_kinds_t { const char * op; ir_op_t i, u, f; bool cmp; };
+
+static binop_kinds_t g_binop_kinds[] = {
+    { "+",  IR_ADD, IR_ADD,  IR_FADD, false },
+    { "-",  IR_SUB, IR_SUB,  IR_FSUB, false },
+    { "*",  IR_MUL, IR_MUL,  IR_FMUL, false },
+    { "/",  IR_DIV, IR_UDIV, IR_FDIV, false },
+    { "%",  IR_MOD, IR_UMOD, IR_NOP,  false },
+    { "&",  IR_AND, IR_AND,  IR_NOP,  false },
+    { "|",  IR_OR,  IR_OR,   IR_NOP,  false },
+    { "^",  IR_XOR, IR_XOR,  IR_NOP,  false },
+    { "<<", IR_SHL, IR_SHL,  IR_NOP,  false },
+    { ">>", IR_SAR, IR_SHR,  IR_NOP,  false },
+    { "==", IR_EQ,  IR_EQ,   IR_FEQ,  true },
+    { "!=", IR_NE,  IR_NE,   IR_FNE,  true },
+    { "<",  IR_LT,  IR_ULT,  IR_FLT,  true },
+    { "<=", IR_LE,  IR_ULE,  IR_FLE,  true },
+    { ">",  IR_GT,  IR_UGT,  IR_FGT,  true },
+    { ">=", IR_GE,  IR_UGE,  IR_FGE,  true },
+};
+
+static binop_kinds_t * find_binop(const char * op)
+{
+    for (size_t i = 0; i < sizeof(g_binop_kinds) / sizeof(g_binop_kinds[0]); i++)
+        if (str_eq(g_binop_kinds[i].op, op)) return &g_binop_kinds[i];
+    return 0;
+}
+
+// both operands (converted to `common`) are on the stack; emit the operation.
+static type_t * emit_binop(genfn_t & g, const char * op, type_t * common, src_pos_t pos)
+{
+    binop_kinds_t * k = find_binop(op);
+    if (!k) error_at(pos, "unsupported operator '%s'", op);
+    if (common->kind == TYPE_FLOAT)
+    {
+        if (k->f == IR_NOP) error_at(pos, "operator '%s' does not apply to floats", op);
+        emit(g, k->f);
+        return k->cmp ? type_prim(TYPE_BOOL) : type_prim(TYPE_FLOAT);
+    }
+    bool uns = common->kind == TYPE_UINT || common->kind == TYPE_PTR;
+    emit(g, uns ? k->u : k->i);
+    if (k->cmp) return type_prim(TYPE_BOOL);
+    return common->kind == TYPE_PTR ? common : common;
+}
+
+// pick the arithmetic common type of two operand types
+static type_t * common_type(type_t * a, type_t * b)
+{
+    if (a->kind == TYPE_FLOAT || b->kind == TYPE_FLOAT) return type_prim(TYPE_FLOAT);
+    if (a->kind == TYPE_PTR) return a;
+    if (b->kind == TYPE_PTR) return b;
+    if (a->kind == TYPE_FUNC) return a;
+    if (b->kind == TYPE_FUNC) return b;
+    if (a->kind == TYPE_UINT || b->kind == TYPE_UINT) return type_prim(TYPE_UINT);
+    return type_prim(TYPE_INT);
+}
+
+// generate lhs/rhs with promotion, then the op. handles pointer arithmetic
+// and struct operator overloading.
+static type_t * gen_binop(genfn_t & g, ast_node_t * node)
+{
+    const char * op = node->op;
+    ast_node_t * lhs = node->children[0];
+    ast_node_t * rhs = node->children[1];
+
+    // short circuit && / ||
+    if (str_eq(op, "&&") || str_eq(op, "||"))
+    {
+        bool is_and = str_eq(op, "&&");
+        int l_short = new_label(g);
+        int l_end   = new_label(g);
+        type_t * lt = gen_expr(g, lhs);
+        gen_truthy(g, lt);
+        emit(g, is_and ? IR_JZ : IR_JNZ, l_short);
+        type_t * rt = gen_expr(g, rhs);
+        gen_truthy(g, rt);
+        emit(g, is_and ? IR_JZ : IR_JNZ, l_short);
+        emit(g, IR_PUSH_INT, is_and ? 1 : 0);
+        emit(g, IR_JMP, l_end);
+        emit(g, IR_LABEL, l_short);
+        emit(g, IR_PUSH_INT, is_and ? 0 : 1);
+        emit(g, IR_LABEL, l_end);
+        return type_prim(TYPE_BOOL);
+    }
+
+    type_t * lt = infer_type(g, lhs);
+    type_t * rt = infer_type(g, rhs);
+
+    // struct operands -> operator overload:  a + b  ->  operator+(a, b)
+    if (lt->kind == TYPE_STRUCT || rt->kind == TYPE_STRUCT)
+    {
+        list_t<ast_node_t*> args = {};
+        push(args, lhs);
+        push(args, rhs);
+        type_t * result = gen_call_named(g, str_format("operator%s", op), args, false, node->pos);
+        free(args.items);
+        return result;
+    }
+
+    // pointer arithmetic
+    bool l_ptr = lt->kind == TYPE_PTR || lt->kind == TYPE_ARRAY;
+    bool r_ptr = rt->kind == TYPE_PTR || rt->kind == TYPE_ARRAY;
+    if ((l_ptr || r_ptr) && (str_eq(op, "+") || str_eq(op, "-")))
+    {
+        if (l_ptr && r_ptr) // ptr - ptr => element count
+        {
+            if (!str_eq(op, "-")) error_at(node->pos, "cannot add two pointers");
+            gen_expr(g, lhs);
+            gen_expr(g, rhs);
+            emit(g, IR_SUB);
+            int es = type_size(lt->inner);
+            if (es > 1) { emit(g, IR_PUSH_INT, es); emit(g, IR_DIV); }
+            return type_prim(TYPE_INT);
+        }
+        ast_node_t * pnode = l_ptr ? lhs : rhs;
+        ast_node_t * inode = l_ptr ? rhs : lhs;
+        type_t * pt = l_ptr ? lt : rt;
+        int es = type_size(pt->inner);
+        gen_expr(g, pnode);
+        type_t * it = gen_expr(g, inode);
+        if (!is_int_family(it)) error_at(inode->pos, "pointer offset must be an integer");
+        if (es > 1) { emit(g, IR_PUSH_INT, es); emit(g, IR_MUL); }
+        emit(g, str_eq(op, "+") ? IR_ADD : IR_SUB);
+        return pt->kind == TYPE_ARRAY ? type_ptr(pt->inner) : pt;
+    }
+
+    type_t * common = common_type(lt, rt);
+    type_t * a = gen_expr(g, lhs);
+    if (common->kind == TYPE_FLOAT) emit_conversion(g, a, common);
+    type_t * b = gen_expr(g, rhs);
+    if (common->kind == TYPE_FLOAT) emit_conversion(g, b, common);
+    return emit_binop(g, op, common, node->pos);
+}
+
+// ---- assignment / inc-dec ---------------------------------------------------
+
+// store the value on the stack into the address on the stack (value below
+// addr); pushes the stored value back. structs use IR_COPY.
+static void emit_store(genfn_t & g, type_t * t)
+{
+    if (t->kind == TYPE_STRUCT || t->kind == TYPE_ARRAY) emit(g, IR_COPY, type_size(t));
+    else emit(g, IR_STORE, type_size(t) < 8 ? 1 : 8);
+}
+
+static type_t * gen_assign(genfn_t & g, ast_node_t * node)
+{
+    ast_node_t * lhs = node->children[0];
+    ast_node_t * rhs = node->children[1];
+
+    if (str_eq(node->op, "="))
+    {
+        type_t * lt = infer_type(g, lhs);
+        if (rhs->kind == AST_INIT_LIST)
+        {
+            gen_addr(g, lhs);
+            gen_init_target(g, lt, rhs, node->pos);
+            emit(g, IR_PUSH_INT, 0); // an init-list assignment has no useful value
+            return type_prim(TYPE_INT);
+        }
+        type_t * rt = gen_expr(g, rhs);
+        convert_or_error(g, rt, lt, node->pos);
+        gen_addr(g, lhs);
+        emit_store(g, lt);
+        return lt;
+    }
+
+    // compound: a op= b   =>   a = a op b   (a's address evaluated once)
+    char op[4] = {};
+    memcpy(op, node->op, strlen(node->op) - 1); // "+=" -> "+", "<<=" -> "<<"
+
+    type_t * rt = infer_type(g, rhs);
+    int tmp = alloc_temp(g, 8);
+
+    type_t * lt = gen_addr(g, lhs);
+    if (lt->kind == TYPE_STRUCT)
+        error_at(node->pos, "compound assignment is not supported on structs");
+    emit(g, IR_LOCAL_ADDR, tmp);
+    emit(g, IR_STORE, 8);                       // save the address
+    emit(g, IR_LOAD, type_size(lt) < 8 ? 1 : 8); // current value
+
+    if (lt->kind == TYPE_PTR) // ptr += n
+    {
+        type_t * it = gen_expr(g, rhs);
+        if (!is_int_family(it)) error_at(rhs->pos, "pointer offset must be an integer");
+        int es = type_size(lt->inner);
+        if (es > 1) { emit(g, IR_PUSH_INT, es); emit(g, IR_MUL); }
+        if (str_eq(op, "+")) emit(g, IR_ADD);
+        else if (str_eq(op, "-")) emit(g, IR_SUB);
+        else error_at(node->pos, "operator '%s=' does not apply to pointers", op);
+    }
+    else
+    {
+        type_t * common = common_type(lt, rt);
+        emit_conversion(g, lt, common);
+        type_t * rt2 = gen_expr(g, rhs);
+        emit_conversion(g, rt2, common);
+        emit_binop(g, op, common, node->pos);
+        if (common->kind == TYPE_FLOAT && lt->kind != TYPE_FLOAT) emit(g, IR_F2I);
+    }
+
+    emit(g, IR_LOCAL_ADDR, tmp);
+    emit(g, IR_LOAD, 8);
+    emit(g, IR_STORE, type_size(lt) < 8 ? 1 : 8);
+    return lt;
+}
+
+static type_t * gen_incdec(genfn_t & g, ast_node_t * node, bool postfix)
+{
+    bool inc = str_eq(node->op, "++");
+    int tmp = alloc_temp(g, 8);
+
+    type_t * t = gen_addr(g, node->children[0]);
+    if (!is_int_family(t) && t->kind != TYPE_PTR)
+        error_at(node->pos, "'%s' needs an integer or pointer operand", node->op);
+    int delta = t->kind == TYPE_PTR ? type_size(t->inner) : 1;
+    int size  = type_size(t) < 8 ? 1 : 8;
+
+    emit(g, IR_LOCAL_ADDR, tmp);
+    emit(g, IR_STORE, 8);   // save address, stack: [addr]
+    emit(g, IR_LOAD, size); // stack: [old]
+    if (postfix) emit(g, IR_DUP);
+    emit(g, IR_PUSH_INT, delta);
+    emit(g, inc ? IR_ADD : IR_SUB); // [old?, new]
+    emit(g, IR_LOCAL_ADDR, tmp);
+    emit(g, IR_LOAD, 8);
+    emit(g, IR_STORE, size); // stores new, pushes new
+    if (postfix) emit(g, IR_POP); // drop new, keep old
+    return t;
+}
+
+// ---- initializer lists ------------------------------------------------------
+
+// the target address is on the stack; fill it from `init` (consumes the addr).
+static void gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_pos_t pos)
+{
+    int tmp = alloc_temp(g, 8);
+    emit(g, IR_LOCAL_ADDR, tmp);
+    emit(g, IR_STORE, 8);
+    emit(g, IR_POP);
+
+    if (init->kind != AST_INIT_LIST) // plain expression initializer
+    {
+        if (type->kind == TYPE_STRUCT || type->kind == TYPE_ARRAY)
+        {
+            type_t * vt = gen_expr(g, init);
+            if (!type_equal(vt, type))
+                error_at(pos, "cannot initialize '%s' from '%s'",
+                         type_to_string(type), type_to_string(vt));
+            emit(g, IR_LOCAL_ADDR, tmp);
+            emit(g, IR_LOAD, 8);
+            emit(g, IR_COPY, type_size(type));
+            emit(g, IR_POP);
+        }
+        else
+        {
+            type_t * vt = gen_expr(g, init);
+            convert_or_error(g, vt, type, pos);
+            emit(g, IR_LOCAL_ADDR, tmp);
+            emit(g, IR_LOAD, 8);
+            emit(g, IR_STORE, type_size(type) < 8 ? 1 : 8);
+            emit(g, IR_POP);
+        }
+        return;
+    }
+
+    // zero everything first: {} and {0} mean "all zero", and partial
+    // initializers leave the rest zeroed - like modern c++.
+    emit(g, IR_LOCAL_ADDR, tmp);
+    emit(g, IR_LOAD, 8);
+    emit(g, IR_ZERO, type_size(type));
+    emit(g, IR_POP);
+
+    if (type->kind == TYPE_STRUCT)
+    {
+        struct_info_t * info = type->strct;
+        int next_field = 0;
+        for (int i = 0; i < init->children.count; i++)
+        {
+            ast_node_t * item = init->children[i];
+            field_info_t * field;
+            if (item->name && item->name[0]) // {.name = value}
+            {
+                field = find_field(info, item->name);
+                if (!field) error_at(item->pos, "'%s' has no field '%s'", info->name, item->name);
+                for (int fi = 0; fi < info->fields.count; fi++)
+                    if (&info->fields[fi] == field) next_field = fi + 1;
+            }
+            else
+            {
+                if (next_field >= info->fields.count)
+                    error_at(item->pos, "too many initializers for '%s'", info->name);
+                field = &info->fields[next_field++];
+            }
+            // `0` in a brace initializer means "leave it zeroed", whatever the
+            // field type (this is what makes the classic `= {0}` work).
+            ast_node_t * value = item->children[0];
+            if (value->kind == AST_INT_LIT && value->int_val == 0) continue;
+            // compute the field address, then recurse
+            emit(g, IR_LOCAL_ADDR, tmp);
+            emit(g, IR_LOAD, 8);
+            if (field->offset) { emit(g, IR_PUSH_INT, field->offset); emit(g, IR_ADD); }
+            gen_init_target(g, field->type, item->children[0], item->pos);
+        }
+    }
+    else if (type->kind == TYPE_ARRAY)
+    {
+        int es = type_size(type->inner);
+        if (init->children.count > type->array_size)
+            error_at(init->pos, "too many initializers (%d) for array of %d",
+                     init->children.count, type->array_size);
+        for (int i = 0; i < init->children.count; i++)
+        {
+            ast_node_t * item = init->children[i];
+            if (item->name && item->name[0])
+                error_at(item->pos, "designated initializers only apply to structs");
+            emit(g, IR_LOCAL_ADDR, tmp);
+            emit(g, IR_LOAD, 8);
+            if (i * es != 0) { emit(g, IR_PUSH_INT, i * es); emit(g, IR_ADD); }
+            gen_init_target(g, type->inner, item->children[0], item->pos);
+        }
+    }
+    else // scalar with braces: int x = {5}
+    {
+        if (init->children.count > 1)
+            error_at(init->pos, "too many initializers for a scalar");
+        if (init->children.count == 1)
+        {
+            emit(g, IR_LOCAL_ADDR, tmp);
+            emit(g, IR_LOAD, 8);
+            gen_init_target(g, type, init->children[0]->children[0], pos);
+        }
+    }
+}
+
+// ---- defer ------------------------------------------------------------------
+
+// emit the pending defers above `base`, newest first, without popping them
+// (an early `return` must not steal them from the fallthrough path).
+static void gen_defers(genfn_t & g, int base)
+{
+    if (g.defers.count <= base) return;
+    bool saved_in = g.in_defer;
+    g.in_defer = true;
+
+    // a defer body cannot break/continue out of enclosing loops
+    list_t<int> sb = g.break_labels, sc = g.continue_labels;
+    list_t<int> sbd = g.break_defer_base, scd = g.continue_defer_base;
+    g.break_labels = {}; g.continue_labels = {};
+    g.break_defer_base = {}; g.continue_defer_base = {};
+
+    for (int i = g.defers.count - 1; i >= base; i--)
+        gen_stmt(g, g.defers[i]);
+
+    free(g.break_labels.items); free(g.continue_labels.items);
+    free(g.break_defer_base.items); free(g.continue_defer_base.items);
+    g.break_labels = sb; g.continue_labels = sc;
+    g.break_defer_base = sbd; g.continue_defer_base = scd;
+    g.in_defer = saved_in;
+}
+
+// ---- --safe checks ------------------------------------------------------------
+
+// call std's __panic("<what> at file:line") - the caller emits the test/jump.
+static void emit_panic_call(genfn_t & g, const char * what, src_pos_t pos)
+{
+    const char * msg = str_format("%s at %s:%d", what,
+                                  pos.file ? pos.file->path : "?", pos.line);
+    list_t<type_t*> ts = {};
+    list_t<bool> lv = {};
+    push(ts, type_ptr(type_prim(TYPE_CHAR)));
+    push(lv, false);
+    candidate_t cand;
+    if (resolve_overload(*g.sema, "__panic", ts, lv, false, pos, false, &cand))
+    {
+        func_inst_t * inst = get_instance(*g.sema, cand.node, cand.bindings, pos);
+        emit(g, IR_PUSH_STR, intern_string(*g.sema, msg, (int)strlen(msg)));
+        emit(g, IR_CALL, inst->index, 1);
+        emit(g, IR_POP);
+    }
+    free(ts.items);
+    free(lv.items);
+}
+
+// stack top is a pointer that must not be null (left untouched)
+static void emit_null_check(genfn_t & g, src_pos_t pos)
+{
+    if (!g_safe_mode) return;
+    int l_ok = new_label(g);
+    emit(g, IR_DUP);
+    emit(g, IR_JNZ, l_ok);
+    emit_panic_call(g, "null pointer dereference", pos);
+    emit(g, IR_LABEL, l_ok);
+}
+
+// stack top is an index that must satisfy (uint)idx < size (left untouched)
+static void emit_bounds_check(genfn_t & g, int size, src_pos_t pos)
+{
+    if (!g_safe_mode) return;
+    int l_ok = new_label(g);
+    emit(g, IR_DUP);
+    emit(g, IR_PUSH_INT, size);
+    emit(g, IR_ULT);
+    emit(g, IR_JNZ, l_ok);
+    emit_panic_call(g, "index out of range", pos);
+    emit(g, IR_LABEL, l_ok);
+}
+
+// ---- lvalues ----------------------------------------------------------------
+
+static type_t * gen_addr(genfn_t & g, ast_node_t * node)
+{
+    switch (node->kind)
+    {
+        case AST_IDENT:
+        {
+            local_t * local = find_local(g, node->name);
+            if (local)
+            {
+                emit(g, IR_LOCAL_ADDR, local->offset);
+                if (local->type->kind == TYPE_REF) // references auto-deref
+                {
+                    emit(g, IR_LOAD, 8);
+                    return local->type->inner;
+                }
+                return local->type;
+            }
+            global_var_t * global = find_global(*g.sema, node->name);
+            if (global)
+            {
+                emit(g, IR_GLOBAL_ADDR, global->offset);
+                return global->type;
+            }
+            error_at(node->pos, "unknown variable '%s'", node->name);
+        }
+        case AST_MEMBER:
+        case AST_ARROW:
+        {
+            ast_node_t * obj = node->children[0];
+            type_t * ot = infer_type(g, obj);
+            struct_info_t * info = 0;
+            if (node->kind == AST_MEMBER && ot->kind == TYPE_STRUCT)
+            {
+                info = ot->strct;
+                gen_addr(g, obj);
+            }
+            else if (ot->kind == TYPE_PTR && ot->inner->kind == TYPE_STRUCT)
+            {
+                info = ot->inner->strct;
+                gen_expr(g, obj);
+                emit_null_check(g, node->pos);
+            }
+            else
+                error_at(node->pos, "'%s' is not a struct%s", type_to_string(ot),
+                         node->kind == AST_ARROW ? " pointer" : "");
+            field_info_t * field = find_field(info, node->name);
+            if (!field) error_at(node->pos, "'%s' has no field '%s'", info->name, node->name);
+            if (field->offset) { emit(g, IR_PUSH_INT, field->offset); emit(g, IR_ADD); }
+            return field->type;
+        }
+        case AST_INDEX:
+        {
+            ast_node_t * base = node->children[0];
+            type_t * bt = infer_type(g, base);
+            type_t * elem;
+            if (bt->kind == TYPE_ARRAY) { gen_addr(g, base); elem = bt->inner; }
+            else if (bt->kind == TYPE_PTR) { gen_expr(g, base); elem = bt->inner; }
+            else
+            {
+                error_at(node->pos, "cannot index '%s'", type_to_string(bt));
+                return 0;
+            }
+            type_t * it = gen_expr(g, node->children[1]);
+            if (!is_int_family(it)) error_at(node->children[1]->pos, "index must be an integer");
+            if (bt->kind == TYPE_ARRAY) emit_bounds_check(g, bt->array_size, node->pos);
+            int es = type_size(elem);
+            if (es > 1) { emit(g, IR_PUSH_INT, es); emit(g, IR_MUL); }
+            emit(g, IR_ADD);
+            return elem;
+        }
+        case AST_UNOP:
+        {
+            if (str_eq(node->op, "*"))
+            {
+                type_t * t = gen_expr(g, node->children[0]);
+                if (t->kind != TYPE_PTR) error_at(node->pos, "cannot dereference '%s'", type_to_string(t));
+                emit_null_check(g, node->pos);
+                return t->inner;
+            }
+            break;
+        }
+        default: break;
+    }
+    // fall back: struct rvalues (call results, ternaries) already live at an
+    // address, so taking "the address" is just evaluating them.
+    type_t * t = gen_expr(g, node);
+    if (t->kind == TYPE_STRUCT) return t;
+    error_at(node->pos, "expression is not addressable");
+    return 0;
+}
+
+// ---- lambdas ----------------------------------------------------------------
+
+static type_t * gen_lambda(genfn_t & g, ast_node_t * node)
+{
+    func_inst_t * inst = get_instance(*g.sema, node, g.bindings, node->pos);
+    if (!inst->generated) gen_function(*g.sema, inst); // eager: we need its return type
+    emit(g, IR_PUSH_FUNC, inst->index);
+
+    type_t * t = allocate<type_t>(g_arena);
+    t->kind  = TYPE_FUNC;
+    t->inner = inst->ret ? inst->ret : type_prim(TYPE_VOID);
+    for (int i = 0; i < inst->param_types.count; i++) push(t->params, inst->param_types[i]);
+    return t;
+}
+
+// ---- f-strings --------------------------------------------------------------
+
+static type_t * gen_fstring(genfn_t & g, ast_node_t * node)
+{
+    // f"x = {x}!"  =>  concat(concat("x = ", to_str(x)), "!")
+    ast_node_t * acc = 0;
+    for (int i = 0; i < node->children.count; i++)
+    {
+        ast_node_t * part = node->children[i];
+        if (part->kind != AST_STR_LIT)
+        {
+            ast_node_t * call = make_node(AST_CALL, part->pos);
+            add_child(call, synth_ident("to_str", part->pos));
+            add_child(call, part);
+            part = call;
+        }
+        if (!acc) { acc = part; continue; }
+        ast_node_t * call = make_node(AST_CALL, part->pos);
+        add_child(call, synth_ident("concat", part->pos));
+        add_child(call, acc);
+        add_child(call, part);
+        acc = call;
+    }
+    gen_expr(g, acc);
+    return type_ptr(type_prim(TYPE_CHAR));
+}
+
+// ---- expressions ------------------------------------------------------------
+
+static type_t * gen_expr(genfn_t & g, ast_node_t * node)
+{
+    switch (node->kind)
+    {
+        case AST_INT_LIT:
+            emit(g, IR_PUSH_INT, node->int_val);
+            return type_prim(node->op && str_eq(node->op, "u") ? TYPE_UINT : TYPE_INT);
+
+        case AST_FLOAT_LIT:
+        {
+            int64_t bits;
+            memcpy(&bits, &node->float_val, 8);
+            emit(g, IR_PUSH_INT, bits);
+            return type_prim(TYPE_FLOAT);
+        }
+
+        case AST_BOOL_LIT:
+            emit(g, IR_PUSH_INT, node->int_val);
+            return type_prim(TYPE_BOOL);
+
+        case AST_NULL_LIT:
+            emit(g, IR_PUSH_INT, 0);
+            return type_ptr(type_prim(TYPE_VOID));
+
+        case AST_STR_LIT:
+            emit(g, IR_PUSH_STR, intern_string(*g.sema, node->str_val, node->str_len));
+            return type_ptr(type_prim(TYPE_CHAR));
+
+        case AST_FSTRING:
+            return gen_fstring(g, node);
+
+        case AST_IDENT:
+        {
+            local_t * local = find_local(g, node->name);
+            global_var_t * global = local ? 0 : find_global(*g.sema, node->name);
+            if (local || global)
+            {
+                type_t * t = gen_addr(g, node);
+                return load_value(g, t);
+            }
+            constant_t * c = find_constant(*g.sema, node->name); // enum member
+            if (c)
+            {
+                emit(g, IR_PUSH_INT, c->value);
+                return type_prim(TYPE_INT);
+            }
+            // maybe a function used as a value
+            for (int i = 0; i < g.sema->func_srcs.count; i++)
+            {
+                ast_node_t * fn = g.sema->func_srcs[i];
+                if (!str_eq(fn->name, node->name)) continue;
+                if (fn->template_params.count)
+                    error_at(node->pos, "cannot take the address of template '%s' "
+                             "(call it, or wrap it in a lambda)", node->name);
+                list_t<binding_t> none = {};
+                func_inst_t * inst = get_instance(*g.sema, fn, none, node->pos);
+                emit(g, IR_PUSH_FUNC, inst->index);
+                type_t * t = allocate<type_t>(g_arena);
+                t->kind  = TYPE_FUNC;
+                t->inner = inst->ret;
+                for (int k = 0; k < inst->param_types.count; k++) push(t->params, inst->param_types[k]);
+                return t;
+            }
+            error_at(node->pos, "unknown identifier '%s'", node->name);
+        }
+
+        case AST_MEMBER: case AST_ARROW: case AST_INDEX:
+        {
+            type_t * t = gen_addr(g, node);
+            return load_value(g, t);
+        }
+
+        case AST_CALL:    return gen_call(g, node);
+        case AST_BINOP:   return gen_binop(g, node);
+        case AST_ASSIGN:  return gen_assign(g, node);
+        case AST_LAMBDA:  return gen_lambda(g, node);
+        case AST_POSTOP:  return gen_incdec(g, node, true);
+
+        case AST_UNOP:
+        {
+            const char * op = node->op;
+            if (str_eq(op, "&"))
+            {
+                type_t * t = gen_addr(g, node->children[0]);
+                return type_ptr(t);
+            }
+            if (str_eq(op, "*"))
+            {
+                type_t * t = gen_addr(g, node); // gen_addr handles the deref
+                return load_value(g, t);
+            }
+            if (str_eq(op, "++") || str_eq(op, "--"))
+                return gen_incdec(g, node, false);
+
+            type_t * t = gen_expr(g, node->children[0]);
+            if (str_eq(op, "-"))
+            {
+                if (t->kind == TYPE_FLOAT) { emit(g, IR_FNEG); return t; }
+                if (!is_int_family(t)) error_at(node->pos, "cannot negate '%s'", type_to_string(t));
+                emit(g, IR_NEG);
+                return t->kind == TYPE_UINT ? t : type_prim(TYPE_INT);
+            }
+            if (str_eq(op, "!"))
+            {
+                gen_truthy(g, t);
+                emit(g, IR_LNOT);
+                return type_prim(TYPE_BOOL);
+            }
+            if (str_eq(op, "~"))
+            {
+                if (!is_int_family(t)) error_at(node->pos, "'~' needs an integer");
+                emit(g, IR_BNOT);
+                return t;
+            }
+            error_at(node->pos, "unsupported unary operator '%s'", op);
+        }
+
+        case AST_TERNARY:
+        {
+            int l_else = new_label(g);
+            int l_end  = new_label(g);
+            type_t * ct = gen_expr(g, node->children[0]);
+            gen_truthy(g, ct);
+            emit(g, IR_JZ, l_else);
+
+            type_t * at = infer_type(g, node->children[1]);
+            type_t * bt = infer_type(g, node->children[2]);
+            type_t * common = at;
+            if (!type_equal(at, bt))
+            {
+                if ((at->kind == TYPE_FLOAT || bt->kind == TYPE_FLOAT)
+                    && (is_int_family(at) || at->kind == TYPE_FLOAT)
+                    && (is_int_family(bt) || bt->kind == TYPE_FLOAT))
+                    common = type_prim(TYPE_FLOAT);
+                else if (is_int_family(at) && is_int_family(bt))
+                    common = common_type(at, bt);
+                else if (at->kind == TYPE_PTR && bt->kind == TYPE_PTR)
+                    common = at->inner->kind == TYPE_VOID ? bt : at;
+                else
+                    error_at(node->pos, "ternary branches have different types ('%s' vs '%s')",
+                             type_to_string(at), type_to_string(bt));
+            }
+            type_t * t1 = gen_expr(g, node->children[1]);
+            emit_conversion(g, t1, common);
+            emit(g, IR_JMP, l_end);
+            emit(g, IR_LABEL, l_else);
+            type_t * t2 = gen_expr(g, node->children[2]);
+            emit_conversion(g, t2, common);
+            emit(g, IR_LABEL, l_end);
+            return common;
+        }
+
+        case AST_CAST:
+        {
+            type_t * to = resolve_type(*g.sema, node->children[0], g.bindings);
+            type_t * from = gen_expr(g, node->children[1]);
+            if (type_equal(from, to)) return to;
+            if (to->kind == TYPE_FLOAT)
+            {
+                if (is_int_family(from)) emit(g, from->kind == TYPE_UINT ? IR_U2F : IR_I2F);
+                else if (from->kind != TYPE_FLOAT) error_at(node->pos, "cannot cast '%s' to float", type_to_string(from));
+                return to;
+            }
+            if (from->kind == TYPE_FLOAT)
+            {
+                if (!is_int_family(to)) error_at(node->pos, "cannot cast float to '%s'", type_to_string(to));
+                emit(g, IR_F2I);
+                if (to->kind == TYPE_CHAR) { emit(g, IR_PUSH_INT, 0xff); emit(g, IR_AND); }
+                return to;
+            }
+            if (to->kind == TYPE_STRUCT || from->kind == TYPE_STRUCT)
+                error_at(node->pos, "cannot cast between struct types");
+            if (to->kind == TYPE_CHAR) { emit(g, IR_PUSH_INT, 0xff); emit(g, IR_AND); }
+            if (to->kind == TYPE_BOOL) { emit(g, IR_PUSH_INT, 0); emit(g, IR_NE); }
+            return to; // int <-> uint <-> ptr conversions are free
+        }
+
+        case AST_SIZEOF:
+        {
+            type_t * t = resolve_type(*g.sema, node->children[0], g.bindings);
+            emit(g, IR_PUSH_INT, type_size(t));
+            return type_prim(TYPE_INT);
+        }
+
+        case AST_TUPLE_LIT: // (a, b) -> a value of the anonymous struct "(A, B)"
+        {
+            list_t<type_t*> types = {};
+            for (int i = 0; i < node->children.count; i++)
+            {
+                type_t * t = infer_type(g, node->children[i]);
+                if (t->kind == TYPE_REF) t = t->inner;
+                if (t->kind == TYPE_VOID)
+                    error_at(node->children[i]->pos, "tuple elements cannot be void");
+                push(types, t);
+            }
+            type_t * tt = tuple_type(*g.sema, types);
+            free(types.items);
+
+            struct_info_t * info = tt->strct;
+            int tmp = alloc_temp(g, info->size);
+            for (int i = 0; i < node->children.count; i++)
+            {
+                field_info_t & f = info->fields[i];
+                type_t * t = gen_expr(g, node->children[i]);
+                if (f.type->kind == TYPE_STRUCT || f.type->kind == TYPE_ARRAY)
+                {
+                    emit(g, IR_LOCAL_ADDR, tmp + f.offset);
+                    emit(g, IR_COPY, type_size(f.type));
+                }
+                else
+                {
+                    emit_conversion(g, t, f.type);
+                    emit(g, IR_LOCAL_ADDR, tmp + f.offset);
+                    emit(g, IR_STORE, type_size(f.type) < 8 ? 1 : 8);
+                }
+                emit(g, IR_POP);
+            }
+            emit(g, IR_LOCAL_ADDR, tmp);
+            return tt;
+        }
+
+        case AST_INIT_LIST:
+            error_at(node->pos, "initializer lists are only valid as initializers "
+                     "(let has no target type to build)");
+
+        default:
+            error_at(node->pos, "invalid expression");
+    }
+    return 0;
+}
+
+// ---- statements -------------------------------------------------------------
+
+static void gen_var_stmt(genfn_t & g, ast_node_t * node)
+{
+    ast_node_t * type_node = node->children[0];
+    ast_node_t * init = node->children.count > 1 ? node->children[1] : 0;
+
+    type_t * type;
+    if (type_node->kind == AST_NOP) // let: infer
+    {
+        if (!init || init->kind == AST_INIT_LIST)
+            error_at(node->pos, "'let %s' cannot infer a type from an initializer list "
+                     "(name the type instead)", node->name);
+        type = infer_type(g, init);
+        if (type->kind == TYPE_VOID) error_at(node->pos, "cannot infer 'void' for '%s'", node->name);
+        if (type->kind == TYPE_REF)  type = type->inner;
+    }
+    else
+    {
+        type = resolve_type(*g.sema, type_node, g.bindings);
+        if (type->kind == TYPE_ARRAY && type->array_size == 0)
+        {
+            if (!init || init->kind != AST_INIT_LIST)
+                error_at(node->pos, "array '%s[]' needs an initializer list to size it", node->name);
+            type = type_array(type->inner, init->children.count);
+        }
+        if (type->kind == TYPE_VOID || type->kind == TYPE_REF)
+            error_at(node->pos, "variables cannot be of type '%s'", type_to_string(type));
+    }
+
+    local_t * local = add_local(g, node->name, type, node->pos);
+
+    emit(g, IR_LOCAL_ADDR, local->offset);
+    if (init)
+    {
+        gen_init_target(g, type, init, node->pos);
+    }
+    else // everything is zero initialized: no uninitialized memory, ever.
+    {
+        emit(g, IR_ZERO, type_size(type) < 8 ? 8 : type_size(type));
+        emit(g, IR_POP);
+    }
+}
+
+static void gen_switch(genfn_t & g, ast_node_t * node)
+{
+    type_t * vt = infer_type(g, node->children[0]);
+    bool is_string = vt->kind == TYPE_PTR && vt->inner->kind == TYPE_CHAR;
+    if (!is_int_family(vt) && !is_string && vt->kind != TYPE_PTR)
+        error_at(node->pos, "cannot switch on '%s'", type_to_string(vt));
+
+    int tmp = alloc_temp(g, 8);
+    gen_expr(g, node->children[0]);
+    emit(g, IR_LOCAL_ADDR, tmp);
+    emit(g, IR_STORE, 8);
+    emit(g, IR_POP);
+
+    int l_end = new_label(g);
+    int l_default = -1;
+    list_t<int> body_labels = {};
+
+    // tests, in order
+    for (int i = 1; i < node->children.count; i++)
+    {
+        ast_node_t * c = node->children[i];
+        int label = new_label(g);
+        push(body_labels, label);
+        if (c->kind == AST_DEFAULT) { l_default = label; continue; }
+
+        emit(g, IR_LOCAL_ADDR, tmp);
+        emit(g, IR_LOAD, 8);
+        type_t * ct = gen_expr(g, c->children[0]);
+        if (is_string)
+        {
+            if (ct->kind != TYPE_PTR || ct->inner->kind != TYPE_CHAR)
+                error_at(c->pos, "case label must be a string here");
+            list_t<type_t*> ts = {};
+            list_t<bool> lv = {};
+            push(ts, vt); push(ts, vt);
+            push(lv, false); push(lv, false);
+            candidate_t cand;
+            resolve_overload(*g.sema, "str_eq", ts, lv, false, c->pos, true, &cand);
+            func_inst_t * inst = get_instance(*g.sema, cand.node, cand.bindings, c->pos);
+            emit(g, IR_CALL, inst->index, 2);
+            free(ts.items); free(lv.items);
+        }
+        else
+        {
+            emit_conversion(g, ct, common_type(vt, ct));
+            emit(g, IR_EQ);
+        }
+        emit(g, IR_JNZ, label);
+    }
+    emit(g, IR_JMP, l_default >= 0 ? l_default : l_end);
+
+    // bodies, in order (fallthrough works like c)
+    push(g.break_labels, l_end);
+    push(g.break_defer_base, g.defers.count);
+    for (int i = 1; i < node->children.count; i++)
+    {
+        ast_node_t * c = node->children[i];
+        emit(g, IR_LABEL, body_labels[i - 1]);
+        int first_stmt = c->kind == AST_CASE ? 1 : 0;
+        for (int s = first_stmt; s < c->children.count; s++)
+            gen_stmt(g, c->children[s]);
+    }
+    pop(g.break_labels);
+    pop(g.break_defer_base);
+    emit(g, IR_LABEL, l_end);
+    free(body_labels.items);
+}
+
+static void gen_stmt(genfn_t & g, ast_node_t * node)
+{
+    switch (node->kind)
+    {
+        case AST_NOP: return;
+
+        case AST_BLOCK:
+        {
+            bool scoped = !(node->op && str_eq(node->op, "no_scope"));
+            int dbase = g.defers.count;
+            if (scoped) push_scope(g);
+            for (int i = 0; i < node->children.count; i++)
+                gen_stmt(g, node->children[i]);
+            if (scoped)
+            {
+                gen_defers(g, dbase);       // scope exit: run this block's defers
+                g.defers.count = dbase;
+                pop_scope(g);
+            }
+            return;
+        }
+
+        case AST_DEFER:
+            if (g.in_defer) error_at(node->pos, "defer inside defer is not allowed");
+            push(g.defers, node->children[0]);
+            return;
+
+        case AST_VAR: gen_var_stmt(g, node); return;
+
+        case AST_LET_TUPLE: // let x, y = get_pos()
+        {
+            type_t * t = gen_expr(g, node->children[0]); // tuple address
+            if (!is_tuple(t))
+                error_at(node->pos, "'let a, b = ...' needs a call returning "
+                         "multiple values (got '%s')", type_to_string(t));
+            struct_info_t * info = t->strct;
+            if (info->fields.count != node->template_params.count)
+                error_at(node->pos, "call returns %d values, but %d names given",
+                         info->fields.count, node->template_params.count);
+
+            int tmp = alloc_temp(g, 8);
+            emit(g, IR_LOCAL_ADDR, tmp);
+            emit(g, IR_STORE, 8); // save the tuple address
+            emit(g, IR_POP);
+
+            for (int i = 0; i < info->fields.count; i++)
+            {
+                field_info_t & f = info->fields[i];
+                local_t * local = add_local(g, node->template_params[i], f.type, node->pos);
+                emit(g, IR_LOCAL_ADDR, tmp);
+                emit(g, IR_LOAD, 8);
+                if (f.offset) { emit(g, IR_PUSH_INT, f.offset); emit(g, IR_ADD); }
+                if (f.type->kind == TYPE_STRUCT || f.type->kind == TYPE_ARRAY)
+                {
+                    emit(g, IR_LOCAL_ADDR, local->offset);
+                    emit(g, IR_COPY, type_size(f.type));
+                }
+                else
+                {
+                    emit(g, IR_LOAD, type_size(f.type) < 8 ? 1 : 8);
+                    emit(g, IR_LOCAL_ADDR, local->offset);
+                    emit(g, IR_STORE, type_size(f.type) < 8 ? 1 : 8);
+                }
+                emit(g, IR_POP);
+            }
+            return;
+        }
+
+        case AST_EXPR_STMT:
+        {
+            gen_expr(g, node->children[0]);
+            emit(g, IR_POP);
+            return;
+        }
+
+        case AST_IF:
+        {
+            int l_else = new_label(g);
+            int l_end  = new_label(g);
+            type_t * ct = gen_expr(g, node->children[0]);
+            gen_truthy(g, ct);
+            emit(g, IR_JZ, l_else);
+            gen_stmt(g, node->children[1]);
+            emit(g, IR_JMP, l_end);
+            emit(g, IR_LABEL, l_else);
+            if (node->children.count > 2) gen_stmt(g, node->children[2]);
+            emit(g, IR_LABEL, l_end);
+            return;
+        }
+
+        case AST_WHILE:
+        {
+            int l_cond = new_label(g);
+            int l_end  = new_label(g);
+            emit(g, IR_LABEL, l_cond);
+            type_t * ct = gen_expr(g, node->children[0]);
+            gen_truthy(g, ct);
+            emit(g, IR_JZ, l_end);
+            push(g.break_labels, l_end);
+            push(g.continue_labels, l_cond);
+            push(g.break_defer_base, g.defers.count);
+            push(g.continue_defer_base, g.defers.count);
+            gen_stmt(g, node->children[1]);
+            pop(g.break_labels);
+            pop(g.continue_labels);
+            pop(g.break_defer_base);
+            pop(g.continue_defer_base);
+            emit(g, IR_JMP, l_cond);
+            emit(g, IR_LABEL, l_end);
+            return;
+        }
+
+        case AST_FOR_IN:
+        {
+            push_scope(g);
+            int dbase = g.defers.count;
+            int l_cond = new_label(g);
+            int l_inc  = new_label(g);
+            int l_end  = new_label(g);
+            bool range = str_eq(node->op, "range");
+            ast_node_t * body = node->children[range ? 2 : 1];
+
+            local_t * var = 0;
+            int end_tmp = alloc_temp(g, 8);   // range end / array base
+            int idx_tmp = alloc_temp(g, 8);   // array index
+
+            int elem_size = 0, count = 0;
+            if (range) // for (i in a..b)
+            {
+                var = add_local(g, node->name, type_prim(TYPE_INT), node->pos);
+                type_t * st = gen_expr(g, node->children[0]);
+                if (!is_int_family(st)) error_at(node->pos, "range bounds must be integers");
+                emit(g, IR_LOCAL_ADDR, var->offset);
+                emit(g, IR_STORE, 8);
+                emit(g, IR_POP);
+                type_t * et = gen_expr(g, node->children[1]); // end, evaluated once
+                if (!is_int_family(et)) error_at(node->pos, "range bounds must be integers");
+                emit(g, IR_LOCAL_ADDR, end_tmp);
+                emit(g, IR_STORE, 8);
+                emit(g, IR_POP);
+            }
+            else // for (x in arr): x is a reference to each element
+            {
+                type_t * at = infer_type(g, node->children[0]);
+                if (at->kind != TYPE_ARRAY)
+                    error_at(node->pos, "for-in iterates fixed size arrays or a..b "
+                             "ranges (got '%s')", type_to_string(at));
+                elem_size = type_size(at->inner);
+                count = at->array_size;
+                var = add_local(g, node->name, type_ref(at->inner), node->pos);
+                gen_addr(g, node->children[0]);
+                emit(g, IR_LOCAL_ADDR, end_tmp);  // array base
+                emit(g, IR_STORE, 8);
+                emit(g, IR_POP);
+                emit(g, IR_PUSH_INT, 0);
+                emit(g, IR_LOCAL_ADDR, idx_tmp);
+                emit(g, IR_STORE, 8);
+                emit(g, IR_POP);
+            }
+
+            emit(g, IR_LABEL, l_cond);
+            if (range)
+            {
+                emit(g, IR_LOCAL_ADDR, var->offset);
+                emit(g, IR_LOAD, 8);
+                emit(g, IR_LOCAL_ADDR, end_tmp);
+                emit(g, IR_LOAD, 8);
+                emit(g, IR_LT);
+                emit(g, IR_JZ, l_end);
+            }
+            else
+            {
+                emit(g, IR_LOCAL_ADDR, idx_tmp);
+                emit(g, IR_LOAD, 8);
+                emit(g, IR_PUSH_INT, count);
+                emit(g, IR_LT);
+                emit(g, IR_JZ, l_end);
+                // x = &base[idx]
+                emit(g, IR_LOCAL_ADDR, end_tmp);
+                emit(g, IR_LOAD, 8);
+                emit(g, IR_LOCAL_ADDR, idx_tmp);
+                emit(g, IR_LOAD, 8);
+                if (elem_size > 1) { emit(g, IR_PUSH_INT, elem_size); emit(g, IR_MUL); }
+                emit(g, IR_ADD);
+                emit(g, IR_LOCAL_ADDR, var->offset);
+                emit(g, IR_STORE, 8);
+                emit(g, IR_POP);
+            }
+
+            push(g.break_labels, l_end);
+            push(g.continue_labels, l_inc);
+            push(g.break_defer_base, g.defers.count);
+            push(g.continue_defer_base, g.defers.count);
+            gen_stmt(g, body);
+            pop(g.break_labels);
+            pop(g.continue_labels);
+            pop(g.break_defer_base);
+            pop(g.continue_defer_base);
+
+            emit(g, IR_LABEL, l_inc);
+            {
+                int slot = range ? var->offset : idx_tmp;
+                emit(g, IR_LOCAL_ADDR, slot);
+                emit(g, IR_LOAD, 8);
+                emit(g, IR_PUSH_INT, 1);
+                emit(g, IR_ADD);
+                emit(g, IR_LOCAL_ADDR, slot);
+                emit(g, IR_STORE, 8);
+                emit(g, IR_POP);
+            }
+            emit(g, IR_JMP, l_cond);
+            emit(g, IR_LABEL, l_end);
+            gen_defers(g, dbase);
+            g.defers.count = dbase;
+            pop_scope(g);
+            return;
+        }
+
+        case AST_FOR:
+        {
+            push_scope(g);
+            int dbase = g.defers.count;
+            gen_stmt(g, node->children[0]); // init
+            int l_cond = new_label(g);
+            int l_inc  = new_label(g);
+            int l_end  = new_label(g);
+            emit(g, IR_LABEL, l_cond);
+            if (node->children[1]->kind != AST_NOP)
+            {
+                type_t * ct = gen_expr(g, node->children[1]);
+                gen_truthy(g, ct);
+                emit(g, IR_JZ, l_end);
+            }
+            push(g.break_labels, l_end);
+            push(g.continue_labels, l_inc);
+            push(g.break_defer_base, g.defers.count);
+            push(g.continue_defer_base, g.defers.count);
+            gen_stmt(g, node->children[3]); // body
+            pop(g.break_labels);
+            pop(g.continue_labels);
+            pop(g.break_defer_base);
+            pop(g.continue_defer_base);
+            emit(g, IR_LABEL, l_inc);
+            if (node->children[2]->kind != AST_NOP)
+            {
+                gen_expr(g, node->children[2]);
+                emit(g, IR_POP);
+            }
+            emit(g, IR_JMP, l_cond);
+            emit(g, IR_LABEL, l_end);
+            gen_defers(g, dbase);
+            g.defers.count = dbase;
+            pop_scope(g);
+            return;
+        }
+
+        case AST_RETURN:
+        {
+            if (g.in_defer) error_at(node->pos, "'return' is not allowed inside defer");
+
+            // return x, y  ->  build the anonymous tuple, then return it
+            if (node->children.count > 1)
+            {
+                if (!g.ret || !is_tuple(g.ret))
+                    error_at(node->pos, "this function does not return multiple values");
+                struct_info_t * info = g.ret->strct;
+                if (info->fields.count != node->children.count)
+                    error_at(node->pos, "function returns %d values, got %d",
+                             info->fields.count, node->children.count);
+
+                int tmp = alloc_temp(g, info->size);
+                for (int i = 0; i < node->children.count; i++)
+                {
+                    field_info_t & f = info->fields[i];
+                    if (f.type->kind == TYPE_STRUCT || f.type->kind == TYPE_ARRAY)
+                    {
+                        type_t * t = gen_expr(g, node->children[i]); // [src]
+                        if (!type_equal(t, f.type))
+                            error_at(node->children[i]->pos, "cannot return '%s' as '%s'",
+                                     type_to_string(t), type_to_string(f.type));
+                        emit(g, IR_LOCAL_ADDR, tmp + f.offset);
+                        emit(g, IR_COPY, type_size(f.type));
+                    }
+                    else
+                    {
+                        type_t * t = gen_expr(g, node->children[i]);
+                        convert_or_error(g, t, f.type, node->children[i]->pos);
+                        emit(g, IR_LOCAL_ADDR, tmp + f.offset);
+                        emit(g, IR_STORE, type_size(f.type) < 8 ? 1 : 8);
+                    }
+                    emit(g, IR_POP);
+                }
+                gen_defers(g, 0);             // run every pending defer
+                emit(g, IR_LOCAL_ADDR, tmp);  // [src]
+                emit(g, IR_LOCAL_ADDR, 16);   // hidden sret pointer slot
+                emit(g, IR_LOAD, 8);
+                emit(g, IR_COPY, info->size);
+                emit(g, IR_RET);
+                return;
+            }
+
+            ast_node_t * expr = node->children.count ? node->children[0] : 0;
+
+            if (!g.ret && g.is_lambda) // infer the lambda's return type
+                g.ret = expr ? infer_type(g, expr) : type_prim(TYPE_VOID);
+
+            if (!g.ret || g.ret->kind == TYPE_VOID)
+            {
+                if (expr)
+                {
+                    gen_expr(g, expr);
+                    emit(g, IR_POP);
+                }
+                gen_defers(g, 0);
+                emit(g, IR_RET_VOID);
+                return;
+            }
+
+            if (!expr) error_at(node->pos, "non-void function must return a value");
+
+            if (g.ret->kind == TYPE_STRUCT)
+            {
+                if (g.is_lambda) error_at(node->pos, "lambdas cannot return structs");
+                type_t * t = gen_expr(g, expr); // [src addr]
+                if (!type_equal(t, g.ret))
+                    error_at(node->pos, "returning '%s' from a function returning '%s'",
+                             type_to_string(t), type_to_string(g.ret));
+                emit(g, IR_LOCAL_ADDR, 16); // hidden sret pointer is the last pushed arg
+                emit(g, IR_LOAD, 8);
+                emit(g, IR_COPY, type_size(g.ret));
+                gen_defers(g, 0);
+                emit(g, IR_RET); // returns the sret pointer in rax
+                return;
+            }
+
+            type_t * t = gen_expr(g, expr);
+            convert_or_error(g, t, g.ret, node->pos);
+            gen_defers(g, 0);
+            emit(g, IR_RET);
+            return;
+        }
+
+        case AST_BREAK:
+            if (!g.break_labels.count) error_at(node->pos, "'break' outside a loop or switch");
+            gen_defers(g, g.break_defer_base[g.break_defer_base.count - 1]);
+            emit(g, IR_JMP, g.break_labels[g.break_labels.count - 1]);
+            return;
+
+        case AST_CONTINUE:
+            if (!g.continue_labels.count) error_at(node->pos, "'continue' outside a loop");
+            gen_defers(g, g.continue_defer_base[g.continue_defer_base.count - 1]);
+            emit(g, IR_JMP, g.continue_labels[g.continue_labels.count - 1]);
+            return;
+
+        case AST_SWITCH: gen_switch(g, node); return;
+
+        default:
+            error_at(node->pos, "invalid statement");
+    }
+}
+
+// ---- whole functions --------------------------------------------------------
+
+static void gen_function(sema_t & sema, func_inst_t * inst)
+{
+    if (inst->generated) return;
+    inst->generated = true;
+
+    genfn_t g = {};
+    g.sema      = &sema;
+    g.out       = sema.ir->funcs[inst->index];
+    g.inst      = inst;
+    g.bindings  = inst->bindings;
+    g.ret       = inst->ret;
+    g.is_lambda = inst->node->kind == AST_LAMBDA || inst->node->is_lambda;
+
+    emit(g, IR_NOP); // placeholder, becomes the frame setup (patched below)
+
+    push_scope(g);
+
+    // parameters: pushed left to right, so the last one sits at [rbp+16].
+    int total_slots = inst->param_types.count + (inst->has_sret ? 1 : 0);
+    for (int i = 0; i < inst->param_types.count; i++)
+    {
+        type_t * t = inst->param_types[i];
+        // by-value struct params arrive as the address of a caller-made copy;
+        // internally that is exactly a reference.
+        if (t->kind == TYPE_STRUCT) t = type_ref(t);
+        local_t local = { inst->param_names[i], t, 16 + 8 * (total_slots - 1 - i) };
+        push(g.scope->locals, local);
+    }
+
+    gen_stmt(g, func_body_node(inst->node));
+
+    if (g.is_lambda && !g.ret) g.ret = type_prim(TYPE_VOID);
+    if (g.is_lambda) inst->ret = g.ret;
+
+    // falling off the end
+    if (!g.ret || g.ret->kind == TYPE_VOID) emit(g, IR_RET_VOID);
+    else { emit(g, IR_PUSH_INT, 0); emit(g, IR_RET); }
+
+    pop_scope(g);
+
+    g.out->frame_size = (g.frame_size + 15) & ~15;
+    g.out->code[0].op = IR_NOP;
+    g.out->code[0].a  = g.out->frame_size; // read by the ENTER emitted in codegen
+    g.out->is_defined = true;
+
+    free(g.break_labels.items);
+    free(g.continue_labels.items);
+}
+
+// ============================================================================
+// program level: hoisting, globals, main
+// ============================================================================
+
+static ir_t * generate_ir(ast_node_t * program)
+{
+    sema_t sema = {};
+    sema.ir = allocate<ir_t>(g_arena);
+    sema.ir->main_index  = -1;
+    sema.ir->init_index  = -1;
+    sema.ir->argc_offset = -1;
+    sema.ir->argv_offset = -1;
+    sema.ir->runtime_init_index = -1;
+    sema.ir->crash_index = -1;
+
+    // ---- pass 1: hoist every declaration ----
+    for (int i = 0; i < program->children.count; i++)
+    {
+        ast_node_t * decl = program->children[i];
+        if (decl->kind == AST_STRUCT)
+        {
+            if (find_struct_src(sema, decl->name))
+                error_at(decl->pos, "duplicate struct '%s'", decl->name);
+            push(sema.struct_srcs, decl);
+        }
+        else if (decl->kind == AST_FUNC)
+        {
+            push(sema.func_srcs, decl);
+        }
+        else if (decl->kind == AST_ENUM)
+        {
+            if (is_enum_name(sema, decl->name))
+                error_at(decl->pos, "duplicate enum '%s'", decl->name);
+            push(sema.enum_names, decl->name);
+            for (int m = 0; m < decl->children.count; m++)
+            {
+                ast_node_t * member = decl->children[m];
+                if (find_constant(sema, member->name))
+                    error_at(member->pos, "duplicate enum member '%s'", member->name);
+                constant_t c = { member->name, member->int_val };
+                push(sema.constants, c);
+            }
+        }
+    }
+
+    // ---- pass 2: globals (typed ones now, `let` ones as their init runs) ----
+    list_t<binding_t> no_bindings = {};
+    for (int i = 0; i < program->children.count; i++)
+    {
+        ast_node_t * decl = program->children[i];
+        if (decl->kind != AST_VAR) continue;
+        if (find_global(sema, decl->name)) error_at(decl->pos, "duplicate global '%s'", decl->name);
+        if (decl->children[0]->kind == AST_NOP) continue; // let: handled below
+
+        global_var_t gv = {};
+        gv.name = decl->name;
+        gv.type = resolve_type(sema, decl->children[0], no_bindings);
+        if (gv.type->kind == TYPE_ARRAY && gv.type->array_size == 0)
+        {
+            ast_node_t * init = decl->children.count > 1 ? decl->children[1] : 0;
+            if (!init || init->kind != AST_INIT_LIST)
+                error_at(decl->pos, "array '%s[]' needs an initializer list to size it", decl->name);
+            gv.type = type_array(gv.type->inner, init->children.count);
+        }
+        int align = type_align(gv.type) < 8 ? 8 : type_align(gv.type);
+        sema.ir->globals_size = (sema.ir->globals_size + align - 1) & ~(align - 1);
+        gv.offset = sema.ir->globals_size;
+        sema.ir->globals_size += type_size(gv.type);
+        push(sema.globals, gv);
+    }
+
+    // ---- pass 3: build __global_init (also registers `let` globals) ----
+    ir_func_t * initf = allocate<ir_func_t>(g_arena);
+    initf->name = "__global_init";
+    sema.ir->init_index = sema.ir->funcs.count;
+    push(sema.ir->funcs, initf);
+
+    {
+        genfn_t g = {};
+        g.sema = &sema;
+        g.out  = initf;
+        g.ret  = type_prim(TYPE_VOID);
+        emit(g, IR_NOP);
+        push_scope(g);
+
+        for (int i = 0; i < program->children.count; i++)
+        {
+            ast_node_t * decl = program->children[i];
+            if (decl->kind != AST_VAR) continue;
+
+            if (decl->children[0]->kind == AST_NOP) // let global: infer + register
+            {
+                ast_node_t * init = decl->children[1];
+                type_t * t = infer_type(g, init);
+                if (t->kind == TYPE_REF) t = t->inner;
+                if (t->kind == TYPE_VOID) error_at(decl->pos, "cannot infer 'void' for '%s'", decl->name);
+                global_var_t gv = {};
+                gv.name = decl->name;
+                gv.type = t;
+                sema.ir->globals_size = (sema.ir->globals_size + 7) & ~7;
+                gv.offset = sema.ir->globals_size;
+                sema.ir->globals_size += type_size(t) < 8 ? 8 : type_size(t);
+                push(sema.globals, gv);
+            }
+
+            global_var_t * gv = find_global(sema, decl->name);
+            if (decl->children.count > 1)
+            {
+                emit(g, IR_GLOBAL_ADDR, gv->offset);
+                gen_init_target(g, gv->type, decl->children[1], decl->pos);
+            }
+        }
+
+        emit(g, IR_RET_VOID);
+        pop_scope(g);
+        initf->frame_size = (g.frame_size + 15) & ~15;
+        initf->code[0].a  = initf->frame_size;
+        initf->is_defined = true;
+    }
+
+    // ---- pass 4: instantiate main and everything it drags in ----
+    ast_node_t * main_src = 0;
+    for (int i = 0; i < sema.func_srcs.count; i++)
+        if (str_eq(sema.func_srcs[i]->name, "main") && !sema.func_srcs[i]->template_params.count)
+            main_src = sema.func_srcs[i];
+    if (!main_src) fatal("no 'main' function found");
+
+    func_inst_t * main_inst = get_instance(sema, main_src, no_bindings, main_src->pos);
+    sema.ir->main_index = main_inst->index;
+
+    // std's runtime hooks: __runtime_init installs the crash handler at startup,
+    // __on_crash prints the stack trace (both optional, both plain .cp code)
+    for (int i = 0; i < sema.func_srcs.count; i++)
+    {
+        ast_node_t * fn = sema.func_srcs[i];
+        if (fn->template_params.count) continue;
+        if (str_eq(fn->name, "__runtime_init"))
+            sema.ir->runtime_init_index = get_instance(sema, fn, no_bindings, fn->pos)->index;
+        if (str_eq(fn->name, "__on_crash"))
+            sema.ir->crash_index = get_instance(sema, fn, no_bindings, fn->pos)->index;
+    }
+
+    while (sema.queue.count)
+        gen_function(sema, pop(sema.queue));
+
+    // ---- argc / argv globals (declared by std.cp, filled by _start) ----
+    global_var_t * argc = find_global(sema, "__argc");
+    global_var_t * argv = find_global(sema, "__argv");
+    if (argc) sema.ir->argc_offset = argc->offset;
+    if (argv) sema.ir->argv_offset = argv->offset;
+
+    return sema.ir;
+}
+
+// ============================================================================
+// debug dump (--emit-ir)
+// ============================================================================
+
+static void dump_ir(ir_t * ir)
+{
+    static const char * names[] = {
+        "nop", "push_int", "push_str", "push_func", "local_addr", "global_addr",
+        "load", "store", "copy", "zero", "pop", "dup",
+        "add", "sub", "mul", "div", "mod", "udiv", "umod",
+        "and", "or", "xor", "shl", "shr", "sar", "neg", "bnot", "lnot",
+        "eq", "ne", "lt", "le", "gt", "ge", "ult", "ule", "ugt", "uge",
+        "fadd", "fsub", "fmul", "fdiv", "fneg",
+        "feq", "fne", "flt", "fle", "fgt", "fge",
+        "i2f", "f2i", "u2f",
+        "label", "jmp", "jz", "jnz",
+        "call", "call_ptr", "ret", "ret_void",
+        "syscall", "clone", "xchg", "call_abi", "push_rt",
+    };
+    for (int f = 0; f < ir->funcs.count; f++)
+    {
+        ir_func_t * fn = ir->funcs[f];
+        printf("fn %s  (frame %d, arg words %d)\n", fn->name, fn->frame_size, fn->arg_words);
+        for (int i = 0; i < fn->code.count; i++)
+        {
+            ir_ins_t & ins = fn->code[i];
+            if (ins.op == IR_LABEL) { printf("  L%lld:\n", (long long)ins.a); continue; }
+            printf("    %-12s", names[ins.op]);
+            if (ins.op == IR_CALL) printf(" %s, %lld", ir->funcs[(int)ins.a]->name, (long long)ins.b);
+            else if (ins.op == IR_PUSH_FUNC) printf(" %s", ir->funcs[(int)ins.a]->name);
+            else if (ins.op == IR_JMP || ins.op == IR_JZ || ins.op == IR_JNZ) printf(" L%lld", (long long)ins.a);
+            else if (ins.a || ins.b) printf(" %lld%s%s", (long long)ins.a, ins.b ? ", " : "",
+                                            ins.b ? str_format("%lld", (long long)ins.b) : "");
+            printf("\n");
+        }
+        printf("\n");
+    }
+    printf("globals: %d bytes, data: %d bytes, %d functions\n",
+           ir->globals_size, ir->data.len, ir->funcs.count);
+}

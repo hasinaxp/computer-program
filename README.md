@@ -1,0 +1,423 @@
+# computer program (.cp)
+
+A small, modern, C-like language — and a complete compiler for it, written from
+scratch in ~5,000 lines of header-only C++14 with **zero dependencies**. No lex/yacc,
+no LLVM, no assembler, no linker, no libc: the compiler encodes x86-64 machine
+code byte by byte and writes the executable container by hand.
+
+```
+$ ./cpc examples/hello.cp -o hello && ./hello
+hello, world!
+```
+
+Targets **Linux x64** (static ELF, talks to the kernel via raw syscalls) and
+**Windows 10/11 x64** (PE, talks to kernel32.dll).
+
+---
+
+## Building the compiler
+
+```sh
+sh compile.sh            # g++ -std=c++14 -O2 -o cpc main.cpp
+sh tests/run_tests.sh    # compiles + runs every example, diffs the output
+```
+
+Any C++14 compiler works (`CXX=clang++ sh compile.sh`). On Windows, build
+`main.cpp` with MinGW g++ or clang; the compiler runs anywhere, and `--target`
+picks what it produces:
+
+```sh
+./cpc prog.cp -o prog            # ELF for linux   (default on linux)
+./cpc prog.cp --target windows   # PE for windows  (default on windows) -> a.exe
+```
+
+Debugging the compiler itself: `--emit-tokens`, `--emit-ast`, `--emit-ir` print
+each stage and stop. `--safe` compiles in runtime bounds and null checks.
+
+---
+
+## The language in five minutes
+
+### Hello, semicolons are optional
+
+```c
+int main()
+{
+    let name = "world"          // let infers the type
+    print(f"hello, {name}!")    // python style f-strings
+    return 0
+}
+```
+
+Statements end at a newline, a `;`, or `}` — your choice (JavaScript-style ASI).
+Inside any `(...)` or `[...]` newlines are ignored, so long expressions just get
+wrapped in parens.
+
+### Variables and types
+
+```c
+int    i = -42        // 64 bit signed
+uint   u = 42u        // 64 bit unsigned (built in)
+float  f = 3.14       // 64 bit ieee double
+char   c = 'a'        // unsigned byte
+bool   b = true
+char * s = "text"     // strings are char*, always null terminated
+int    a[8] = {1, 2}  // arrays; the rest is zeroed
+let    x = f * 2.0    // inferred
+
+int  n                // every variable is ZERO initialized - no garbage, ever
+```
+
+Casts are C style for primitives and pointers: `(int)f`, `(char*)p`,
+`(fn(int)->int)addr`. `sizeof(type)` works as expected.
+
+### Functions, references, arrow bodies
+
+```c
+int square(int x) => x * x                 // arrow functions
+
+void bump(int & x, int by) { x += by }     // & references, like c++
+
+int fib(int n) => n < 2 ? n : fib(n - 1) + fib(n - 2)
+```
+
+Declaration order **never matters** — everything at file scope is hoisted, so
+`main` can sit at the top of the file.
+
+### Multiple return values & tuples
+
+```c
+int, int minmax(int * a, int n)
+{
+    ...
+    return lo, hi
+}
+
+let lo, hi = minmax(data, 6)     // destructure with let
+```
+
+Tuples are first class anonymous structs:
+
+```c
+let p = (3, 4)                       // tuple literal, inferred (int, int)
+print(f"{p._0}, {p._1}")             // elements are fields _0, _1, ...
+(int, char *) tagged = (42, "hi")    // tuple types work anywhere a type does
+let a, b = swap_pair(p)              // destructure any tuple expression
+```
+
+### defer
+
+```c
+let fd = open(path)
+defer close(fd)          // runs at scope exit - on every path out
+defer print("done")      // registered later -> runs first (reverse order)
+```
+
+`defer` fires at the end of its scope, before `return`, `break` and `continue`
+leave it. (Not allowed to `return` from inside a defer.)
+
+### for-in loops
+
+```c
+for (i in 0..n)  print(i)      // half open range
+for (x in arr)   x *= 2        // fixed arrays; x is a REFERENCE to the element
+```
+
+### Enums and default parameters
+
+```c
+enum weekday_t { monday, tuesday, saturday = 10, sunday }   // int constants
+
+char * describe(int day, char * suffix = "!")   // trailing defaults
+describe(monday)          // uses "!"
+describe(friday, "!!!")
+```
+
+### Structs, initializer lists, methods (UFCS)
+
+```c
+struct vec2_t { float x; float y }
+
+vec2_t a = {.x = 3.0, .y = 4.0}    // designated
+vec2_t b = {1.0, 2.0}              // positional
+vec2_t z = {0}                     // all zero
+
+float length(vec2_t & v) => sqrt(v.x * v.x + v.y * v.y)
+
+a.length()      // any func(vec2_t&, ...) is callable as a method
+p->length()     // and through pointers with ->
+```
+
+There are no classes — a "method" is a plain function whose first parameter is
+the struct (by reference, pointer, or value). `v.f(x)` rewrites to `f(&v, x)`,
+`p->f(x)` to `f(p, x)`.
+
+### Operator overloading
+
+```c
+vec2_t operator + (vec2_t a, vec2_t b)
+{
+    vec2_t r = {a.x + b.x, a.y + b.y}
+    return r
+}
+
+bool operator == (vec2_t a, vec2_t b) => a.x == b.x && a.y == b.y
+```
+
+Plain functions named `operator+`, `operator==`, ... — used automatically when
+either operand is a struct.
+
+### Templates
+
+```c
+template<T> T max(T a, T b) => a > b ? a : b
+
+template<T> struct stack_t { T * items; int count; int cap }
+
+template<T> void push(stack_t<T> & s, T item) { ... }
+
+stack_t<int> s = {0}
+s.push(42)                  // T inferred from the call, per instantiation
+max(2.5, 1.5)               // works for any T with operator<  /  >
+```
+
+Instantiation happens on demand from call sites; type errors point at the use.
+
+### Lambdas and function values
+
+```c
+let asc = (int a, int b) => a < b       // parameters are typed; no captures
+sort(nums, 8, asc)
+sort(nums, 8, (int a, int b) => a > b)  // or inline
+
+struct calc_t { char * name; fn(int) -> int apply }   // fn types as fields
+```
+
+`fn(args) -> ret` is the function-pointer type. A bare function name is a value:
+`let f = square`.
+
+### Overloading
+
+Functions overload by parameter types — that's how `print` and `to_str` handle
+every type, and how f-strings work under the hood:
+
+```c
+print(42)  print(3.14)  print("hi")  print(true)
+f"x = {x}" // becomes concat("x = ", to_str(x)) via overload resolution
+```
+
+### switch — including on strings
+
+```c
+switch (word)                    // char* cases compare by content (str_eq)
+{
+    case "add":
+    case "sub": return "arithmetic"
+    case "jmp": return "control flow"
+    default:    return "unknown"
+}
+```
+
+Integer switches behave exactly like C, fallthrough and all.
+
+### Strings
+
+```c
+let s = f"value = {x}, twice = {x * 2}"   // f-strings (any expression inside {})
+let m = """                               // raw multiline strings
+line one
+line two"""
+len(s)  concat(a, b)  substr(s, 1, 3)  str_eq(a, b)  parse_int(s)  starts_with(...)
+```
+
+f-strings take python style format specs after a `:` in the hole:
+
+```c
+f"{x:8}"      // width 8, right aligned        f"{x:-8}"  left aligned
+f"{n:04}"     // zero padded (sign aware)      f"{f:.2}"  2 decimals
+f"{pi:10.3}"  // width and precision           f"{s:.5}"  truncate a string
+```
+
+### Preprocessor
+
+```c
+include "utils"        // splices utils.cp (deduped; "std" & "thread" ship with cpc)
+define MAX_SIZE 4096   // object-like macros, one line
+```
+
+### The standard library (lib/std.cp)
+
+Always available, written in the language itself, ~400 readable lines over raw
+syscalls: `print putstr eprint` · `len concat substr str_eq starts_with index_of
+parse_int to_str hex` · `max min clamp swap abs sqrt pow` · `alloc alloc_pages
+memcpy memset` · `open read write close read_file write_file` · `sleep_ms
+time_ms` · `rand rand_range` · `argc arg exit assert` · `syscall(n, ...)` for
+anything else · `load_dynamic_lib load_dynamic_func`.
+
+### Time (lib/time.cp)
+
+```c
+include "time"
+
+let d = now_utc()                        // datetime_t {year, month, day, ...}
+print(f"today is {d}")                   // "2026-09-18 12:30:00" via to_str
+print(weekday_name(day_of_week(time_unix())))
+unix_from_datetime(d)  datetime_from_unix(u)   // exact civil calendar math
+
+let t = timer_start()
+work()
+print(f"took {elapsed_ms(t):.2} ms")     // monotonic nanosecond timers
+```
+
+UTC only (no timezone database). Works on both targets - the windows syscall
+shim translates the realtime clock to GetSystemTimeAsFileTime.
+
+### Networking (lib/net.cp, linux)
+
+```c
+include "net"
+
+let fd = tcp_listen(8080)                 // or tcp_listen(0) + sock_port(fd)
+let client = tcp_accept(fd)
+let request = recv_str(client)
+send_str(client, "hello over tcp")
+close(client)
+
+let c = tcp_connect("127.0.0.1", 8080)    // dotted quad ipv4
+```
+
+Raw sockets over syscalls - `examples/netping.cp` runs a server thread and a
+client in one process.
+
+### Threads (lib/thread.cp, linux)
+
+```c
+include "thread"
+
+mutex_t m = {0}
+int counter
+
+void worker(int id)
+{
+    for (let i = 0; i < 10000; i++) { m.lock(); counter++; m.unlock() }
+}
+
+int main()
+{
+    thread_t t[4]
+    for (let i = 0; i < 4; i++) t[i] = spawn(worker, i)
+    for (let i = 0; i < 4; i++) join(t[i])
+    print(f"counter = {counter}")   // 40000
+}
+```
+
+Real kernel threads: `spawn` is built on the compiler's `__clone` builtin
+(clone(2) with a fresh stack), `join` and `mutex_t` on futex(2), and the atomic
+`__atomic_xchg` builtin. Read lib/thread.cp — it is 60 lines.
+
+### Dynamic library loading (linux)
+
+```c
+let lib = load_dynamic_lib("plugin.so")           // std maps + relocates the ELF
+let add = load_dynamic_func(lib, "add")           // finds it in .dynsym
+print(f"{__ccall(add, 20, 22)}")                  // 42 - calls with the C ABI
+```
+
+The loader lives in lib/std.cp (plain .cp code!); `__ccall` is the compiler
+builtin that bridges into the System V ABI. Works with self-contained shared
+objects (`cc -shared -fPIC -nostdlib plugin.c`).
+
+### Crash stack traces
+
+Every binary embeds a function table, and std installs a signal handler
+(ordinary .cp code - see the crash section of lib/std.cp). A crash prints
+where you were instead of just "Segmentation fault":
+
+```
+== segmentation fault (invalid memory access) ==
+  at boom
+  by trigger
+  by main
+```
+
+Covers SIGSEGV, SIGFPE (division by zero) and SIGBUS on linux.
+
+### --safe mode
+
+`cpc prog.cp --safe` inserts a bounds check on every fixed-array index and a
+null check on every pointer dereference:
+
+```
+panic: index out of range at examples/safe.cp:13
+```
+
+---
+
+## Project structure
+
+```
+main.cpp                 driver: args -> preprocess -> lex -> ast -> ir -> binary
+compile.sh               builds ./cpc
+src/
+    utils.hpp            arena allocator, list_t, string builder, diagnostics
+    dtypes.hpp           token_t, type_t, ast_node_t, ir_t - the shared vocabulary
+    preprocess.hpp       include splicing + define macros (token level)
+    lex.hpp              tokenizer: f-strings, """ strings, the newline flags ASI needs
+    ast.hpp              recursive descent parser -> ast
+    ir.hpp               the semantic heart: hoisting, type inference, overloads,
+                         templates, ufcs, lowering to a tiny stack-machine ir
+    compile_linux.hpp    x86-64 encoder + static ELF64 writer + _start runtime
+    compile_windows.hpp  PE64 writer + kernel32 import table + syscall shim
+lib/
+    std.cp               the standard library, incl. the crash tracer (in .cp)
+    thread.cp            threads + mutexes (in .cp)
+    time.cp              dates, clocks, timers (in .cp)
+    net.cp               tcp/ip sockets (in .cp)
+examples/                eighteen programs covering every feature
+tests/run_tests.sh       golden-output test suite
+```
+
+Each stage is one readable header with one job; `--emit-tokens/-ast/-ir` let you
+watch a program move through the pipeline.
+
+### How the backend works
+
+The IR is a stack machine: one 64-bit word per value, structs travel as pointers
+with copy semantics enforced by the IR generator. Codegen maps it 1:1 onto the
+hardware stack — no register allocator, which keeps `compile_linux.hpp` small
+enough to audit instruction by instruction. Executables are freestanding:
+`_start` is emitted by the compiler, the standard library reaches the kernel
+through the `syscall` builtin, and the ELF/PE files are written field by field.
+
+On Windows there are no stable syscalls, so `IR_SYSCALL` compiles to a call into
+a generated shim that translates the Linux numbers std.cp uses into kernel32
+calls (WriteFile, CreateFileA, VirtualAlloc, Sleep, ...). print, files, alloc,
+time, and f-strings work identically on both targets.
+
+## Design notes & limits (honest section)
+
+- `int`/`uint` are 64-bit; `float` is a double. `char` is an unsigned byte.
+- Everything is zero initialized; `alloc` is a bump allocator that never frees
+  (by design — programs exit, the kernel cleans up).
+- Lambdas don't capture (they compile to plain hoisted functions), and can't
+  return structs.
+- Macros don't expand inside f-string `{holes}` (holes are parsed after
+  preprocessing), and ternaries in a hole need parens (`{(a ? b : c)}`) since
+  `:` starts a format spec.
+- A line beginning with a binary operator starts a NEW statement (that's the
+  price of optional semicolons) - wrap multi-line expressions in parens.
+- `enum` members are plain int constants; switches over them are not
+  exhaustiveness-checked.
+- Codegen favors clarity over speed: no optimizer. fib(30) still runs in
+  milliseconds.
+- Threads, sockets, crash traces and the dynamic loader are Linux-only; on
+  Windows `spawn` reports failure and `argc()`/`arg()` are unavailable
+  (time, files, print and everything else work there).
+- The dynamic loader handles self-contained `-nostdlib` shared objects
+  (R_X86_64_RELATIVE relocations); it is a teaching loader, not a full ld.so.
+- Error messages carry file:line:col plus the offending source line and caret.
+```
+examples/hello.cp:3:15: error: no matching function 'flurp(int)'
+     3 |     let x = flurp(3)
+       |               ^
+```

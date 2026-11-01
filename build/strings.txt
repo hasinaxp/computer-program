@@ -1,0 +1,10 @@
+arithmetic
+arithmetic
+control flow
+unknown
+two
+roses are red
+  violets are blue,
+unterminated strings
+  would never compile
+len = 76, starts with roses = true

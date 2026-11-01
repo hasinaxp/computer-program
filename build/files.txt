@@ -1,0 +1,2 @@
+written by a .cp program
+argc = 1

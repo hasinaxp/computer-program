@@ -1,0 +1,2 @@
+sum = 10
+panic: index out of range at examples/safe.cp:13

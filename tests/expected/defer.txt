@@ -1,0 +1,20 @@
+open resource
+  normal path
+flush buffers
+close resource
+---
+open resource
+  early return!
+flush buffers
+close resource
+---
+iteration 0
+  end of iteration 0
+iteration 1
+  end of iteration 1
+iteration 2
+  breaking
+  end of iteration 2
+---
+wrote 3 bytes
+file closed
