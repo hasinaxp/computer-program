@@ -20,6 +20,7 @@ struct thread_t
 // run f(arg) on a new kernel thread:   let t = spawn(worker, 3)
 thread_t spawn(fn(int) -> void f, int arg)
 {
+    __threaded = true              // from now on the heap takes its lock
     let stack_size = 1 << 20
     let stack = alloc_pages(stack_size)
     let done = (int *) alloc(8)

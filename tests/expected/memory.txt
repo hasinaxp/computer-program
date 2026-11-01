@@ -1,0 +1,8 @@
+reused: true  nonzero bytes: 0
+classes ok: 14757
+big: 16
+-12345 0003.250 0xff -123450xff copy true
+f-strings: 2905556
+user type: (3, -4)
+empty: [] [   ] [  ]
+panic: free: not a block from alloc

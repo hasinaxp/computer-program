@@ -32,12 +32,25 @@ define O_CREAT  64
 define O_TRUNC  512
 define O_APPEND 1024
 
-// ---- memory: a bump allocator over mmap --------------------------------------
-// alloc() never frees; short lived programs simply let the kernel clean up.
-// (this is also what makes f-strings and to_str cheap and safe everywhere.)
+// ---- memory -------------------------------------------------------------------
+// alloc(n) hands out zeroed memory and free(p) takes it back (calloc / free).
+// blocks up to 4 KiB come in 16 size classes, carved from 64 KiB spans that
+// each hold one class; the span header - found by rounding an address down
+// to 64 KiB - says which, so blocks carry no header of their own. bigger
+// blocks get a mapping of their own with the same kind of header in front.
+// once a second thread exists (spawn sets __threaded) a spin lock guards it.
 
-char * __heap_at
-char * __heap_end
+define __SPAN       65536
+define __SPAN_MAGIC 0x5350414e00000000
+
+int    __class_size[16] = {16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096}
+char * __free_list[16]
+char * __span_at[16]
+char * __span_end[16]
+char * __chunk_at
+char * __chunk_end
+int    __heap_lock
+bool   __threaded
 
 char * alloc_pages(int n)
 {
@@ -45,24 +58,94 @@ char * alloc_pages(int n)
     return (char *) syscall(9, 0, n, 3, 0x22, -1, 0)
 }
 
+void __heap_acquire() { if (__threaded) { while (__atomic_xchg(&__heap_lock, 1) != 0) {} } }
+void __heap_release() { if (__threaded) __heap_lock = 0 }
+
+// zero n bytes: n a multiple of 8, p 8 byte aligned
+void __zero8(char * p, int n)
+{
+    let w = (int *)p
+    for (let i = 0; i < n / 8; i++) w[i] = 0
+}
+
+void __new_span(int c)
+{
+    if (__chunk_at == null || __chunk_at + __SPAN > __chunk_end)
+    {
+        let size = 64 * __SPAN
+        let raw = alloc_pages(size + __SPAN)
+        __chunk_at  = (char *)(((int)raw + __SPAN - 1) & -__SPAN)
+        __chunk_end = __chunk_at + size
+    }
+    let span = __chunk_at
+    __chunk_at = __chunk_at + __SPAN
+    *(int *)span = __SPAN_MAGIC | (c + 1)
+    __span_at[c]  = span + 16
+    __span_end[c] = span + __SPAN
+}
+
+char * __alloc_big(int n)
+{
+    let total = (n + 32 + 2 * __SPAN + 4095) & -4096
+    let raw = alloc_pages(total)
+    let base = (char *)(((int)raw + __SPAN - 1) & -__SPAN)
+    let h = (int *)base
+    h[0] = __SPAN_MAGIC
+    h[1] = (int)raw
+    h[2] = total
+    return base + 32
+}
+
 char * alloc(int n)
 {
-    n = (n + 15) & -16
-    if (__heap_at == null || __heap_at + n > __heap_end)
+    if (n > 4096) return __alloc_big(n)
+    let c = 0
+    while (__class_size[c] < n) c++
+    let size = __class_size[c]
+    __heap_acquire()
+    let p = __free_list[c]
+    if (p != null)
     {
-        let chunk = 1 << 20
-        if (n > chunk) chunk = (n + 4095) & -4096
-        __heap_at  = alloc_pages(chunk)
-        __heap_end = __heap_at + chunk
+        __free_list[c] = *(char **)p
+        __heap_release()
+        __zero8(p, size)            // reused blocks come back zeroed, like fresh ones
+        return p
     }
-    let p = __heap_at
-    __heap_at = __heap_at + n
+    if (__span_at[c] == null || __span_at[c] + size > __span_end[c]) __new_span(c)
+    p = __span_at[c]
+    __span_at[c] = p + size
+    __heap_release()
     return p
+}
+
+// give back a block alloc returned (null is fine). anything else is a bug
+// and stops the program, rather than quietly corrupting the heap.
+void free(char * p)
+{
+    if (p == null) return
+    let span = (char *)((int)p & -__SPAN)
+    let tag = *(int *)span
+    if ((tag & -65536) != __SPAN_MAGIC) __panic("free: not a block from alloc")
+    let c = (tag & 65535) - 1
+    if (c < 0)
+    {
+        if (p != span + 32) __panic("free: not a block from alloc")
+        let h = (int *)span
+        syscall(11, h[1], h[2])     // munmap
+        return
+    }
+    if (c >= 16 || (p - span - 16) % __class_size[c] != 0) __panic("free: not a block from alloc")
+    __heap_acquire()
+    *(char **)p = __free_list[c]
+    __free_list[c] = p
+    __heap_release()
 }
 
 void memcpy(char * dst, char * src, int n)
 {
-    for (let i = 0; i < n; i++) dst[i] = src[i]
+    let i = 0
+    while (i + 8 <= n) { *(int *)(dst + i) = *(int *)(src + i); i += 8 }
+    while (i < n) { dst[i] = src[i]; i++ }
 }
 
 void memset(char * p, int value, int n)
@@ -138,45 +221,97 @@ int parse_int(char * s)
     return v * sign
 }
 
-// ---- to_str: what f-strings call for every {expr} -----------------------------
+// ---- string builder: what f-strings compile to ------------------------------------
+// appends go to a small buffer inside the builder (in the caller's frame) and
+// move to the heap only when that fills up; __sb_finish allocates the exact
+// result once. every routine that turns a value into text lives here.
 
-char * to_str(char * s) => s
+struct __sb_t { char * buf; int len; int cap; char small[80] }
 
-char * to_str(uint v)
+void __sb_grow(__sb_t & b, int need)
 {
-    let buf = alloc(24)
-    let p = buf + 23
-    *p = '\0'
-    if (v == 0u) { p--; *p = '0' }
+    if (b.cap == 0)
+    {
+        b.buf = b.small
+        b.cap = 80
+        if (need <= 80) return
+    }
+    let cap = b.cap * 2
+    if (cap < need) cap = need
+    let nb = alloc(cap)
+    memcpy(nb, b.buf, b.len)
+    if (b.buf != b.small) free(b.buf)
+    b.buf = nb
+    b.cap = cap
+}
+
+void __sb_put(__sb_t & b, char * s, int n)
+{
+    if (b.len + n + 1 > b.cap) __sb_grow(b, b.len + n + 1)
+    memcpy(b.buf + b.len, s, n)
+    b.len += n
+}
+
+void __sb_char(__sb_t & b, char c)
+{
+    if (b.len + 2 > b.cap) __sb_grow(b, b.len + 2)
+    b.buf[b.len] = c
+    b.len++
+}
+
+void __sb_drop(__sb_t & b) { if (b.cap > 0 && b.buf != b.small) free(b.buf) }
+
+char * __sb_finish(__sb_t & b)
+{
+    let out = alloc(b.len + 1)      // zeroed: the terminator is already there
+    if (b.len > 0) memcpy(out, b.buf, b.len)
+    __sb_drop(b)
+    return out
+}
+
+void __sb_add(__sb_t & b, char * s) { __sb_put(b, s, len(s)) }
+void __sb_add(__sb_t & b, char c)   { __sb_char(b, c) }
+
+void __sb_add(__sb_t & b, bool v)
+{
+    if (v) { __sb_put(b, "true", 4) }
+    else   { __sb_put(b, "false", 5) }
+}
+
+void __sb_add(__sb_t & b, uint v)
+{
+    char digits[24]
+    let n = 0
+    if (v == 0u) { digits[0] = '0'; n = 1 }
     while (v > 0u)
     {
-        p--
-        *p = (char)('0' + v % 10u)
+        digits[n] = (char)('0' + v % 10u)
         v = v / 10u
+        n++
     }
-    return p
+    if (b.len + n + 1 > b.cap) __sb_grow(b, b.len + n + 1)
+    while (n > 0)
+    {
+        n--
+        b.buf[b.len] = digits[n]
+        b.len++
+    }
 }
 
-char * to_str(int v)
+void __sb_add(__sb_t & b, int v)
 {
-    if (v < 0) return concat("-", to_str((uint)(-v)))
-    return to_str((uint)v)
+    if (v < 0)
+    {
+        __sb_char(b, '-')
+        __sb_add(b, (uint)(-v))
+    }
+    else __sb_add(b, (uint)v)
 }
 
-char * to_str(bool b) => b ? "true" : "false"
-
-char * to_str(char c)
+// a float with prec decimal places
+void __sb_float(__sb_t & b, float f, int prec)
 {
-    let buf = alloc(2)
-    buf[0] = c
-    buf[1] = '\0'
-    return buf
-}
-
-// float to string with a chosen number of decimal places
-char * __ftoa(float f, int prec)
-{
-    if (f != f) return "nan"
+    if (f != f) { __sb_put(b, "nan", 3); return }
     let neg = f < 0.0
     if (neg) f = -f
 
@@ -187,39 +322,29 @@ char * __ftoa(float f, int prec)
     let scaled = (int)((f - (float)whole) * (float)scale + 0.5)
     if (scaled >= scale) { whole++; scaled = scaled - scale }
 
-    let out = to_str(whole)
+    if (neg) __sb_char(b, '-')
+    __sb_add(b, whole)
     if (prec > 0)
     {
-        let frac = to_str((uint)scaled)
-        let zeros = alloc(24)
-        let zi = 0
-        while (zi < prec - len(frac)) { zeros[zi] = '0'; zi++ }
-        zeros[zi] = '\0'
-        out = concat(concat(concat(out, "."), zeros), frac)
+        __sb_char(b, '.')
+        char digits[24]             // the fraction, zero padded to prec digits
+        let n = 0
+        let fr = (uint)scaled
+        if (fr == 0u) { digits[0] = '0'; n = 1 }
+        while (fr > 0u)
+        {
+            digits[n] = (char)('0' + fr % 10u)
+            fr = fr / 10u
+            n++
+        }
+        for (let z = n; z < prec; z++) __sb_char(b, '0')
+        while (n > 0) { n--; __sb_char(b, digits[n]) }
     }
-    if (neg) out = concat("-", out)
-    return out
 }
 
-char * to_str(float f) => __ftoa(f, 6)
+void __sb_add(__sb_t & b, float f) { __sb_float(b, f, 6) }
 
-char * hex(uint v)
-{
-    let digits = "0123456789abcdef"
-    let buf = alloc(20)
-    let p = buf + 19
-    *p = '\0'
-    if (v == 0u) { p--; *p = '0' }
-    while (v > 0u)
-    {
-        p--
-        *p = digits[(int)(v & 15u)]
-        v = v >> 4
-    }
-    return concat("0x", p)
-}
-
-// ---- format: what f-string specs call ----------------------------------------
+// ---- format specs: {x:spec} in f-strings, and format() ----------------------
 //   {x:8}  width 8, right aligned      {x:-8}   left aligned
 //   {x:08} zero padded                 {x:8.2}  width 8, 2 decimals (floats)
 //   {s:.5} strings: truncate to 5
@@ -242,72 +367,140 @@ int, int, bool, bool __parse_spec(char * spec)   // width, precision, left, zero
     return width, prec, left, zero
 }
 
-char * __pad(char * s, int width, bool left, bool zero)
+// append the l bytes at s, padded out to width
+void __sb_pad(__sb_t & b, char * s, int l, int width, bool left, bool zero)
 {
-    let l = len(s)
-    if (l >= width) return s
-    let out = alloc(width + 1)
-    let fill = zero ? '0' : ' '
+    if (l >= width) { __sb_put(b, s, l); return }
     if (left)
     {
-        memcpy(out, s, l)
-        for (let i = l; i < width; i++) out[i] = ' '
+        __sb_put(b, s, l)
+        for (let i = l; i < width; i++) __sb_char(b, ' ')
+        return
     }
-    else if (zero && s[0] == '-') // keep the sign in front of the zeros
+    if (zero && l > 0 && s[0] == '-') // keep the sign in front of the zeros
     {
-        out[0] = '-'
-        for (let i = 1; i <= width - l; i++) out[i] = '0'
-        memcpy(out + (width - l) + 1, s + 1, l - 1)
+        __sb_char(b, '-')
+        for (let i = 1; i <= width - l; i++) __sb_char(b, '0')
+        __sb_put(b, s + 1, l - 1)
+        return
     }
-    else
-    {
-        for (let i = 0; i < width - l; i++) out[i] = fill
-        memcpy(out + (width - l), s, l)
-    }
-    out[width] = '\0'
+    let fill = zero ? '0' : ' '
+    for (let i = 0; i < width - l; i++) __sb_char(b, fill)
+    __sb_put(b, s, l)
+}
+
+void __sb_fmt(__sb_t & b, char * s, char * spec)
+{
+    let width, prec, left, zero = __parse_spec(spec)
+    let l = len(s)
+    if (prec >= 0 && prec < l) l = prec
+    __sb_pad(b, s, l, width, left, false)
+}
+
+void __sb_fmt(__sb_t & b, int v, char * spec)
+{
+    let width, prec, left, zero = __parse_spec(spec)
+    __sb_t t = {0}
+    __sb_add(t, v)
+    __sb_pad(b, t.buf, t.len, width, left, zero)
+    __sb_drop(t)
+}
+
+void __sb_fmt(__sb_t & b, uint v, char * spec)
+{
+    let width, prec, left, zero = __parse_spec(spec)
+    __sb_t t = {0}
+    __sb_add(t, v)
+    __sb_pad(b, t.buf, t.len, width, left, zero)
+    __sb_drop(t)
+}
+
+void __sb_fmt(__sb_t & b, float v, char * spec)
+{
+    let width, prec, left, zero = __parse_spec(spec)
+    __sb_t t = {0}
+    __sb_float(t, v, prec < 0 ? 6 : prec)
+    __sb_pad(b, t.buf, t.len, width, left, zero)
+    __sb_drop(t)
+}
+
+void __sb_fmt(__sb_t & b, bool v, char * spec)
+{
+    if (v) { __sb_fmt(b, "true", spec) }
+    else   { __sb_fmt(b, "false", spec) }
+}
+
+void __sb_fmt(__sb_t & b, char c, char * spec)
+{
+    char s[2]
+    s[0] = c
+    __sb_fmt(b, s, spec)
+}
+
+// ---- to_str / format / hex: every one returns a fresh string, which the
+// caller may free ---------------------------------------------------------------
+
+char * to_str(char * s)
+{
+    let n = len(s)
+    let out = alloc(n + 1)
+    memcpy(out, s, n)
     return out
 }
 
-char * format(int v, char * spec)
+char * to_str(uint v)  { __sb_t b = {0}; __sb_add(b, v); return __sb_finish(b) }
+char * to_str(int v)   { __sb_t b = {0}; __sb_add(b, v); return __sb_finish(b) }
+char * to_str(bool v)  { __sb_t b = {0}; __sb_add(b, v); return __sb_finish(b) }
+char * to_str(char c)  { __sb_t b = {0}; __sb_add(b, c); return __sb_finish(b) }
+char * to_str(float f) { __sb_t b = {0}; __sb_add(b, f); return __sb_finish(b) }
+
+char * __ftoa(float f, int prec) { __sb_t b = {0}; __sb_float(b, f, prec); return __sb_finish(b) }
+
+char * hex(uint v)
 {
-    let width, prec, left, zero = __parse_spec(spec)
-    return __pad(to_str(v), width, left, zero)
+    let digits = "0123456789abcdef"
+    char buf[20]
+    let n = 0
+    if (v == 0u) { buf[0] = '0'; n = 1 }
+    while (v > 0u)
+    {
+        buf[n] = digits[(int)(v & 15u)]
+        v = v >> 4
+        n++
+    }
+    __sb_t b = {0}
+    __sb_put(b, "0x", 2)
+    while (n > 0) { n--; __sb_char(b, buf[n]) }
+    return __sb_finish(b)
 }
 
-char * format(uint v, char * spec)
-{
-    let width, prec, left, zero = __parse_spec(spec)
-    return __pad(to_str(v), width, left, zero)
-}
-
-char * format(float v, char * spec)
-{
-    let width, prec, left, zero = __parse_spec(spec)
-    return __pad(__ftoa(v, prec < 0 ? 6 : prec), width, left, zero)
-}
-
-char * format(char * s, char * spec)
-{
-    let width, prec, left, zero = __parse_spec(spec)
-    if (prec >= 0 && prec < len(s)) s = substr(s, 0, prec)
-    return __pad(s, width, left, false)
-}
-
-char * format(bool b, char * spec) => format(to_str(b), spec)
-char * format(char c, char * spec) => format(to_str(c), spec)
+char * format(int v, char * spec)    { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
+char * format(uint v, char * spec)   { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
+char * format(float v, char * spec)  { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
+char * format(char * s, char * spec) { __sb_t b = {0}; __sb_fmt(b, s, spec); return __sb_finish(b) }
+char * format(bool v, char * spec)   { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
+char * format(char c, char * spec)   { __sb_t b = {0}; __sb_fmt(b, c, spec); return __sb_finish(b) }
 
 // ---- print --------------------------------------------------------------------
 
 void putstr(char * s) { write(1, s, len(s)) }
 
-void print(char * s)  { putstr(s); putstr("\n") }
-void print(int v)     { print(to_str(v)) }
-void print(uint v)    { print(to_str(v)) }
-void print(float v)   { print(to_str(v)) }
-void print(bool v)    { print(to_str(v)) }
-void print(char c)    { print(to_str(c)) }
+// the line goes out in one write
+void __sb_line(__sb_t & b, int fd)
+{
+    __sb_char(b, '\n')
+    write(fd, b.buf, b.len)
+    __sb_drop(b)
+}
 
-void eprint(char * s) { write(2, s, len(s)); write(2, "\n", 1) }
+void print(char * s)  { __sb_t b = {0}; __sb_add(b, s); __sb_line(b, 1) }
+void print(int v)     { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
+void print(uint v)    { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
+void print(float v)   { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
+void print(bool v)    { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
+void print(char c)    { __sb_t b = {0}; __sb_add(b, c); __sb_line(b, 1) }
+
+void eprint(char * s) { __sb_t b = {0}; __sb_add(b, s); __sb_line(b, 2) }
 
 // ---- generic helpers ------------------------------------------------------------
 
@@ -399,6 +592,7 @@ char * read_file(char * path)
         {
             let bigger = alloc(cap * 2 + 1)
             memcpy(bigger, buf, total)
+            free(buf)
             buf = bigger
             cap = cap * 2
         }
@@ -526,19 +720,26 @@ void __panic(char * msg)   // also used by --safe bounds / null checks
     exit(134)
 }
 
-char * __symbol(int addr)
+// print one frame per function table entry containing addr. inlined bodies
+// have entries of their own, listed innermost first before the functions, so
+// a crash inside inlined code still names every call it went through.
+void __print_frames(int addr, bool first)
 {
     let t = __func_table()
-    if (t == null) return null
+    if (t == null) return
     for (let i = 0; ; i++)
     {
         let entry = t + i * 24
         let start = *(int *)entry
-        if (start == 0) return null
+        if (start == 0) return
         if (addr >= start && addr < *(int *)(entry + 8))
-            return (char *)(*(int *)(entry + 16))
+        {
+            let name = (char *)(*(int *)(entry + 16))
+            if (first) eprint(f"  at {name}")
+            else       eprint(f"  by {name}")
+            first = false
+        }
     }
-    return null
 }
 
 void __on_crash(int sig, char * uc)
@@ -553,16 +754,14 @@ void __on_crash(int sig, char * uc)
     let rip = *(int *)(uc + 168)
     let rbp = *(int *)(uc + 120)
 
-    let name = __symbol(rip)
-    if (name != null) eprint(f"  at {name}")
+    __print_frames(rip, true)
 
     let depth = 0
     while (rbp > 4096 && depth < 64)
     {
         let ret = *(int *)(rbp + 8)
         if (ret == 0) break
-        name = __symbol(ret)
-        if (name != null) eprint(f"  by {name}")
+        __print_frames(ret - 1, false)  // -1: the call itself, not what follows it
         rbp = *(int *)rbp
         depth++
     }

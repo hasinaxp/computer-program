@@ -223,6 +223,7 @@ enum ir_op_t
 
     // memory
     IR_LOAD,         // a = size (1 or 8)   pop addr, push value (zero extended)
+                     //   b = 1: the value is a float (a hint for register choice)
     IR_STORE,        // a = size (1 or 8)   pop addr, pop value, *addr = value, push value
     IR_COPY,         // a = byte count      pop dst, pop src, memcpy, push dst
     IR_ZERO,         // a = byte count      pop addr, memset(addr, 0, a), push addr
@@ -276,6 +277,11 @@ enum ir_op_t
                      //   a = 0  the embedded function table (for stack traces)
                      //   a = 1  the crash signal trampoline
                      //   a = 2  the sigreturn trampoline
+
+    // markers around an inlined function body (a = its function index), so
+    // crash traces can still name it. no code, no stack effect.
+    IR_INLINE_BEGIN,
+    IR_INLINE_END,
 };
 
 struct ir_ins_t
@@ -285,13 +291,25 @@ struct ir_ins_t
     int64_t b;
 };
 
+// one stack frame slot (a local variable or a temporary): every IR_LOCAL_ADDR
+// with a negative offset lands inside exactly one slot. the optimizing
+// backend uses this to re-lay out the frame and keep scalars in registers.
+struct ir_slot_t
+{
+    int      offset;     // rbp relative, negative
+    int      size;       // bytes, a multiple of 8
+    uint64_t float_mask; // bit k: the 8 bytes at offset + 8k hold a float
+};
+
 struct ir_func_t
 {
-    const char *     name;
-    list_t<ir_ins_t> code;
-    int              frame_size;  // bytes of locals
-    int              arg_words;   // parameter slot count
-    bool             is_defined;
+    const char *      name;
+    list_t<ir_ins_t>  code;
+    int               frame_size;  // bytes of locals
+    int               arg_words;   // parameter slot count
+    bool              is_defined;
+    list_t<ir_slot_t> slots;
+    list_t<bool>      param_float; // per parameter word ([rbp+16] is word 0)
 };
 
 struct ir_t

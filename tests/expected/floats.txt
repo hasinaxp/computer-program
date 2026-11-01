@@ -1,0 +1,21 @@
+false true false false false false false
+true true -9223372036854775808 -9223372036854775808 -2 2
+true true true false false
+nan is truthy
+zero is falsy
+acc = 433.654365
+x = 6.000000
+y = 3.000000
+neg = -6.000000
+mix = 4.250000
+p = -5.000000
+q = -7.000000
+g = 438.154365
+sum = 55.000000
+arr4 = 25.000000
+t = 55.000000
+r = 10.500000
+u2f = -9223372036854775808.9223372036854775808
+1050
+m = 0.750000
+true

@@ -202,6 +202,7 @@ struct sema_t
     list_t<string_entry_t> strings;      // interned literals in ir->data
     ir_t *                 ir;
     int                    lambda_count;
+    int                    fstring_count; // names the hidden builder of each f-string
 };
 
 struct local_t
@@ -270,23 +271,79 @@ static local_t * find_local(genfn_t & g, const char * name)
     return 0;
 }
 
+// which 8 byte words of a value of type t, placed at byte `at`, hold a float
+// (the backend keeps those in xmm registers)
+static uint64_t float_words(type_t * t, int at)
+{
+    if (at >= 512) return 0;
+    switch (t->kind)
+    {
+        case TYPE_FLOAT: return at % 8 == 0 ? 1ull << (at / 8) : 0;
+        case TYPE_STRUCT:
+        {
+            uint64_t m = 0;
+            for (int i = 0; i < t->strct->fields.count; i++)
+                m |= float_words(t->strct->fields[i].type, at + t->strct->fields[i].offset);
+            return m;
+        }
+        case TYPE_ARRAY:
+        {
+            uint64_t m = 0;
+            int es = type_size(t->inner);
+            for (int i = 0; i < t->array_size && at + i * es < 512; i++)
+                m |= float_words(t->inner, at + i * es);
+            return m;
+        }
+        default: return 0;
+    }
+}
+
 static local_t * add_local(genfn_t & g, const char * name, type_t * type, src_pos_t pos)
 {
     for (int i = 0; i < g.scope->locals.count; i++)
         if (str_eq(g.scope->locals[i].name, name))
             error_at(pos, "redefinition of '%s'", name);
     int size  = type_size(type) < 8 ? 8 : type_size(type);
-    g.frame_size = (g.frame_size + size + 7) & ~7;
+    size = (size + 7) & ~7;
+    g.frame_size += size;
     local_t local = { name, type, -g.frame_size };
+    ir_slot_t slot = { -g.frame_size, size, float_words(type, 0) };
+    push(g.out->slots, slot);
     push(g.scope->locals, local);
     return &g.scope->locals[g.scope->locals.count - 1];
 }
 
-static int alloc_temp(genfn_t & g, int size)
+static int alloc_temp(genfn_t & g, int size, uint64_t float_mask = 0)
 {
     size = (size + 7) & ~7;
-    g.frame_size = (g.frame_size + size + 7) & ~7;
+    g.frame_size += size;
+    ir_slot_t slot = { -g.frame_size, size, float_mask };
+    push(g.out->slots, slot);
     return -g.frame_size;
+}
+
+// a temporary holding a value of type t
+static int alloc_temp_of(genfn_t & g, type_t * t) { return alloc_temp(g, type_size(t), float_words(t, 0)); }
+
+// ---- re-emittable addresses -------------------------------------------------
+
+// an address that can be emitted any number of times without side effects:
+// a local slot or global (plus a constant offset), or the pointer held in a
+// local slot (indirect) plus an offset.
+struct addr_t
+{
+    ir_op_t op;       // IR_LOCAL_ADDR or IR_GLOBAL_ADDR
+    int64_t a;        // its operand
+    bool    indirect; // load the pointer stored there first
+    int64_t offset;   // then add this
+};
+
+static void emit_addr(genfn_t & g, addr_t t)
+{
+    if (!t.indirect) { emit(g, t.op, t.a + t.offset); return; }
+    emit(g, t.op, t.a);
+    emit(g, IR_LOAD, 8);
+    if (t.offset) { emit(g, IR_PUSH_INT, t.offset); emit(g, IR_ADD); }
 }
 
 static global_var_t * find_global(sema_t & sema, const char * name)
@@ -806,7 +863,7 @@ static bool resolve_overload(sema_t & sema, const char * name,
 static type_t * gen_expr(genfn_t & g, ast_node_t * node);
 static type_t * gen_addr(genfn_t & g, ast_node_t * node);
 static void     gen_stmt(genfn_t & g, ast_node_t * node);
-static void     gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_pos_t pos);
+static void     gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_pos_t pos, addr_t target);
 
 // generate `node` into a throwaway fragment just to learn its type.
 static type_t * infer_type(genfn_t & g, ast_node_t * node)
@@ -878,7 +935,7 @@ static type_t * load_value(genfn_t & g, type_t * t)
 {
     if (t->kind == TYPE_STRUCT || t->kind == TYPE_ARRAY) return t;
     if (t->kind == TYPE_FUNC) { emit(g, IR_LOAD, 8); return t; }
-    emit(g, IR_LOAD, type_size(t));
+    emit(g, IR_LOAD, type_size(t), t->kind == TYPE_FLOAT); // b = 1: a float (for xmm)
     return t;
 }
 
@@ -913,7 +970,7 @@ static void emit_call_args(genfn_t & g, list_t<type_t*> & params,
         {
             type_t * at = gen_expr(g, args[i]); // address of the struct (or T*)
             (void)at;
-            int tmp = alloc_temp(g, type_size(pt));
+            int tmp = alloc_temp_of(g, pt);
             emit(g, IR_LOCAL_ADDR, tmp);
             emit(g, IR_COPY, type_size(pt)); // by-value: copy into a fresh temp
         }
@@ -930,7 +987,7 @@ static type_t * finish_call(genfn_t & g, func_inst_t * inst, int pushed_args)
     int words = pushed_args;
     if (inst->has_sret)
     {
-        int tmp = alloc_temp(g, type_size(inst->ret));
+        int tmp = alloc_temp_of(g, inst->ret);
         emit(g, IR_LOCAL_ADDR, tmp);
         words++;
     }
@@ -948,7 +1005,7 @@ static type_t * gen_call_ptr(genfn_t & g, ast_node_t * callee, type_t * fn_type,
     int words = args.count;
     if (fn_type->inner->kind == TYPE_STRUCT)
     {
-        int tmp = alloc_temp(g, type_size(fn_type->inner));
+        int tmp = alloc_temp_of(g, fn_type->inner);
         emit(g, IR_LOCAL_ADDR, tmp);
         words++;
     }
@@ -1038,7 +1095,7 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
         type_t * at = gen_expr(g, params->children[i]->children[1]);
         if (pt->kind == TYPE_STRUCT)
         {
-            int tmp = alloc_temp(g, type_size(pt));
+            int tmp = alloc_temp_of(g, pt);
             emit(g, IR_LOCAL_ADDR, tmp);
             emit(g, IR_COPY, type_size(pt));
         }
@@ -1256,6 +1313,60 @@ static void emit_store(genfn_t & g, type_t * t)
     else emit(g, IR_STORE, type_size(t) < 8 ? 1 : 8);
 }
 
+// an lvalue whose address can be re-emitted freely: computing it has no side
+// effects and nothing else in the expression can change where it points
+// (a variable, a reference parameter, or a field of one held by value).
+static type_t * pure_lvalue(genfn_t & g, ast_node_t * node, addr_t * out)
+{
+    if (node->kind == AST_IDENT)
+    {
+        local_t * local = find_local(g, node->name);
+        if (local)
+        {
+            bool ref = local->type->kind == TYPE_REF;
+            *out = { IR_LOCAL_ADDR, local->offset, ref, 0 };
+            return ref ? local->type->inner : local->type;
+        }
+        global_var_t * global = find_global(*g.sema, node->name);
+        if (global)
+        {
+            *out = { IR_GLOBAL_ADDR, global->offset, false, 0 };
+            return global->type;
+        }
+        return 0;
+    }
+    if (node->kind == AST_MEMBER)
+    {
+        addr_t base;
+        type_t * bt = pure_lvalue(g, node->children[0], &base);
+        if (!bt || bt->kind != TYPE_STRUCT) return 0;
+        field_info_t * field = find_field(bt->strct, node->name);
+        if (!field) return 0;
+        base.offset += field->offset;
+        *out = base;
+        return field->type;
+    }
+    return 0;
+}
+
+// a's address for a compound update: re-emitted when pure, otherwise computed
+// once and kept in a temporary. returns a's type, address on the stack.
+static type_t * gen_update_addr(genfn_t & g, ast_node_t * lhs, addr_t * again)
+{
+    type_t * t = pure_lvalue(g, lhs, again);
+    if (t)
+    {
+        emit_addr(g, *again);
+        return t;
+    }
+    int tmp = alloc_temp(g, 8);
+    t = gen_addr(g, lhs);
+    emit(g, IR_LOCAL_ADDR, tmp);
+    emit(g, IR_STORE, 8);                       // save the address, keep it pushed
+    *again = { IR_LOCAL_ADDR, tmp, true, 0 };
+    return t;
+}
+
 static type_t * gen_assign(genfn_t & g, ast_node_t * node)
 {
     ast_node_t * lhs = node->children[0];
@@ -1266,8 +1377,17 @@ static type_t * gen_assign(genfn_t & g, ast_node_t * node)
         type_t * lt = infer_type(g, lhs);
         if (rhs->kind == AST_INIT_LIST)
         {
-            gen_addr(g, lhs);
-            gen_init_target(g, lt, rhs, node->pos);
+            addr_t target;
+            if (!pure_lvalue(g, lhs, &target)) // evaluate the address once, up front
+            {
+                int tmp = alloc_temp(g, 8);
+                gen_addr(g, lhs);
+                emit(g, IR_LOCAL_ADDR, tmp);
+                emit(g, IR_STORE, 8);
+                emit(g, IR_POP);
+                target = { IR_LOCAL_ADDR, tmp, true, 0 };
+            }
+            gen_init_target(g, lt, rhs, node->pos, target);
             emit(g, IR_PUSH_INT, 0); // an init-list assignment has no useful value
             return type_prim(TYPE_INT);
         }
@@ -1283,14 +1403,11 @@ static type_t * gen_assign(genfn_t & g, ast_node_t * node)
     memcpy(op, node->op, strlen(node->op) - 1); // "+=" -> "+", "<<=" -> "<<"
 
     type_t * rt = infer_type(g, rhs);
-    int tmp = alloc_temp(g, 8);
-
-    type_t * lt = gen_addr(g, lhs);
+    addr_t again;
+    type_t * lt = gen_update_addr(g, lhs, &again);
     if (lt->kind == TYPE_STRUCT)
         error_at(node->pos, "compound assignment is not supported on structs");
-    emit(g, IR_LOCAL_ADDR, tmp);
-    emit(g, IR_STORE, 8);                       // save the address
-    emit(g, IR_LOAD, type_size(lt) < 8 ? 1 : 8); // current value
+    emit(g, IR_LOAD, type_size(lt) < 8 ? 1 : 8, lt->kind == TYPE_FLOAT); // current value
 
     if (lt->kind == TYPE_PTR) // ptr += n
     {
@@ -1312,8 +1429,7 @@ static type_t * gen_assign(genfn_t & g, ast_node_t * node)
         if (common->kind == TYPE_FLOAT && lt->kind != TYPE_FLOAT) emit(g, IR_F2I);
     }
 
-    emit(g, IR_LOCAL_ADDR, tmp);
-    emit(g, IR_LOAD, 8);
+    emit_addr(g, again);
     emit(g, IR_STORE, type_size(lt) < 8 ? 1 : 8);
     return lt;
 }
@@ -1321,22 +1437,19 @@ static type_t * gen_assign(genfn_t & g, ast_node_t * node)
 static type_t * gen_incdec(genfn_t & g, ast_node_t * node, bool postfix)
 {
     bool inc = str_eq(node->op, "++");
-    int tmp = alloc_temp(g, 8);
 
-    type_t * t = gen_addr(g, node->children[0]);
+    addr_t again;
+    type_t * t = gen_update_addr(g, node->children[0], &again); // stack: [addr]
     if (!is_int_family(t) && t->kind != TYPE_PTR)
         error_at(node->pos, "'%s' needs an integer or pointer operand", node->op);
     int delta = t->kind == TYPE_PTR ? type_size(t->inner) : 1;
     int size  = type_size(t) < 8 ? 1 : 8;
 
-    emit(g, IR_LOCAL_ADDR, tmp);
-    emit(g, IR_STORE, 8);   // save address, stack: [addr]
     emit(g, IR_LOAD, size); // stack: [old]
     if (postfix) emit(g, IR_DUP);
     emit(g, IR_PUSH_INT, delta);
     emit(g, inc ? IR_ADD : IR_SUB); // [old?, new]
-    emit(g, IR_LOCAL_ADDR, tmp);
-    emit(g, IR_LOAD, 8);
+    emit_addr(g, again);
     emit(g, IR_STORE, size); // stores new, pushes new
     if (postfix) emit(g, IR_POP); // drop new, keep old
     return t;
@@ -1344,14 +1457,10 @@ static type_t * gen_incdec(genfn_t & g, ast_node_t * node, bool postfix)
 
 // ---- initializer lists ------------------------------------------------------
 
-// the target address is on the stack; fill it from `init` (consumes the addr).
-static void gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_pos_t pos)
+// fill the object at `target` from `init`. the target address is re-emitted
+// at each store, so it must be side effect free (see addr_t).
+static void gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_pos_t pos, addr_t target)
 {
-    int tmp = alloc_temp(g, 8);
-    emit(g, IR_LOCAL_ADDR, tmp);
-    emit(g, IR_STORE, 8);
-    emit(g, IR_POP);
-
     if (init->kind != AST_INIT_LIST) // plain expression initializer
     {
         if (type->kind == TYPE_STRUCT || type->kind == TYPE_ARRAY)
@@ -1360,8 +1469,7 @@ static void gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_p
             if (!type_equal(vt, type))
                 error_at(pos, "cannot initialize '%s' from '%s'",
                          type_to_string(type), type_to_string(vt));
-            emit(g, IR_LOCAL_ADDR, tmp);
-            emit(g, IR_LOAD, 8);
+            emit_addr(g, target);
             emit(g, IR_COPY, type_size(type));
             emit(g, IR_POP);
         }
@@ -1369,8 +1477,7 @@ static void gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_p
         {
             type_t * vt = gen_expr(g, init);
             convert_or_error(g, vt, type, pos);
-            emit(g, IR_LOCAL_ADDR, tmp);
-            emit(g, IR_LOAD, 8);
+            emit_addr(g, target);
             emit(g, IR_STORE, type_size(type) < 8 ? 1 : 8);
             emit(g, IR_POP);
         }
@@ -1379,8 +1486,7 @@ static void gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_p
 
     // zero everything first: {} and {0} mean "all zero", and partial
     // initializers leave the rest zeroed - like modern c++.
-    emit(g, IR_LOCAL_ADDR, tmp);
-    emit(g, IR_LOAD, 8);
+    emit_addr(g, target);
     emit(g, IR_ZERO, type_size(type));
     emit(g, IR_POP);
 
@@ -1409,11 +1515,9 @@ static void gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_p
             // field type (this is what makes the classic `= {0}` work).
             ast_node_t * value = item->children[0];
             if (value->kind == AST_INT_LIT && value->int_val == 0) continue;
-            // compute the field address, then recurse
-            emit(g, IR_LOCAL_ADDR, tmp);
-            emit(g, IR_LOAD, 8);
-            if (field->offset) { emit(g, IR_PUSH_INT, field->offset); emit(g, IR_ADD); }
-            gen_init_target(g, field->type, item->children[0], item->pos);
+            addr_t at = target;
+            at.offset += field->offset;
+            gen_init_target(g, field->type, value, item->pos, at);
         }
     }
     else if (type->kind == TYPE_ARRAY)
@@ -1427,10 +1531,9 @@ static void gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_p
             ast_node_t * item = init->children[i];
             if (item->name && item->name[0])
                 error_at(item->pos, "designated initializers only apply to structs");
-            emit(g, IR_LOCAL_ADDR, tmp);
-            emit(g, IR_LOAD, 8);
-            if (i * es != 0) { emit(g, IR_PUSH_INT, i * es); emit(g, IR_ADD); }
-            gen_init_target(g, type->inner, item->children[0], item->pos);
+            addr_t at = target;
+            at.offset += (int64_t)i * es;
+            gen_init_target(g, type->inner, item->children[0], item->pos, at);
         }
     }
     else // scalar with braces: int x = {5}
@@ -1438,11 +1541,7 @@ static void gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_p
         if (init->children.count > 1)
             error_at(init->pos, "too many initializers for a scalar");
         if (init->children.count == 1)
-        {
-            emit(g, IR_LOCAL_ADDR, tmp);
-            emit(g, IR_LOAD, 8);
-            gen_init_target(g, type, init->children[0]->children[0], pos);
-        }
+            gen_init_target(g, type, init->children[0]->children[0], pos, target);
     }
 }
 
@@ -1629,9 +1728,84 @@ static type_t * gen_lambda(genfn_t & g, ast_node_t * node)
 
 // ---- f-strings --------------------------------------------------------------
 
+static ast_node_t * synth_call(const char * name, src_pos_t pos, ast_node_t * a,
+                               ast_node_t * b = 0, ast_node_t * c = 0)
+{
+    ast_node_t * call = make_node(AST_CALL, pos);
+    add_child(call, synth_ident(name, pos));
+    add_child(call, a);
+    if (b) add_child(call, b);
+    if (c) add_child(call, c);
+    return call;
+}
+
+// does `name(__sb_t &, <arg types>)` exist with an exact match (no conversion)?
+static bool has_exact_sb_overload(genfn_t & g, const char * name, type_t * sb,
+                                  ast_node_t * v, type_t * extra)
+{
+    list_t<type_t*> ts = {};
+    list_t<bool> lv = {};
+    push(ts, sb); push(lv, true);
+    type_t * vt = infer_type(g, v);
+    if (vt->kind == TYPE_REF) vt = vt->inner;
+    push(ts, vt); push(lv, is_lvalue_node(g, v));
+    if (extra) { push(ts, extra); push(lv, false); }
+    candidate_t cand;
+    bool ok = resolve_overload(*g.sema, name, ts, lv, false, v->pos, false, &cand) && cand.cost == 0;
+    free(ts.items);
+    free(lv.items);
+    return ok;
+}
+
 static type_t * gen_fstring(genfn_t & g, ast_node_t * node)
 {
-    // f"x = {x}!"  =>  concat(concat("x = ", to_str(x)), "!")
+    // with std: one builder, every piece appended in order, one allocation
+    //   f"x = {x}!"  =>  __sb_t b; __sb_put(b, "x = ", 4); __sb_add(b, x);
+    //                    __sb_put(b, "!", 1); __sb_finish(b)
+    // built-in types format straight into the builder (and {x:spec} through
+    // __sb_fmt); anything else goes through its to_str / format.
+    ast_node_t * sb_src = find_struct_src(*g.sema, "__sb_t");
+    if (sb_src)
+    {
+        list_t<type_t*> none = {};
+        type_t * sbt = type_struct(instantiate_struct(*g.sema, sb_src, none, node->pos));
+        const char * name = str_format("__fs%d", g.sema->fstring_count++);
+        local_t * b = add_local(g, name, sbt, node->pos);
+        emit(g, IR_LOCAL_ADDR, b->offset);
+        emit(g, IR_ZERO, type_size(sbt));
+        emit(g, IR_POP);
+        src_pos_t pos = node->pos;
+        type_t * str = type_ptr(type_prim(TYPE_CHAR));
+        for (int i = 0; i < node->children.count; i++)
+        {
+            ast_node_t * part = node->children[i];
+            ast_node_t * call;
+            if (part->kind == AST_STR_LIT)
+            {
+                if (!part->str_len) continue;
+                ast_node_t * n = make_node(AST_INT_LIT, pos);
+                n->int_val = part->str_len;
+                call = synth_call("__sb_put", pos, synth_ident(name, pos), part, n);
+            }
+            else if (part->kind == AST_CALL && part->op && str_eq(part->op, "fspec"))
+            {
+                ast_node_t * v = part->children[1], * spec = part->children[2];
+                if (has_exact_sb_overload(g, "__sb_fmt", sbt, v, str))
+                    call = synth_call("__sb_fmt", pos, synth_ident(name, pos), v, spec);
+                else
+                    call = synth_call("__sb_add", pos, synth_ident(name, pos), part);
+            }
+            else if (has_exact_sb_overload(g, "__sb_add", sbt, part, 0))
+                call = synth_call("__sb_add", pos, synth_ident(name, pos), part);
+            else
+                call = synth_call("__sb_add", pos, synth_ident(name, pos), synth_call("to_str", pos, part));
+            gen_expr(g, call);
+            emit(g, IR_POP);
+        }
+        return gen_expr(g, synth_call("__sb_finish", pos, synth_ident(name, pos)));
+    }
+
+    // without std: f"x = {x}!"  =>  concat(concat("x = ", to_str(x)), "!")
     ast_node_t * acc = 0;
     for (int i = 0; i < node->children.count; i++)
     {
@@ -1855,7 +2029,7 @@ static type_t * gen_expr(genfn_t & g, ast_node_t * node)
             free(types.items);
 
             struct_info_t * info = tt->strct;
-            int tmp = alloc_temp(g, info->size);
+            int tmp = alloc_temp_of(g, tt);
             for (int i = 0; i < node->children.count; i++)
             {
                 field_info_t & f = info->fields[i];
@@ -1889,6 +2063,15 @@ static type_t * gen_expr(genfn_t & g, ast_node_t * node)
 
 // ---- statements -------------------------------------------------------------
 
+// an expression evaluated only for its effects. `x++` whose old value nobody
+// reads is the same as `++x`, which needs no copy of the old value.
+static void gen_discarded(genfn_t & g, ast_node_t * expr)
+{
+    if (expr->kind == AST_POSTOP) gen_incdec(g, expr, false);
+    else gen_expr(g, expr);
+    emit(g, IR_POP);
+}
+
 static void gen_var_stmt(genfn_t & g, ast_node_t * node)
 {
     ast_node_t * type_node = node->children[0];
@@ -1919,13 +2102,14 @@ static void gen_var_stmt(genfn_t & g, ast_node_t * node)
 
     local_t * local = add_local(g, node->name, type, node->pos);
 
-    emit(g, IR_LOCAL_ADDR, local->offset);
     if (init)
     {
-        gen_init_target(g, type, init, node->pos);
+        addr_t target = { IR_LOCAL_ADDR, local->offset, false, 0 };
+        gen_init_target(g, type, init, node->pos, target);
     }
     else // everything is zero initialized: no uninitialized memory, ever.
     {
+        emit(g, IR_LOCAL_ADDR, local->offset);
         emit(g, IR_ZERO, type_size(type) < 8 ? 8 : type_size(type));
         emit(g, IR_POP);
     }
@@ -2058,7 +2242,7 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
                 }
                 else
                 {
-                    emit(g, IR_LOAD, type_size(f.type) < 8 ? 1 : 8);
+                    emit(g, IR_LOAD, type_size(f.type) < 8 ? 1 : 8, f.type->kind == TYPE_FLOAT);
                     emit(g, IR_LOCAL_ADDR, local->offset);
                     emit(g, IR_STORE, type_size(f.type) < 8 ? 1 : 8);
                 }
@@ -2068,11 +2252,8 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
         }
 
         case AST_EXPR_STMT:
-        {
-            gen_expr(g, node->children[0]);
-            emit(g, IR_POP);
+            gen_discarded(g, node->children[0]);
             return;
-        }
 
         case AST_IF:
         {
@@ -2089,14 +2270,15 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             return;
         }
 
+        // loops are rotated: one jump to the condition at the bottom, which
+        // then branches back to the body - one conditional jump per iteration.
         case AST_WHILE:
         {
+            int l_body = new_label(g);
             int l_cond = new_label(g);
             int l_end  = new_label(g);
-            emit(g, IR_LABEL, l_cond);
-            type_t * ct = gen_expr(g, node->children[0]);
-            gen_truthy(g, ct);
-            emit(g, IR_JZ, l_end);
+            emit(g, IR_JMP, l_cond);
+            emit(g, IR_LABEL, l_body);
             push(g.break_labels, l_end);
             push(g.continue_labels, l_cond);
             push(g.break_defer_base, g.defers.count);
@@ -2106,7 +2288,10 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             pop(g.continue_labels);
             pop(g.break_defer_base);
             pop(g.continue_defer_base);
-            emit(g, IR_JMP, l_cond);
+            emit(g, IR_LABEL, l_cond);
+            type_t * ct = gen_expr(g, node->children[0]);
+            gen_truthy(g, ct);
+            emit(g, IR_JNZ, l_body);
             emit(g, IR_LABEL, l_end);
             return;
         }
@@ -2115,6 +2300,7 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
         {
             push_scope(g);
             int dbase = g.defers.count;
+            int l_body = new_label(g);
             int l_cond = new_label(g);
             int l_inc  = new_label(g);
             int l_end  = new_label(g);
@@ -2159,24 +2345,10 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
                 emit(g, IR_POP);
             }
 
-            emit(g, IR_LABEL, l_cond);
-            if (range)
+            emit(g, IR_JMP, l_cond);
+            emit(g, IR_LABEL, l_body);
+            if (!range) // x = &base[idx]
             {
-                emit(g, IR_LOCAL_ADDR, var->offset);
-                emit(g, IR_LOAD, 8);
-                emit(g, IR_LOCAL_ADDR, end_tmp);
-                emit(g, IR_LOAD, 8);
-                emit(g, IR_LT);
-                emit(g, IR_JZ, l_end);
-            }
-            else
-            {
-                emit(g, IR_LOCAL_ADDR, idx_tmp);
-                emit(g, IR_LOAD, 8);
-                emit(g, IR_PUSH_INT, count);
-                emit(g, IR_LT);
-                emit(g, IR_JZ, l_end);
-                // x = &base[idx]
                 emit(g, IR_LOCAL_ADDR, end_tmp);
                 emit(g, IR_LOAD, 8);
                 emit(g, IR_LOCAL_ADDR, idx_tmp);
@@ -2209,7 +2381,22 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
                 emit(g, IR_STORE, 8);
                 emit(g, IR_POP);
             }
-            emit(g, IR_JMP, l_cond);
+            emit(g, IR_LABEL, l_cond);
+            if (range)
+            {
+                emit(g, IR_LOCAL_ADDR, var->offset);
+                emit(g, IR_LOAD, 8);
+                emit(g, IR_LOCAL_ADDR, end_tmp);
+                emit(g, IR_LOAD, 8);
+            }
+            else
+            {
+                emit(g, IR_LOCAL_ADDR, idx_tmp);
+                emit(g, IR_LOAD, 8);
+                emit(g, IR_PUSH_INT, count);
+            }
+            emit(g, IR_LT);
+            emit(g, IR_JNZ, l_body);
             emit(g, IR_LABEL, l_end);
             gen_defers(g, dbase);
             g.defers.count = dbase;
@@ -2222,16 +2409,12 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             push_scope(g);
             int dbase = g.defers.count;
             gen_stmt(g, node->children[0]); // init
+            int l_body = new_label(g);
             int l_cond = new_label(g);
             int l_inc  = new_label(g);
             int l_end  = new_label(g);
-            emit(g, IR_LABEL, l_cond);
-            if (node->children[1]->kind != AST_NOP)
-            {
-                type_t * ct = gen_expr(g, node->children[1]);
-                gen_truthy(g, ct);
-                emit(g, IR_JZ, l_end);
-            }
+            emit(g, IR_JMP, l_cond);
+            emit(g, IR_LABEL, l_body);
             push(g.break_labels, l_end);
             push(g.continue_labels, l_inc);
             push(g.break_defer_base, g.defers.count);
@@ -2243,11 +2426,15 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             pop(g.continue_defer_base);
             emit(g, IR_LABEL, l_inc);
             if (node->children[2]->kind != AST_NOP)
+                gen_discarded(g, node->children[2]);
+            emit(g, IR_LABEL, l_cond);
+            if (node->children[1]->kind != AST_NOP)
             {
-                gen_expr(g, node->children[2]);
-                emit(g, IR_POP);
+                type_t * ct = gen_expr(g, node->children[1]);
+                gen_truthy(g, ct);
+                emit(g, IR_JNZ, l_body);
             }
-            emit(g, IR_JMP, l_cond);
+            else emit(g, IR_JMP, l_body);
             emit(g, IR_LABEL, l_end);
             gen_defers(g, dbase);
             g.defers.count = dbase;
@@ -2269,7 +2456,7 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
                     error_at(node->pos, "function returns %d values, got %d",
                              info->fields.count, node->children.count);
 
-                int tmp = alloc_temp(g, info->size);
+                int tmp = alloc_temp_of(g, g.ret);
                 for (int i = 0; i < node->children.count; i++)
                 {
                     field_info_t & f = info->fields[i];
@@ -2381,8 +2568,10 @@ static void gen_function(sema_t & sema, func_inst_t * inst)
 
     // parameters: pushed left to right, so the last one sits at [rbp+16].
     int total_slots = inst->param_types.count + (inst->has_sret ? 1 : 0);
+    for (int w = 0; w < total_slots; w++) push(g.out->param_float, false);
     for (int i = 0; i < inst->param_types.count; i++)
     {
+        g.out->param_float[total_slots - 1 - i] = inst->param_types[i]->kind == TYPE_FLOAT;
         type_t * t = inst->param_types[i];
         // by-value struct params arrive as the address of a caller-made copy;
         // internally that is exactly a reference.
@@ -2519,8 +2708,8 @@ static ir_t * generate_ir(ast_node_t * program)
             global_var_t * gv = find_global(sema, decl->name);
             if (decl->children.count > 1)
             {
-                emit(g, IR_GLOBAL_ADDR, gv->offset);
-                gen_init_target(g, gv->type, decl->children[1], decl->pos);
+                addr_t target = { IR_GLOBAL_ADDR, gv->offset, false, 0 };
+                gen_init_target(g, gv->type, decl->children[1], decl->pos, target);
             }
         }
 
@@ -2583,6 +2772,7 @@ static void dump_ir(ir_t * ir)
         "label", "jmp", "jz", "jnz",
         "call", "call_ptr", "ret", "ret_void",
         "syscall", "clone", "xchg", "call_abi", "push_rt",
+        "inline_begin", "inline_end",
     };
     for (int f = 0; f < ir->funcs.count; f++)
     {
@@ -2594,7 +2784,8 @@ static void dump_ir(ir_t * ir)
             if (ins.op == IR_LABEL) { printf("  L%lld:\n", (long long)ins.a); continue; }
             printf("    %-12s", names[ins.op]);
             if (ins.op == IR_CALL) printf(" %s, %lld", ir->funcs[(int)ins.a]->name, (long long)ins.b);
-            else if (ins.op == IR_PUSH_FUNC) printf(" %s", ir->funcs[(int)ins.a]->name);
+            else if (ins.op == IR_PUSH_FUNC || ins.op == IR_INLINE_BEGIN || ins.op == IR_INLINE_END)
+                printf(" %s", ir->funcs[(int)ins.a]->name);
             else if (ins.op == IR_JMP || ins.op == IR_JZ || ins.op == IR_JNZ) printf(" L%lld", (long long)ins.a);
             else if (ins.a || ins.b) printf(" %lld%s%s", (long long)ins.a, ins.b ? ", " : "",
                                             ins.b ? str_format("%lld", (long long)ins.b) : "");

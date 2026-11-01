@@ -324,6 +324,7 @@ static ast_node_t * parse_fstring(parser_t & p)
                 ast_node_t * call = make_node(AST_CALL, tok.pos);
                 ast_node_t * callee = make_node(AST_IDENT, tok.pos);
                 callee->name = "format";
+                call->op = "fspec"; // lets ir.hpp format straight into the f-string
                 add_child(call, callee);
                 add_child(call, expr);
                 add_child(call, make_str_lit(tok.pos, spec, (int)strlen(spec)));

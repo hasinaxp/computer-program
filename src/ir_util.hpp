@@ -1,0 +1,208 @@
+#pragma once
+
+// ============================================================================
+//  ir_util.hpp
+//
+//  Small facts about the IR shared by the optimizing passes (optimize.hpp)
+//  and the optimizing backend (codegen_opt.hpp).
+// ============================================================================
+
+// stack effect of an instruction: values popped / pushed. -1 pushed = the
+// instruction ends the path (ret).
+static void stack_effect(ir_ins_t & ins, int * pops, int * pushes)
+{
+    *pops = 0; *pushes = 0;
+    switch (ins.op)
+    {
+        case IR_NOP: case IR_LABEL: case IR_JMP: case IR_INLINE_BEGIN: case IR_INLINE_END: break;
+        case IR_PUSH_INT: case IR_PUSH_STR: case IR_PUSH_FUNC: case IR_LOCAL_ADDR:
+        case IR_GLOBAL_ADDR: case IR_PUSH_RT: *pushes = 1; break;
+        case IR_DUP: *pops = 1; *pushes = 2; break;
+        case IR_POP: case IR_JZ: case IR_JNZ: *pops = 1; break;
+        case IR_LOAD: case IR_ZERO: case IR_NEG: case IR_BNOT: case IR_LNOT: case IR_FNEG:
+        case IR_I2F: case IR_F2I: case IR_U2F: *pops = 1; *pushes = 1; break;
+        case IR_CALL:     *pops = (int)ins.b; *pushes = 1; break;
+        case IR_CALL_PTR: *pops = (int)ins.b + 1; *pushes = 1; break;
+        case IR_SYSCALL:  *pops = (int)ins.a; *pushes = 1; break;
+        case IR_CALL_ABI: *pops = (int)ins.a + 1; *pushes = 1; break;
+        case IR_CLONE:    *pops = 5; *pushes = 1; break;
+        case IR_RET:      *pops = 1; *pushes = -1; break;
+        case IR_RET_VOID: *pushes = -1; break;
+        default:          *pops = 2; *pushes = 1; break; // binary ops, compares, store, copy, xchg
+    }
+}
+
+// the stack depth at every label of fn, following jumps (labels reached only
+// by a backward jump get their depth from that jump). -1: unreachable.
+static void ir_label_depths(ir_t * ir, ir_func_t * fn, int * depth_of)
+{
+    for (int i = 0; i < ir->label_count; i++) depth_of[i] = -1;
+    for (bool changed = true; changed; )
+    {
+        changed = false;
+        int d = 0; // depth before the current instruction, -1: not reached
+        for (int i = 0; i < fn->code.count; i++)
+        {
+            ir_ins_t & ins = fn->code[i];
+            if (ins.op == IR_LABEL)
+            {
+                int & ld = depth_of[ins.a];
+                if (d >= 0 && ld < 0) { ld = d; changed = true; }
+                d = ld;
+                continue;
+            }
+            if (d < 0) continue;
+            int pops, pushes;
+            stack_effect(ins, &pops, &pushes);
+            if (pushes < 0) { d = -1; continue; }
+            d += pushes - pops;
+            if (ins.op == IR_JMP || ins.op == IR_JZ || ins.op == IR_JNZ)
+            {
+                int & ld = depth_of[ins.a];
+                if (ld < 0) { ld = d; changed = true; }
+                if (ins.op == IR_JMP) d = -1;
+            }
+        }
+    }
+}
+
+// the frame slot containing rbp offset `off` (slots are recorded in
+// allocation order: offsets strictly decreasing), or -1
+static int slot_index(ir_func_t * fn, int64_t off)
+{
+    int lo = 0, hi = fn->slots.count - 1;
+    while (lo <= hi)
+    {
+        int mid = (lo + hi) / 2;
+        ir_slot_t & s = fn->slots[mid];
+        if (off < s.offset) lo = mid + 1;
+        else if (off >= s.offset + s.size) hi = mid - 1;
+        else return mid;
+    }
+    return -1;
+}
+
+static bool spills_stack(ir_op_t op) // ops after which nothing stays in registers
+{
+    switch (op)
+    {
+        case IR_JMP: case IR_JZ: case IR_JNZ: case IR_CALL: case IR_CALL_PTR:
+        case IR_SYSCALL: case IR_CLONE: case IR_XCHG: case IR_CALL_ABI: case IR_PUSH_RT:
+        case IR_U2F: case IR_RET: case IR_RET_VOID:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// slots whose address never escapes and that can be split into independent
+// 8 byte fields (scalar replacement). their address must only ever be used -
+// as is or plus a constant - by an 8 byte load / store, whole by zero / copy,
+// or dropped; and never sit on the stack across a label, jump or call (in the
+// backend it exists only inside the compiler). simulated over the IR with
+// symbolic addresses. depth_at: from ir_label_depths.
+static void ir_splittable(ir_func_t * fn, int * depth_at, bool * sra, int min_size, int max_size)
+{
+    int ns = fn->slots.count, n = fn->code.count;
+    for (int s = 0; s < ns; s++) sra[s] = fn->slots[s].size >= min_size && fn->slots[s].size <= max_size;
+
+    struct sv_t { int slot; int64_t off; bool cst; int64_t v; }; // slot >= 0: &slot + off
+    list_t<sv_t> st = {};
+    sv_t unk = { -1, 0, false, 0 };
+    bool live = true;
+    #define FAIL(e) do { if ((e).slot >= 0) sra[(e).slot] = false; } while (0)
+    #define FAIL_ALL() do { for (int k_ = 0; k_ < st.count; k_++) FAIL(st[k_]); } while (0)
+    #define FIELD_OK(e, bytes) ((bytes) == 8 && (e).off % 8 == 0 && (e).off >= 0 \
+                                && (e).off + 8 <= fn->slots[(e).slot].size)
+    for (int i = 0; i < n; i++)
+    {
+        ir_ins_t & ins = fn->code[i];
+        if (ins.op == IR_LABEL)
+        {
+            FAIL_ALL();
+            int d = depth_at[ins.a];
+            live = d >= 0;
+            st.count = 0;
+            for (int k = 0; k < d; k++) push(st, unk);
+            continue;
+        }
+        if (!live) continue;
+        switch (ins.op)
+        {
+            case IR_NOP: case IR_INLINE_BEGIN: case IR_INLINE_END: break;
+            case IR_LOCAL_ADDR:
+            {
+                sv_t v = unk;
+                int sl = ins.a < 0 ? slot_index(fn, ins.a) : -1;
+                if (sl >= 0) { v.slot = sl; v.off = ins.a - fn->slots[sl].offset; }
+                push(st, v);
+                break;
+            }
+            case IR_PUSH_INT: { sv_t v = unk; v.cst = true; v.v = ins.a; push(st, v); break; }
+            case IR_ADD: case IR_SUB:
+            {
+                sv_t b = pop(st), a = pop(st), r = unk;
+                bool add = ins.op == IR_ADD;
+                if (a.slot >= 0 && b.cst)              { r = a; r.off += add ? b.v : -b.v; }
+                else if (add && b.slot >= 0 && a.cst)  { r = b; r.off += a.v; }
+                else
+                {
+                    FAIL(a); FAIL(b);
+                    if (a.cst && b.cst) { r.cst = true; r.v = add ? a.v + b.v : a.v - b.v; }
+                }
+                push(st, r);
+                break;
+            }
+            case IR_LOAD:
+            {
+                sv_t a = pop(st);
+                if (a.slot >= 0 && !FIELD_OK(a, ins.a)) FAIL(a);
+                push(st, unk);
+                break;
+            }
+            case IR_STORE:
+            {
+                sv_t a = pop(st), v = pop(st);
+                if (a.slot >= 0 && !FIELD_OK(a, ins.a)) FAIL(a);
+                FAIL(v); // an address stored somewhere escapes
+                push(st, unk);
+                break;
+            }
+            case IR_ZERO:
+            {
+                sv_t & a = st[st.count - 1];
+                if (a.slot >= 0 && !(a.off == 0 && ins.a == fn->slots[a.slot].size)) FAIL(a);
+                if (ins.a > 64) FAIL_ALL(); // the large form spills
+                break;
+            }
+            case IR_COPY:
+            {
+                sv_t d = pop(st), sr = pop(st);
+                if (d.slot >= 0 && !(d.off == 0 && ins.a == fn->slots[d.slot].size)) FAIL(d);
+                if (sr.slot >= 0 && !(sr.off == 0 && ins.a == fn->slots[sr.slot].size)) FAIL(sr);
+                if (ins.a > 64) { FAIL(d); FAIL(sr); FAIL_ALL(); }
+                push(st, d);
+                break;
+            }
+            case IR_POP: pop(st); break;
+            case IR_DUP: FAIL(st[st.count - 1]); push(st, st[st.count - 1]); break;
+            default:
+            {
+                int pops, pushes;
+                stack_effect(ins, &pops, &pushes);
+                for (int k = 0; k < pops; k++) FAIL(st[st.count - 1 - k]);
+                st.count -= pops;
+                if (spills_stack(ins.op)) FAIL_ALL();
+                if (pushes < 0) { live = false; st.count = 0; break; }
+                for (int k = 0; k < pushes; k++) push(st, unk);
+                if (ins.op == IR_JMP) live = false;
+                break;
+            }
+        }
+    }
+    #undef FAIL
+    #undef FAIL_ALL
+    #undef FIELD_OK
+    free(st.items);
+}
+

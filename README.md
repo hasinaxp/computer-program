@@ -1,9 +1,11 @@
 # computer program (.cp)
 
-A small, modern, C-like language — and a complete compiler for it, written from
-scratch in ~5,000 lines of header-only C++14 with **zero dependencies**. No lex/yacc,
+A small, modern, C-like language — and a complete, optimizing compiler for it,
+written from scratch in header-only C++14 with **zero dependencies**. No lex/yacc,
 no LLVM, no assembler, no linker, no libc: the compiler encodes x86-64 machine
-code byte by byte and writes the executable container by hand.
+code byte by byte and writes the executable container by hand. Generated code
+runs within a few tens of percent of `gcc -O2` on most of the benchmarks in
+`bench/` (see below).
 
 ```
 $ ./cpc examples/hello.cp -o hello && ./hello
@@ -19,7 +21,8 @@ Targets **Linux x64** (static ELF, talks to the kernel via raw syscalls) and
 
 ```sh
 sh compile.sh            # g++ -std=c++14 -O2 -o cpc main.cpp
-sh tests/run_tests.sh    # compiles + runs every example, diffs the output
+sh tests/run_tests.sh    # every example + test program, optimized and -O0, diffed
+sh bench/run.sh          # cpc vs gcc -O0/-O1/-O2: time and peak memory
 ```
 
 Any C++14 compiler works (`CXX=clang++ sh compile.sh`). On Windows, build
@@ -29,7 +32,26 @@ picks what it produces:
 ```sh
 ./cpc prog.cp -o prog            # ELF for linux   (default on linux)
 ./cpc prog.cp --target windows   # PE for windows  (default on windows) -> a.exe
+./cpc prog.cp -O0                # no optimization: a literal translation of the ir
 ```
+
+### Performance
+
+Optimized builds (the default) against gcc on equivalent C programs
+(`sh bench/run.sh`, i7-12700H, best of 3; the outputs are checked identical):
+
+| benchmark | what it stresses               | cpc     | gcc -O0 | gcc -O1 | gcc -O2 |
+|-----------|--------------------------------|---------|---------|---------|---------|
+| loop      | array indexing, loop counters  | 0.063s  | 0.318s  | 0.074s  | 0.058s  |
+| qsort     | pointers, recursion, branches  | 0.396s  | 0.613s  | 0.411s  | 0.386s  |
+| sieve     | byte arrays                    | 0.371s  | 0.774s  | 0.296s  | 0.287s  |
+| mandel    | float arithmetic               | 0.221s  | 0.394s  | 0.178s  | 0.179s  |
+| vec       | small structs by value, operators | 0.022s | 0.124s | 0.016s  | 0.018s  |
+| strings   | f-strings, alloc / free        | 0.166s  | 0.126s  | 0.123s  | 0.130s  |
+| fib       | call overhead                  | 0.208s  | 0.161s  | 0.159s  | 0.086s  |
+
+Peak memory is lower than C across the board (about 200 KB against about
+1.3 MB for the non-allocating ones), since there is no libc to load.
 
 Debugging the compiler itself: `--emit-tokens`, `--emit-ast`, `--emit-ir` print
 each stage and stop. `--safe` compiles in runtime bounds and null checks.
@@ -247,12 +269,22 @@ define MAX_SIZE 4096   // object-like macros, one line
 
 ### The standard library (lib/std.cp)
 
-Always available, written in the language itself, ~400 readable lines over raw
+Always available, written in the language itself, readable code over raw
 syscalls: `print putstr eprint` · `len concat substr str_eq starts_with index_of
-parse_int to_str hex` · `max min clamp swap abs sqrt pow` · `alloc alloc_pages
+parse_int to_str hex` · `max min clamp swap abs sqrt pow` · `alloc free alloc_pages
 memcpy memset` · `open read write close read_file write_file` · `sleep_ms
 time_ms` · `rand rand_range` · `argc arg exit assert` · `syscall(n, ...)` for
 anything else · `load_dynamic_lib load_dynamic_func`.
+
+`alloc` returns zeroed memory and `free` takes it back (a size-class allocator,
+thread-safe once a thread is spawned). Every string a std function or an
+f-string returns is a fresh block you may `free`:
+
+```c
+let s = f"item {i} = {i * 3}"
+print(s)
+free(s)
+```
 
 ### Time (lib/time.cp)
 
@@ -366,7 +398,12 @@ src/
     ast.hpp              recursive descent parser -> ast
     ir.hpp               the semantic heart: hoisting, type inference, overloads,
                          templates, ufcs, lowering to a tiny stack-machine ir
-    compile_linux.hpp    x86-64 encoder + static ELF64 writer + _start runtime
+    inline.hpp           optimizer: inlining of small functions (ir -> ir)
+    optimize.hpp         optimizer: cleanup, forwarding, copy propagation (ir -> ir)
+    ir_util.hpp          facts about the ir shared by the optimizer stages
+    x64.hpp              named x86-64 encoding bytes (registers, opcodes, ModRM)
+    codegen_opt.hpp      optimizing code generator: registers, folding, scalar replacement
+    compile_linux.hpp    x86-64 encoder (-O0 code) + static ELF64 writer + _start runtime
     compile_windows.hpp  PE64 writer + kernel32 import table + syscall shim
 lib/
     std.cp               the standard library, incl. the crash tracer (in .cp)
@@ -374,7 +411,10 @@ lib/
     time.cp              dates, clocks, timers (in .cp)
     net.cp               tcp/ip sockets (in .cp)
 examples/                eighteen programs covering every feature
-tests/run_tests.sh       golden-output test suite
+tests/run_tests.sh       golden-output test suite (both builds)
+tests/programs/          programs pinning down semantics the optimizer must keep
+bench/                   benchmarks with equivalent C, and bench/run.sh
+language_manual.md       the precise semantics, abi and ir contract
 ```
 
 Each stage is one readable header with one job; `--emit-tokens/-ast/-ir` let you
@@ -383,9 +423,24 @@ watch a program move through the pipeline.
 ### How the backend works
 
 The IR is a stack machine: one 64-bit word per value, structs travel as pointers
-with copy semantics enforced by the IR generator. Codegen maps it 1:1 onto the
-hardware stack — no register allocator, which keeps `compile_linux.hpp` small
-enough to audit instruction by instruction. Executables are freestanding:
+with copy semantics enforced by the IR generator.
+
+- `-O0` maps it 1:1 onto the hardware stack, small enough to audit
+  instruction by instruction. It's also the reference every optimized build
+  is tested against.
+- The optimized build:
+  - inlines small functions;
+  - cleans up and forwards values at the IR level;
+  - then simulates the IR stack at compile time, so values live in
+    registers, constants fold and address arithmetic becomes x86 addressing
+    modes;
+  - keeps hot locals, and the fields of small structs, in callee-saved
+    registers (xmm registers for floats).
+
+  Crash traces still name inlined functions.
+  `language_manual.md` section 15 has the details.
+
+Executables are freestanding:
 `_start` is emitted by the compiler, the standard library reaches the kernel
 through the `syscall` builtin, and the ELF/PE files are written field by field.
 
@@ -397,8 +452,7 @@ time, and f-strings work identically on both targets.
 ## Design notes & limits (honest section)
 
 - `int`/`uint` are 64-bit; `float` is a double. `char` is an unsigned byte.
-- Everything is zero initialized; `alloc` is a bump allocator that never frees
-  (by design — programs exit, the kernel cleans up).
+- Everything is zero initialized, including `alloc`'d memory.
 - Lambdas don't capture (they compile to plain hoisted functions), and can't
   return structs.
 - Macros don't expand inside f-string `{holes}` (holes are parsed after
@@ -408,8 +462,8 @@ time, and f-strings work identically on both targets.
   price of optional semicolons) - wrap multi-line expressions in parens.
 - `enum` members are plain int constants; switches over them are not
   exhaustiveness-checked.
-- Codegen favors clarity over speed: no optimizer. fib(30) still runs in
-  milliseconds.
+- Arguments are passed on the stack (simple, but calls cost more than in C:
+  see `fib` above). There is no auto-vectorization.
 - Threads, sockets, crash traces and the dynamic loader are Linux-only; on
   Windows `spawn` reports failure and `argc()`/`arg()` are unavailable
   (time, files, print and everything else work there).

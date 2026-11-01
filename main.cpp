@@ -2,7 +2,7 @@
 //  cpc - the computer program compiler
 //
 //  usage:
-//      cpc file.cp [-o out] [--emit-tokens] [--emit-ast] [--emit-ir]
+//      cpc file.cp [-o out] [-O0] [--emit-tokens] [--emit-ast] [--emit-ir]
 //                  [--lib dir] [--no-std]
 //
 //  pipeline (one header per stage, see src/):
@@ -17,6 +17,8 @@
 #include "src/ir.hpp"
 #include "src/compile_linux.hpp"
 #include "src/compile_windows.hpp"
+#include "src/inline.hpp"
+#include "src/optimize.hpp"
 
 static void usage()
 {
@@ -26,6 +28,7 @@ static void usage()
     printf("  -o <path>          output executable (default: a.out / a.exe)\n");
     printf("  --target <os>      'linux' (ELF) or 'windows' (PE); default: host os\n");
     printf("  --safe             insert runtime bounds and null pointer checks\n");
+    printf("  -O0                no optimization: a literal translation of the ir\n");
     printf("  --emit-tokens      print the token stream and stop\n");
     printf("  --emit-ast         print the syntax tree and stop\n");
     printf("  --emit-ir          print the intermediate representation and stop\n");
@@ -58,6 +61,8 @@ int main(int argc, char ** argv)
             else fatal("unknown target '%s' (use 'linux' or 'windows')", t);
         }
         else if (str_eq(argv[i], "--safe"))         g_safe_mode = true;
+        else if (str_eq(argv[i], "-O0"))            g_optimize = false;
+        else if (str_eq(argv[i], "-O") || str_eq(argv[i], "-O1")) g_optimize = true;
         else if (str_eq(argv[i], "--emit-tokens")) emit_tokens = true;
         else if (str_eq(argv[i], "--emit-ast"))    emit_ast = true;
         else if (str_eq(argv[i], "--emit-ir"))     emit_ir = true;
@@ -91,6 +96,7 @@ int main(int argc, char ** argv)
 
     // 3. semantic analysis + ir
     ir_t * ir = generate_ir(program);
+    if (g_optimize) { inline_program(ir); optimize_program(ir); }
     if (emit_ir) { dump_ir(ir); return 0; }
 
     // 4. machine code + executable container

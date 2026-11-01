@@ -1,0 +1,6 @@
+-- x=1
+d1
+after switch
+-- x=2
+in case 2
+after switch

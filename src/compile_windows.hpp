@@ -33,28 +33,64 @@ static void compile_to_pe(ir_t * ir, const char * out_path);
 // implementation
 // ============================================================================
 
-// kernel32 imports, in IAT order
+// kernel32 imports, in IAT order (the IMP_ index names an entry)
+#define IMP_EXIT_PROCESS     0
+#define IMP_GET_STD_HANDLE   1
+#define IMP_WRITE_FILE       2
+#define IMP_READ_FILE        3
+#define IMP_CREATE_FILE_A    4
+#define IMP_CLOSE_HANDLE     5
+#define IMP_VIRTUAL_ALLOC    6
+#define IMP_SLEEP            7
+#define IMP_GET_TICK_COUNT64 8
+#define IMP_GET_SYSTEM_TIME  9
+
 static const char * g_win_imports[] = {
-    "ExitProcess",    // 0
-    "GetStdHandle",   // 1
-    "WriteFile",      // 2
-    "ReadFile",       // 3
-    "CreateFileA",    // 4
-    "CloseHandle",    // 5
-    "VirtualAlloc",   // 6
-    "Sleep",          // 7
-    "GetTickCount64", // 8
-    "GetSystemTimeAsFileTime", // 9
+    "ExitProcess",
+    "GetStdHandle",
+    "WriteFile",
+    "ReadFile",
+    "CreateFileA",
+    "CloseHandle",
+    "VirtualAlloc",
+    "Sleep",
+    "GetTickCount64",
+    "GetSystemTimeAsFileTime",
 };
 static const int g_win_import_count = sizeof(g_win_imports) / sizeof(g_win_imports[0]);
+
+// win32 constants the shim passes along
+#define STD_INPUT_HANDLE      ((uint32_t)-10)  // -11 stdout, -12 stderr follow
+#define WIN_GENERIC_READ      0x80000000u
+#define WIN_GENERIC_RW        0xC0000000u
+#define WIN_CREATE_ALWAYS     2
+#define WIN_OPEN_EXISTING     3
+#define WIN_FILE_SHARE_RW     3
+#define WIN_FILE_ATTR_NORMAL  0x80
+#define WIN_MEM_COMMIT_RESERVE 0x3000
+#define WIN_PAGE_RWX          0x40
+#define WIN_EPOCH_DELTA_100NS 116444736000000000ull  // 1601 -> 1970, in 100ns units
+
+// linux values the shim interprets
+#define LINUX_O_ACCMODE  3     // O_WRONLY | O_RDWR
+#define LINUX_O_CREAT    0x40
+#define LINUX_ENOSYS     38
+#define SYS_READ          0
+#define SYS_WRITE         1
+#define SYS_OPEN          2
+#define SYS_CLOSE         3
+#define SYS_MMAP          9
+#define SYS_MPROTECT     10
+#define SYS_NANOSLEEP    35
+#define SYS_CLOCK_GETTIME 228
 
 // call a kernel32 import: mov rax, <&IAT[i]> ; call [rax]
 static void w_call_import(codegen_t & cg, int import_index)
 {
-    B(0x48, 0xB8);
+    B(REX_W, OP_MOV_IMM + RAX);
     add_fixup(cg, fixup_t::IMPORT_ABS64, import_index);
     b8(cg, 0);
-    B(0xFF, 0x10);
+    B(OP_GRP5, MODRM(MOD_IND, EXT_CALL, RAX));
 }
 
 // ---- the syscall translation shim --------------------------------------------
@@ -69,15 +105,61 @@ enum shim_label_t
 
 struct shim_jumps_t { list_t<fixup_t> jumps; int labels[L_COUNT]; };
 
-static void s_jump(codegen_t & cg, shim_jumps_t & sj, uint8_t op1, uint8_t op2, int label)
+static void s_rel32(codegen_t & cg, shim_jumps_t & sj, int label)
 {
-    if (op1) b1(cg, op1);
-    b1(cg, op2);
     fixup_t f = { fixup_t::LABEL_REL32, cg.code.count, label };
     push(sj.jumps, f);
     b4(cg, 0);
 }
+static void s_jmp(codegen_t & cg, shim_jumps_t & sj, int label)
+{
+    b1(cg, OP_JMP_REL32);
+    s_rel32(cg, sj, label);
+}
+static void s_jcc(codegen_t & cg, shim_jumps_t & sj, int cc, int label)
+{
+    B(OP_ESC, (uint8_t)(OP2_JCC32 + cc));
+    s_rel32(cg, sj, label);
+}
 static void s_label(codegen_t & cg, shim_jumps_t & sj, int label) { sj.labels[label] = cg.code.count; }
+
+// [rsp + disp8] operands: the shim's scratch slots above the shadow space
+#define RSP_DISP8(reg, disp) MODRM(MOD_DISP8, reg, RSP), SIB_RSP, (disp)
+
+// cmp rbx, n  (the syscall number) then je label
+static void s_case(codegen_t & cg, shim_jumps_t & sj, int number, int label)
+{
+    if (number < 128) B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_CMP, RBX), (uint8_t)number);
+    else            { B(REX_W, OP_GRP1_IMM32, MODRM_RR(EXT_CMP, RBX)); b4(cg, (uint32_t)number); }
+    s_jcc(cg, sj, CC_E, label);
+}
+
+// fd 0/1/2 -> GetStdHandle(-10/-11/-12), anything else is already a handle.
+// leaves the handle in rax.
+static void s_fd_to_handle(codegen_t & cg, shim_jumps_t & sj, int l_real, int l_go)
+{
+    B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_CMP, RDI), 3); s_jcc(cg, sj, CC_AE, l_real); // fd >= 3: a real handle
+    x_mov_r32_imm(cg, RCX, STD_INPUT_HANDLE);                      // mov ecx, -10
+    B(OP_SUB, MODRM_RR(RDI, RCX));                                 // sub ecx, edi (0/1/2 -> -10/-11/-12)
+    w_call_import(cg, IMP_GET_STD_HANDLE);
+    s_jmp(cg, sj, l_go);
+    s_label(cg, sj, l_real);
+    B(REX_W, OP_MOV_STORE, MODRM_RR(RDI, RAX));                    // mov rax, rdi
+    s_label(cg, sj, l_go);
+}
+
+// ReadFile / WriteFile(handle = rax, buf = rsi, n = r12, &done, null) -> rax = done
+static void s_read_write(codegen_t & cg, int import_index)
+{
+    B(REX_W, OP_MOV_STORE, MODRM_RR(RAX, RCX));                    // mov rcx, rax  (handle)
+    B(REX_W, OP_MOV_STORE, MODRM_RR(RSI, RDX));                    // mov rdx, rsi  (buffer)
+    B(REX_W | REX_R | REX_B, OP_MOV_STORE, MODRM_RR(R12, R8));     // mov r8, r12   (count)
+    B(REX_W | REX_R, OP_LEA, RSP_DISP8(R9, 0x30));                 // lea r9, [rsp+0x30]
+    B(REX_W, OP_MOV_IMM32, RSP_DISP8(0, 0x30)); b4(cg, 0);         // [rsp+0x30] = 0 (&done)
+    B(REX_W, OP_MOV_IMM32, RSP_DISP8(0, 0x20)); b4(cg, 0);         // [rsp+0x20] = 0 (overlapped)
+    w_call_import(cg, import_index);
+    B(REX_W, OP_MOV_LOAD, RSP_DISP8(RAX, 0x30));                   // mov rax, [rsp+0x30]
+}
 
 static int gen_windows_shim(codegen_t & cg)
 {
@@ -85,172 +167,144 @@ static int gen_windows_shim(codegen_t & cg)
     shim_jumps_t sj = {};
 
     // prologue: save non-volatile registers, align, 0x40 of scratch/shadow
-    B(0x53);                   // push rbx
-    B(0x56);                   // push rsi
-    B(0x57);                   // push rdi
-    B(0x41, 0x54);             // push r12
-    B(0x41, 0x55);             // push r13
-    B(0x55);                   // push rbp
-    B(0x48, 0x89, 0xE5);       // mov rbp, rsp
-    B(0x48, 0x83, 0xE4, 0xF0); // and rsp, -16
-    B(0x48, 0x83, 0xEC, 0x40); // sub rsp, 0x40
-    B(0x48, 0x89, 0xC3);       // mov rbx, rax    (number)
-    B(0x49, 0x89, 0xD4);       // mov r12, rdx    (arg 3)
-    B(0x4D, 0x89, 0xD5);       // mov r13, r10    (arg 4; rdi/rsi survive ms-abi calls)
+    x_push(cg, RBX);
+    x_push(cg, RSI);
+    x_push(cg, RDI);
+    x_push(cg, R12);
+    x_push(cg, R13);
+    x_push(cg, RBP);
+    B(REX_W, OP_MOV_STORE, MODRM_RR(RSP, RBP));                    // mov rbp, rsp
+    B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_AND, RSP), (uint8_t)-16);  // and rsp, -16
+    B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_SUB, RSP), 0x40);          // sub rsp, 0x40
+    B(REX_W, OP_MOV_STORE, MODRM_RR(RAX, RBX));                    // mov rbx, rax    (number)
+    B(REX_W | REX_B, OP_MOV_STORE, MODRM_RR(RDX, R12));            // mov r12, rdx    (arg 3)
+    B(REX_W | REX_R | REX_B, OP_MOV_STORE, MODRM_RR(R10, R13));    // mov r13, r10    (arg 4; rdi/rsi survive ms-abi calls)
 
     // dispatch on the syscall number
-    B(0x48, 0x83, 0xFB, 0x01); s_jump(cg, sj, 0x0F, 0x84, L_WRITE);  // write
-    B(0x48, 0x83, 0xFB, 0x00); s_jump(cg, sj, 0x0F, 0x84, L_READ);   // read
-    B(0x48, 0x83, 0xFB, 0x02); s_jump(cg, sj, 0x0F, 0x84, L_OPEN);   // open
-    B(0x48, 0x83, 0xFB, 0x03); s_jump(cg, sj, 0x0F, 0x84, L_CLOSE);  // close
-    B(0x48, 0x83, 0xFB, 0x09); s_jump(cg, sj, 0x0F, 0x84, L_MMAP);   // mmap
-    B(0x48, 0x83, 0xFB, 0x0A); s_jump(cg, sj, 0x0F, 0x84, L_RET0);   // mprotect
-    B(0x48, 0x83, 0xFB, 0x23); s_jump(cg, sj, 0x0F, 0x84, L_SLEEP);  // nanosleep
-    B(0x48, 0x81, 0xFB, 0xE4, 0x00, 0x00, 0x00); s_jump(cg, sj, 0x0F, 0x84, L_TIME); // clock_gettime
-    B(0x48, 0x83, 0xFB, 0x3C); s_jump(cg, sj, 0x0F, 0x84, L_EXIT);   // exit
-    B(0x48, 0x81, 0xFB, 0xE7, 0x00, 0x00, 0x00); s_jump(cg, sj, 0x0F, 0x84, L_EXIT); // exit_group
-    B(0x48, 0xC7, 0xC0, 0xDA, 0xFF, 0xFF, 0xFF); // mov rax, -38 (ENOSYS)
-    s_jump(cg, sj, 0, 0xE9, L_DONE);
+    s_case(cg, sj, SYS_WRITE,         L_WRITE);
+    s_case(cg, sj, SYS_READ,          L_READ);
+    s_case(cg, sj, SYS_OPEN,          L_OPEN);
+    s_case(cg, sj, SYS_CLOSE,         L_CLOSE);
+    s_case(cg, sj, SYS_MMAP,          L_MMAP);
+    s_case(cg, sj, SYS_MPROTECT,      L_RET0);
+    s_case(cg, sj, SYS_NANOSLEEP,     L_SLEEP);
+    s_case(cg, sj, SYS_CLOCK_GETTIME, L_TIME);
+    s_case(cg, sj, SYS_EXIT,          L_EXIT);
+    s_case(cg, sj, SYS_EXIT_GROUP,    L_EXIT);
+    B(REX_W, OP_MOV_IMM32, MODRM_RR(0, RAX)); b4(cg, (uint32_t)-LINUX_ENOSYS); // mov rax, -ENOSYS
+    s_jmp(cg, sj, L_DONE);
 
     // ---- write(fd, buf, n) ----
     s_label(cg, sj, L_WRITE);
-    B(0x48, 0x83, 0xFF, 0x03); s_jump(cg, sj, 0x0F, 0x83, L_WFD);    // fd >= 3: a real handle
-    B(0xB9, 0xF6, 0xFF, 0xFF, 0xFF);                                 // mov ecx, -10
-    B(0x29, 0xF9);                                                   // sub ecx, edi (0/1/2 -> -10/-11/-12)
-    w_call_import(cg, 1);                                            // GetStdHandle
-    s_jump(cg, sj, 0, 0xE9, L_WGO);
-    s_label(cg, sj, L_WFD);
-    B(0x48, 0x89, 0xF8);                                             // mov rax, rdi
-    s_label(cg, sj, L_WGO);
-    B(0x48, 0x89, 0xC1);                                             // mov rcx, rax  (handle)
-    B(0x48, 0x89, 0xF2);                                             // mov rdx, rsi  (buffer)
-    B(0x4D, 0x89, 0xE0);                                             // mov r8, r12   (count)
-    B(0x4C, 0x8D, 0x4C, 0x24, 0x30);                                 // lea r9, [rsp+0x30]
-    B(0x48, 0xC7, 0x44, 0x24, 0x30, 0x00, 0x00, 0x00, 0x00);         // [rsp+0x30] = 0 (&written)
-    B(0x48, 0xC7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00);         // [rsp+0x20] = 0 (overlapped)
-    w_call_import(cg, 2);                                            // WriteFile
-    B(0x48, 0x8B, 0x44, 0x24, 0x30);                                 // mov rax, [rsp+0x30]
-    s_jump(cg, sj, 0, 0xE9, L_DONE);
+    s_fd_to_handle(cg, sj, L_WFD, L_WGO);
+    s_read_write(cg, IMP_WRITE_FILE);
+    s_jmp(cg, sj, L_DONE);
 
     // ---- read(fd, buf, n) ----
     s_label(cg, sj, L_READ);
-    B(0x48, 0x83, 0xFF, 0x03); s_jump(cg, sj, 0x0F, 0x83, L_RFD);
-    B(0xB9, 0xF6, 0xFF, 0xFF, 0xFF);
-    B(0x29, 0xF9);
-    w_call_import(cg, 1);                                            // GetStdHandle
-    s_jump(cg, sj, 0, 0xE9, L_RGO);
-    s_label(cg, sj, L_RFD);
-    B(0x48, 0x89, 0xF8);
-    s_label(cg, sj, L_RGO);
-    B(0x48, 0x89, 0xC1);
-    B(0x48, 0x89, 0xF2);
-    B(0x4D, 0x89, 0xE0);
-    B(0x4C, 0x8D, 0x4C, 0x24, 0x30);
-    B(0x48, 0xC7, 0x44, 0x24, 0x30, 0x00, 0x00, 0x00, 0x00);
-    B(0x48, 0xC7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00);
-    w_call_import(cg, 3);                                            // ReadFile
-    B(0x48, 0x8B, 0x44, 0x24, 0x30);
-    s_jump(cg, sj, 0, 0xE9, L_DONE);
+    s_fd_to_handle(cg, sj, L_RFD, L_RGO);
+    s_read_write(cg, IMP_READ_FILE);
+    s_jmp(cg, sj, L_DONE);
 
     // ---- open(path, flags, mode) ----
     s_label(cg, sj, L_OPEN);
-    B(0xBA, 0x00, 0x00, 0x00, 0x80);                                 // mov edx, GENERIC_READ
-    B(0xF7, 0xC6, 0x03, 0x00, 0x00, 0x00);                           // test esi, O_WRONLY|O_RDWR
-    B(0x74, 0x05);                                                   // jz +5
-    B(0xBA, 0x00, 0x00, 0x00, 0xC0);                                 // mov edx, GENERIC_READ|WRITE
-    B(0xB8, 0x03, 0x00, 0x00, 0x00);                                 // mov eax, OPEN_EXISTING
-    B(0xF7, 0xC6, 0x40, 0x00, 0x00, 0x00);                           // test esi, O_CREAT
-    B(0x74, 0x05);                                                   // jz +5
-    B(0xB8, 0x02, 0x00, 0x00, 0x00);                                 // mov eax, CREATE_ALWAYS
-    B(0x48, 0x89, 0x44, 0x24, 0x20);                                 // [rsp+0x20] = disposition
-    B(0x48, 0xC7, 0x44, 0x24, 0x28, 0x80, 0x00, 0x00, 0x00);         // [rsp+0x28] = FILE_ATTRIBUTE_NORMAL
-    B(0x48, 0xC7, 0x44, 0x24, 0x30, 0x00, 0x00, 0x00, 0x00);         // [rsp+0x30] = no template
-    B(0x48, 0x89, 0xF9);                                             // mov rcx, rdi (path)
-    B(0x41, 0xB8, 0x03, 0x00, 0x00, 0x00);                           // mov r8d, share read|write
-    B(0x45, 0x31, 0xC9);                                             // xor r9d, r9d (security)
-    w_call_import(cg, 4);                                            // CreateFileA (-1 on failure)
-    s_jump(cg, sj, 0, 0xE9, L_DONE);
+    x_mov_r32_imm(cg, RDX, WIN_GENERIC_READ);                        // mov edx, GENERIC_READ
+    B(OP_GRP3, MODRM_RR(EXT_TEST, RSI)); b4(cg, LINUX_O_ACCMODE);    // test esi, O_WRONLY|O_RDWR
+    B(OP_JCC8 + CC_E, 5);                                            // jz +5
+    x_mov_r32_imm(cg, RDX, WIN_GENERIC_RW);                          // mov edx, GENERIC_READ|WRITE
+    x_mov_r32_imm(cg, RAX, WIN_OPEN_EXISTING);                       // mov eax, OPEN_EXISTING
+    B(OP_GRP3, MODRM_RR(EXT_TEST, RSI)); b4(cg, LINUX_O_CREAT);      // test esi, O_CREAT
+    B(OP_JCC8 + CC_E, 5);                                            // jz +5
+    x_mov_r32_imm(cg, RAX, WIN_CREATE_ALWAYS);                       // mov eax, CREATE_ALWAYS
+    B(REX_W, OP_MOV_STORE, RSP_DISP8(RAX, 0x20));                    // [rsp+0x20] = disposition
+    B(REX_W, OP_MOV_IMM32, RSP_DISP8(0, 0x28)); b4(cg, WIN_FILE_ATTR_NORMAL); // [rsp+0x28] = attributes
+    B(REX_W, OP_MOV_IMM32, RSP_DISP8(0, 0x30)); b4(cg, 0);           // [rsp+0x30] = no template
+    B(REX_W, OP_MOV_STORE, MODRM_RR(RDI, RCX));                      // mov rcx, rdi (path)
+    x_mov_r32_imm(cg, R8, WIN_FILE_SHARE_RW);         // mov r8d, share read|write
+    B(REX_R | REX_B, OP_XOR, MODRM_RR(R9, R9));                      // xor r9d, r9d (security)
+    w_call_import(cg, IMP_CREATE_FILE_A);                            // CreateFileA (-1 on failure)
+    s_jmp(cg, sj, L_DONE);
 
     // ---- close(fd) ----
     s_label(cg, sj, L_CLOSE);
-    B(0x48, 0x89, 0xF9);                                             // mov rcx, rdi
-    w_call_import(cg, 5);                                            // CloseHandle
-    B(0x31, 0xC0);
-    s_jump(cg, sj, 0, 0xE9, L_DONE);
+    B(REX_W, OP_MOV_STORE, MODRM_RR(RDI, RCX));                      // mov rcx, rdi
+    w_call_import(cg, IMP_CLOSE_HANDLE);
+    B(OP_XOR, MODRM_RR(RAX, RAX));
+    s_jmp(cg, sj, L_DONE);
 
     // ---- mmap(0, size, ...) -> VirtualAlloc(0, size, commit|reserve, rwx) ----
     s_label(cg, sj, L_MMAP);
-    B(0x48, 0x31, 0xC9);                                             // xor rcx, rcx
-    B(0x48, 0x89, 0xF2);                                             // mov rdx, rsi (size)
-    B(0x41, 0xB8, 0x00, 0x30, 0x00, 0x00);                           // mov r8d, 0x3000
-    B(0x41, 0xB9, 0x40, 0x00, 0x00, 0x00);                           // mov r9d, PAGE_EXECUTE_READWRITE
-    w_call_import(cg, 6);                                            // VirtualAlloc
-    s_jump(cg, sj, 0, 0xE9, L_DONE);
+    B(REX_W, OP_XOR, MODRM_RR(RCX, RCX));                            // xor rcx, rcx
+    B(REX_W, OP_MOV_STORE, MODRM_RR(RSI, RDX));                      // mov rdx, rsi (size)
+    x_mov_r32_imm(cg, R8, WIN_MEM_COMMIT_RESERVE);    // mov r8d, MEM_COMMIT|MEM_RESERVE
+    x_mov_r32_imm(cg, R9, WIN_PAGE_RWX);              // mov r9d, PAGE_EXECUTE_READWRITE
+    w_call_import(cg, IMP_VIRTUAL_ALLOC);
+    s_jmp(cg, sj, L_DONE);
 
     // ---- mprotect and friends: succeed silently ----
     s_label(cg, sj, L_RET0);
-    B(0x31, 0xC0);
-    s_jump(cg, sj, 0, 0xE9, L_DONE);
+    B(OP_XOR, MODRM_RR(RAX, RAX));
+    s_jmp(cg, sj, L_DONE);
 
     // ---- nanosleep(ts) -> Sleep(ms) ----
     s_label(cg, sj, L_SLEEP);
-    B(0x4C, 0x8B, 0x07);                                             // mov r8, [rdi]      (seconds)
-    B(0x4D, 0x69, 0xC0, 0xE8, 0x03, 0x00, 0x00);                     // imul r8, r8, 1000
-    B(0x48, 0x8B, 0x47, 0x08);                                       // mov rax, [rdi+8]   (nanoseconds)
-    B(0x49, 0xC7, 0xC1, 0x40, 0x42, 0x0F, 0x00);                     // mov r9, 1000000
-    B(0x48, 0x99);                                                   // cqo
-    B(0x49, 0xF7, 0xF9);                                             // idiv r9
-    B(0x4C, 0x01, 0xC0);                                             // add rax, r8
-    B(0x48, 0x89, 0xC1);                                             // mov rcx, rax
-    w_call_import(cg, 7);                                            // Sleep
-    B(0x31, 0xC0);
-    s_jump(cg, sj, 0, 0xE9, L_DONE);
+    B(REX_W | REX_R, OP_MOV_LOAD, MODRM(MOD_IND, R8, RDI));          // mov r8, [rdi]      (seconds)
+    B(REX_W | REX_R | REX_B, OP_IMUL_IMM32, MODRM_RR(R8, R8)); b4(cg, 1000); // imul r8, r8, 1000
+    B(REX_W, OP_MOV_LOAD, MODRM(MOD_DISP8, RAX, RDI), 8);            // mov rax, [rdi+8]   (nanoseconds)
+    B(REX_W | REX_B, OP_MOV_IMM32, MODRM_RR(0, R9)); b4(cg, 1000000); // mov r9, 1000000
+    B(REX_W, OP_CQO);                                                // cqo
+    B(REX_W | REX_B, OP_GRP3, MODRM_RR(EXT_IDIV, R9));               // idiv r9
+    B(REX_W | REX_R, OP_ADD, MODRM_RR(R8, RAX));                     // add rax, r8
+    B(REX_W, OP_MOV_STORE, MODRM_RR(RAX, RCX));                      // mov rcx, rax
+    w_call_import(cg, IMP_SLEEP);
+    B(OP_XOR, MODRM_RR(RAX, RAX));
+    s_jmp(cg, sj, L_DONE);
 
     // ---- clock_gettime(clk, ts) ----
     //   clk 0 (realtime)  -> GetSystemTimeAsFileTime (unix epoch conversion)
     //   otherwise         -> GetTickCount64 (monotonic-ish milliseconds)
     s_label(cg, sj, L_TIME);
-    B(0x48, 0x85, 0xFF);                                             // test rdi, rdi
-    s_jump(cg, sj, 0x0F, 0x85, L_TMONO);                             // jnz -> monotonic
-    B(0x48, 0x8D, 0x4C, 0x24, 0x30);                                 // lea rcx, [rsp+0x30]
-    w_call_import(cg, 9);                                            // GetSystemTimeAsFileTime
-    B(0x48, 0x8B, 0x44, 0x24, 0x30);                                 // mov rax, [rsp+0x30]
-    B(0x49, 0xB9); b8(cg, 116444736000000000ull);                    // mov r9, epoch delta (100ns units)
-    B(0x4C, 0x29, 0xC8);                                             // sub rax, r9
-    B(0x49, 0xC7, 0xC1, 0x80, 0x96, 0x98, 0x00);                     // mov r9, 10000000
-    B(0x31, 0xD2);                                                   // xor edx, edx
-    B(0x49, 0xF7, 0xF1);                                             // div r9  (rax=sec, rdx=rem 100ns)
-    B(0x48, 0x89, 0x06);                                             // mov [rsi], rax
-    B(0x48, 0x6B, 0xD2, 0x64);                                       // imul rdx, rdx, 100
-    B(0x48, 0x89, 0x56, 0x08);                                       // mov [rsi+8], rdx
-    B(0x31, 0xC0);
-    s_jump(cg, sj, 0, 0xE9, L_DONE);
+    B(REX_W, OP_TEST, MODRM_RR(RDI, RDI));                           // test rdi, rdi
+    s_jcc(cg, sj, CC_NE, L_TMONO);                                   // jnz -> monotonic
+    B(REX_W, OP_LEA, RSP_DISP8(RCX, 0x30));                          // lea rcx, [rsp+0x30]
+    w_call_import(cg, IMP_GET_SYSTEM_TIME);                          // GetSystemTimeAsFileTime
+    B(REX_W, OP_MOV_LOAD, RSP_DISP8(RAX, 0x30));                     // mov rax, [rsp+0x30]
+    B(REX_W | REX_B, OP_MOV_IMM + LO3(R9)); b8(cg, WIN_EPOCH_DELTA_100NS); // mov r9, epoch delta
+    B(REX_W | REX_R, OP_SUB, MODRM_RR(R9, RAX));                     // sub rax, r9
+    B(REX_W | REX_B, OP_MOV_IMM32, MODRM_RR(0, R9)); b4(cg, 10000000); // mov r9, 10000000
+    B(OP_XOR, MODRM_RR(RDX, RDX));                                   // xor edx, edx
+    B(REX_W | REX_B, OP_GRP3, MODRM_RR(EXT_DIV, R9));                // div r9  (rax=sec, rdx=rem 100ns)
+    B(REX_W, OP_MOV_STORE, MODRM(MOD_IND, RAX, RSI));                // mov [rsi], rax
+    B(REX_W, OP_IMUL_IMM8, MODRM_RR(RDX, RDX), 100);                 // imul rdx, rdx, 100
+    B(REX_W, OP_MOV_STORE, MODRM(MOD_DISP8, RDX, RSI), 8);           // mov [rsi+8], rdx
+    B(OP_XOR, MODRM_RR(RAX, RAX));
+    s_jmp(cg, sj, L_DONE);
     s_label(cg, sj, L_TMONO);
-    w_call_import(cg, 8);                                            // GetTickCount64 (ms)
-    B(0x49, 0xC7, 0xC1, 0xE8, 0x03, 0x00, 0x00);                     // mov r9, 1000
-    B(0x31, 0xD2);                                                   // xor edx, edx
-    B(0x49, 0xF7, 0xF1);                                             // div r9
-    B(0x48, 0x89, 0x06);                                             // mov [rsi], rax     (seconds)
-    B(0x48, 0x69, 0xD2, 0x40, 0x42, 0x0F, 0x00);                     // imul rdx, rdx, 1000000
-    B(0x48, 0x89, 0x56, 0x08);                                       // mov [rsi+8], rdx   (nanoseconds)
-    B(0x31, 0xC0);
-    s_jump(cg, sj, 0, 0xE9, L_DONE);
+    w_call_import(cg, IMP_GET_TICK_COUNT64);                         // GetTickCount64 (ms)
+    B(REX_W | REX_B, OP_MOV_IMM32, MODRM_RR(0, R9)); b4(cg, 1000);   // mov r9, 1000
+    B(OP_XOR, MODRM_RR(RDX, RDX));                                   // xor edx, edx
+    B(REX_W | REX_B, OP_GRP3, MODRM_RR(EXT_DIV, R9));                // div r9
+    B(REX_W, OP_MOV_STORE, MODRM(MOD_IND, RAX, RSI));                // mov [rsi], rax     (seconds)
+    B(REX_W, OP_IMUL_IMM32, MODRM_RR(RDX, RDX)); b4(cg, 1000000);    // imul rdx, rdx, 1000000
+    B(REX_W, OP_MOV_STORE, MODRM(MOD_DISP8, RDX, RSI), 8);           // mov [rsi+8], rdx   (nanoseconds)
+    B(OP_XOR, MODRM_RR(RAX, RAX));
+    s_jmp(cg, sj, L_DONE);
 
     // ---- exit(code) ----
     s_label(cg, sj, L_EXIT);
-    B(0x48, 0x89, 0xF9);                                             // mov rcx, rdi
-    w_call_import(cg, 0);                                            // ExitProcess
+    B(REX_W, OP_MOV_STORE, MODRM_RR(RDI, RCX));                      // mov rcx, rdi
+    w_call_import(cg, IMP_EXIT_PROCESS);
 
     // ---- epilogue ----
     s_label(cg, sj, L_DONE);
-    B(0x48, 0x89, 0xEC);       // mov rsp, rbp
-    B(0x5D);                   // pop rbp
-    B(0x41, 0x5D);             // pop r13
-    B(0x41, 0x5C);             // pop r12
-    B(0x5F);                   // pop rdi
-    B(0x5E);                   // pop rsi
-    B(0x5B);                   // pop rbx
-    B(0xC3);                   // ret
+    B(REX_W, OP_MOV_STORE, MODRM_RR(RBP, RSP));                      // mov rsp, rbp
+    x_pop(cg, RBP);
+    x_pop(cg, R13);
+    x_pop(cg, R12);
+    x_pop(cg, RDI);
+    x_pop(cg, RSI);
+    x_pop(cg, RBX);
+    B(OP_RET);
 
     for (int i = 0; i < sj.jumps.count; i++)
     {
@@ -265,29 +319,29 @@ static int gen_windows_shim(codegen_t & cg)
 static void gen_start_windows(codegen_t & cg)
 {
     ir_t * ir = cg.ir;
-    B(0xE8);
+    B(OP_CALL_REL32);
     add_fixup(cg, fixup_t::FUNC_REL32, ir->init_index);
     b4(cg, 0);                       // call __global_init
 
     if (ir->runtime_init_index >= 0)
     {
-        B(0xE8);                     // call __runtime_init (no-op here: no signals)
+        B(OP_CALL_REL32);            // call __runtime_init (no-op here: no signals)
         add_fixup(cg, fixup_t::FUNC_REL32, ir->runtime_init_index);
         b4(cg, 0);
     }
 
-    B(0x31, 0xC0);                   // xor eax, eax
-    B(0x50);                         // push rax (argc = 0)
-    B(0x50);                         // push rax (argv = null)
-    B(0xE8);
+    B(OP_XOR, MODRM_RR(RAX, RAX));   // xor eax, eax
+    x_push(cg, RAX);                 // push rax (argc = 0)
+    x_push(cg, RAX);                 // push rax (argv = null)
+    B(OP_CALL_REL32);
     add_fixup(cg, fixup_t::FUNC_REL32, ir->main_index);
     b4(cg, 0);                       // call main
     x_add_rsp(cg, 16);
 
-    B(0x48, 0x89, 0xC1);             // mov rcx, rax
-    B(0x48, 0x83, 0xE4, 0xF0);       // and rsp, -16
-    B(0x48, 0x83, 0xEC, 0x20);       // sub rsp, 0x20 (shadow space)
-    w_call_import(cg, 0);            // ExitProcess
+    B(REX_W, OP_MOV_STORE, MODRM_RR(RAX, RCX));                    // mov rcx, rax
+    B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_AND, RSP), (uint8_t)-16);  // and rsp, -16
+    B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_SUB, RSP), 0x20);          // sub rsp, 0x20 (shadow space)
+    w_call_import(cg, IMP_EXIT_PROCESS);
 }
 
 // ---- PE writer ----------------------------------------------------------------
@@ -393,6 +447,10 @@ static void compile_to_pe(ir_t * ir, const char * out_path)
                 continue;
             case fixup_t::SHIM_REL32:
                 patch32(cg, f.pos, (uint32_t)(shim_offset - (f.pos + 4)));
+                continue;
+            case fixup_t::DATA_REL32:
+                patch32(cg, f.pos, (uint32_t)(rdata_rva + data_blob_off + (uint32_t)f.target
+                                              - (TEXT_RVA + (uint32_t)f.pos + 4)));
                 continue;
             case fixup_t::FUNC_ABS64:   addr = BASE + TEXT_RVA + (uint64_t)cg.func_offsets[f.target]; break;
             case fixup_t::DATA_ABS64:   addr = BASE + rdata_rva + data_blob_off + (uint64_t)f.target; break;
