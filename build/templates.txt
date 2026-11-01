@@ -1,5 +1,0 @@
-popped 25 then 16, 3 left
-alpha
-beta
-max(3, 7) = 7, min(2.5, 1.5) = 1.500000
-largest uint = 18446744073709551615

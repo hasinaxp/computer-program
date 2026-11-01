@@ -1,5 +1,0 @@
-p = (3, 4)
-swapped: 4, 3
-answer = 42
-7: half 3.5, odd
-moved to (2.5, 3.5)

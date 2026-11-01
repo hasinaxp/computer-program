@@ -1,6 +1,0 @@
-before the crash
-
-== segmentation fault (invalid memory access) ==
-  at boom
-  by trigger
-  by main

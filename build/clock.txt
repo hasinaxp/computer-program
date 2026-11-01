@@ -1,5 +1,0 @@
-fixed date : 2026-09-15 00:00:00
-weekday    : tuesday
-roundtrip  : 2026-09-18 12:30:00
-wall clock : true
-timer      : true

@@ -1,2 +1,0 @@
-min 4, max 92
-count 6, total 201, mean 33.500000

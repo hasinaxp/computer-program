@@ -1,1 +1,10 @@
 build/
+bench/build/
+
+# compiler and program outputs
+/cpc
+/cpc.exe
+a.out
+a.exe
+*.so
+*.exe
