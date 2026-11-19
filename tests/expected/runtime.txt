@@ -16,6 +16,9 @@ d 0
 7 7 0
 120
 24
+<b>
+  ada! {x} 123   15
+</b> one line
 to stdout
 to stderr
 putstr

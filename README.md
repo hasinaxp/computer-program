@@ -258,9 +258,8 @@ Integer switches behave exactly like C, fallthrough and all.
 
 ```c
 let s = f"value = {x}, twice = {x * 2}"   // f-strings (any expression inside {})
-let m = """                               // raw multiline strings
-line one
-line two"""
+let m = f"line one
+line two: {concat(s, "!")}"               // f-strings may span lines; quotes nest in {}
 len(s)  concat(a, b)  substr(s, 1, 3)  str_eq(a, b)  parse_int(s)  starts_with(...)
 ```
 
@@ -411,7 +410,7 @@ src/
     utils.hpp            arena allocator, list_t, string builder, diagnostics
     dtypes.hpp           token_t, type_t, ast_node_t, ir_t - the shared vocabulary
     preprocess.hpp       include splicing + define macros (token level)
-    lex.hpp              tokenizer: f-strings, """ strings, the newline flags ASI needs
+    lex.hpp              tokenizer: multiline f-strings, the newline flags ASI needs
     ast.hpp              recursive descent parser -> ast
     ir.hpp               the semantic heart: hoisting, type inference, overloads,
                          templates, ufcs, lowering to a tiny stack-machine ir

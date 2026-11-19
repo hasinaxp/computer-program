@@ -27,10 +27,10 @@ int main()
         default: print("many")
     }
 
-    let poem = """roses are red
+    let poem = f"roses are red
   violets are blue,
 unterminated strings
-  would never compile"""
+  would never compile"
     print(poem)
 
     let roses = starts_with(poem, "roses")

@@ -64,18 +64,27 @@ fractional part (`.` followed by a digit) or an exponent. It is always a
 **Char literals:** `'a'`, `'\n'`. The value is the byte value (0–255) and the
 type is **`int`**, not `char` (see quirk Q1).
 
-**Escapes** in `"..."`, `f"..."` and `'...'`: `\n \t \r \0 \\ \' \" \{ \xHH`.
+**Escapes** in `"..."`, `f"..."` and `'...'`: `\n \t \r \0 \\ \' \" \{ \} \xHH`.
 An unknown escape is an error.
 
 **Strings:**
 - `"..."` is null terminated and stored in the data segment. It may contain
   `\0`.
-- A newline inside `"..."` is an error.
-- `"""..."""` is a raw multiline string with no escape processing.
+- A newline inside `"..."` is an error: text that spans lines is an f-string.
+- There is no `"""` string. Writing one is an error that points to f-strings.
 
 **f-strings:** `f"text {expr} more {expr:spec}"`. The hole text is parsed as
 an expression *after* preprocessing, so macros don't expand inside holes. A
 `:` inside a hole starts a format spec, so a ternary in a hole needs parens.
+- An f-string may span lines. Newlines and each line's indentation are kept
+  as written (a CRLF in the source becomes `\n`). A `\` at the end of a line
+  joins the next line on, dropping the newline.
+- A hole is plain code: it may hold quotes (`{concat(a, "!")}`), nested
+  braces and newlines. An error inside a hole points at its own line and
+  column.
+- `\{` and `\}` are literal braces.
+- Every f-string is a fresh allocation (6.9), even one with no holes, so
+  constant multiline text costs an `alloc` each time it is evaluated.
 
 **Newline tracking:** every token records whether a newline came before it.
 The statement and expression rules in 3.2 depend on this.
@@ -88,9 +97,12 @@ let big = 9223372036854775808   // wraps: int -9223372036854775808
 let f = 2.5e-3         // float (a 64 bit double)
 let c = 'a'            // int 97, not char (Q1)
 let s = "tab\tend"     // char *, null terminated, escapes decoded
-let r = """raw \t text
-on two lines"""         // no escape processing
 let m = f"{i} items at {f:.4} each"   // "42 items at 0.0025 each"
+let t = f"<p>
+  {concat(s, "!")} \{literal\}
+</p>"                  // three lines; quotes nest inside the hole
+let j = f"one long line, \
+split in the source"   // the trailing \ drops the newline
 ```
 
 ## 2. Preprocessing
@@ -554,6 +566,9 @@ print(f"{name} bought {n} at {price:.2}")       // ada bought 3 at 2.50
 print(f"[{n:5}] [{n:-5}] [{n:05}] [{name:.2}]")  // [    3] [3    ] [00003] [ad]
 print(f"{n > 2} {price}")                        // true 2.500000
 print(f"{(n > 2 ? 1 : 0)}")                      // a ternary in a hole needs parens
+print(f"total: {
+    n * price:.2
+}")                                              // total: 7.50 (holes may span lines)
 
 struct pt_t { int x; int y }
 char * to_str(pt_t p) => f"({p.x}, {p.y})"

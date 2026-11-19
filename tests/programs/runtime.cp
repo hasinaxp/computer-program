@@ -63,6 +63,15 @@ int main()
     print(s)
     print(f1(f1(f1(f1(f1(f1(f1(f1(f1(f1(f1(f1(f1(f1(f1(f1(f1(f1(f1(f1(f1(f1(f1(f1(0)))))))))))))))))))))))))
 
+    // multiline f-strings: literal braces, quotes in holes, line joins
+    let who = "ada"
+    print(f"<b>
+  {concat(who, "!")} \{x\} {'{'} {
+      s / 8:4
+  }
+</b> one \
+line")
+
     // stdout and stderr stay in order
     print("to stdout")
     eprint("to stderr")

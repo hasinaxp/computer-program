@@ -8,10 +8,11 @@
 //  Notable properties:
 //    - every token records whether a newline appeared before it
 //      (`newline_before`) - this is what makes semicolons optional.
-//    - f-strings (f"a = {x}") are lexed as a single TOK_FSTR token with the
-//      escape-decoded body; the parser splits the `{...}` holes and re-lexes
-//      the embedded expressions with `lex_source()`.
-//    - """ ... """ is a raw multiline string (no escape processing).
+//    - f-strings (f"a = {x}") are lexed as a single TOK_FSTR token holding
+//      the raw body; the parser decodes the text pieces and re-lexes each
+//      `{...}` hole with `lex_source()` at the hole's own line and column.
+//      f-strings may span lines (plain "..." strings may not), and a hole is
+//      plain code, so quotes nest in it: f"{concat(a, "!")}".
 // ============================================================================
 
 #include "dtypes.hpp"
@@ -126,7 +127,7 @@ static char decode_escape(lexer_t & lx)
         case 'x':
         {
             int hi = hex_digit(lexer_advance(lx));
-            int lo = hex_digit(lexer_advance(lx));
+            int lo = hi < 0 ? -1 : hex_digit(lexer_advance(lx)); // never past a \0
             if (hi < 0 || lo < 0) error_at(pos, "bad \\x escape");
             return (char)(hi * 16 + lo);
         }
@@ -135,33 +136,90 @@ static char decode_escape(lexer_t & lx)
     return 0;
 }
 
-// lex one "..."  or  """...""" body. returns decoded content.
-static void lex_string_body(lexer_t & lx, token_t & tok, bool is_fstring)
+// """ was the old multiline string; any """ is now an error that says what
+// replaced it (it can't be valid code: adjacent string literals don't join).
+static void reject_triple_quote(lexer_t & lx, src_pos_t start)
+{
+    if (lx.at[0] == '"' && lx.at[1] == '"' && lx.at[2] == '"')
+        error_at(start, "\"\"\" strings are gone: an f-string can span lines (f\"...\")");
+}
+
+// lex one "..." body. returns decoded content.
+static void lex_string_body(lexer_t & lx, token_t & tok)
 {
     src_pos_t start = lexer_pos(lx);
-    bool triple = false;
+    reject_triple_quote(lx, start);
     lexer_advance(lx); // opening "
-    if (lx.at[0] == '"' && lx.at[1] == '"') { triple = true; lexer_advance(lx); lexer_advance(lx); }
 
     sb_t sb = {};
     for (;;)
     {
         char c = *lx.at;
         if (!c) error_at(start, "unterminated string");
-        if (!triple && c == '"') { lexer_advance(lx); break; }
-        if (triple && c == '"' && lx.at[1] == '"' && lx.at[2] == '"')
-        {
-            lexer_advance(lx); lexer_advance(lx); lexer_advance(lx);
-            break;
-        }
-        if (!triple && c == '\n') error_at(start, "newline in string (use \"\"\" for multiline)");
+        if (c == '"') { lexer_advance(lx); break; }
+        if (c == '\n') error_at(start, "newline in string (an f-string can span lines: f\"...\")");
         lexer_advance(lx);
-        if (c == '\\' && !triple) sb_append_char(sb, decode_escape(lx));
-        else                      sb_append_char(sb, c);
+        if (c == '\\') sb_append_char(sb, decode_escape(lx));
+        else            sb_append_char(sb, c);
     }
-    tok.kind    = is_fstring ? TOK_FSTR : TOK_STR;
+    tok.kind    = TOK_STR;
     tok.str_len = sb.len;
     tok.str_val = sb_finish(sb);
+    tok.text    = tok.str_val;
+}
+
+// an f-string hole is code running from just past its '{' to the matching
+// '}'. braces nest, and "..." / '.' literals inside are skipped whole (they may
+// hold braces and quotes, but not newlines). returns the code's length, or -1
+// if the hole is never closed. shared by the lexer and the parser.
+static int fstring_hole_len(const char * s)
+{
+    int depth = 1;
+    for (int i = 0; s[i]; i++)
+    {
+        char c = s[i];
+        if (c == '"' || c == '\'')
+        {
+            for (i++; s[i] != c; i++)
+            {
+                if (!s[i] || s[i] == '\n') return -1;
+                if (s[i] == '\\' && s[i + 1] && s[i + 1] != '\n') i++;
+            }
+        }
+        else if (c == '{') depth++;
+        else if (c == '}' && --depth == 0) return i;
+    }
+    return -1;
+}
+
+// f"..." keeps its body raw (escapes and holes untouched): the parser splits
+// and decodes it. the body may span lines; a hole may hold its own quotes.
+static void lex_fstring_body(lexer_t & lx, token_t & tok)
+{
+    src_pos_t start = tok.pos; // the 'f'
+    reject_triple_quote(lx, start);
+    lexer_advance(lx); // opening "
+    const char * body = lx.at;
+    for (;;)
+    {
+        char c = *lx.at;
+        if (!c) error_at(start, "unterminated f-string");
+        if (c == '"') break;
+        if (c == '{')
+        {
+            int n = fstring_hole_len(lx.at + 1);
+            if (n < 0) error_at(lexer_pos(lx), "unmatched '{' in f-string (use \\{ for a literal brace)");
+            for (int k = 0; k < n + 2; k++) lexer_advance(lx); // { code }
+            continue;
+        }
+        lexer_advance(lx);
+        if (c == '\\' && *lx.at) lexer_advance(lx); // an escape stays whole: \" \{
+    }
+    int n = (int)(lx.at - body);
+    lexer_advance(lx); // closing "
+    tok.kind    = TOK_FSTR;
+    tok.str_val = str_dup(body, n);
+    tok.str_len = n;
     tok.text    = tok.str_val;
 }
 
@@ -256,10 +314,10 @@ static list_t<token_t> lex_source(source_file_t * file, const char * src, src_po
             const char * start = lx.at;
             while (is_ident_char(*lx.at)) lexer_advance(lx);
 
-            // f"..." and f"""...""" string prefix
+            // f"..." string prefix
             if (lx.at - start == 1 && *start == 'f' && *lx.at == '"')
             {
-                lex_string_body(lx, tok, true);
+                lex_fstring_body(lx, tok);
                 push(tokens, tok);
                 continue;
             }
@@ -278,7 +336,7 @@ static list_t<token_t> lex_source(source_file_t * file, const char * src, src_po
 
         if (c == '"')
         {
-            lex_string_body(lx, tok, false);
+            lex_string_body(lx, tok);
             push(tokens, tok);
             continue;
         }

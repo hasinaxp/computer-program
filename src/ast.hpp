@@ -284,62 +284,86 @@ static ast_node_t * make_str_lit(src_pos_t pos, const char * s, int len)
     return n;
 }
 
+// the lexer hands over the raw body (holes already matched). text pieces are
+// escape-decoded here, and each hole is lexed at its own line and column, so
+// an error inside a multiline f-string points at the right spot.
 static ast_node_t * parse_fstring(parser_t & p)
 {
     token_t & tok = cur(p);
     ast_node_t * node = make_node(AST_FSTRING, tok.pos);
 
-    const char * s = tok.str_val;
-    int len = tok.str_len;
+    lexer_t lx = {};            // walks the body, keeping line and column
+    lx.file = tok.pos.file;
+    lx.src  = tok.str_val;
+    lx.at   = tok.str_val;
+    lx.line = tok.pos.line;
+    lx.col  = tok.pos.col + 2;  // past f"
+    src_pos_t piece = lexer_pos(lx);
     sb_t text = {};
-    for (int i = 0; i < len; i++)
+    while (*lx.at)
     {
-        if (s[i] == '{')
+        char c = *lx.at;
+        if (c == '{')
         {
-            if (text.len) { add_child(node, make_str_lit(tok.pos, text.data, text.len)); text.len = 0; }
-            int depth = 1;
-            int start = ++i;
-            while (i < len && depth > 0)
-            {
-                if (s[i] == '{') depth++;
-                if (s[i] == '}') depth--;
-                if (depth > 0) i++;
-            }
-            if (depth != 0) error_at(tok.pos, "unmatched '{' in f-string");
+            if (text.len) { add_child(node, make_str_lit(piece, text.data, text.len)); text.len = 0; }
+            lexer_advance(lx);
+            src_pos_t at = lexer_pos(lx);
+            int n = fstring_hole_len(lx.at); // >= 0: the lexer checked it
+            char * hole = str_dup(lx.at, n);
+            for (int k = 0; k <= n; k++) lexer_advance(lx); // the code and its '}'
+            piece = lexer_pos(lx);
 
             // python style format spec: {expr:spec} - the first top level ':'
             // splits the hole (parenthesize ternaries: {(a ? b : c)})
-            char * hole = str_dup(s + start, i - start);
             char * spec = 0;
             int pd = 0;
-            for (char * c = hole; *c; c++)
+            for (char * h = hole; *h; h++)
             {
-                if (*c == '(' || *c == '[') pd++;
-                if (*c == ')' || *c == ']') pd--;
-                if (*c == ':' && pd == 0) { *c = 0; spec = c + 1; break; }
+                if (*h == '"' || *h == '\'') // a literal's ':' doesn't count
+                {
+                    char q = *h;
+                    for (h++; *h && *h != q; h++) if (*h == '\\' && h[1]) h++;
+                    if (!*h) break;
+                    continue;
+                }
+                if (*h == '(' || *h == '[' || *h == '{') pd++;
+                if (*h == ')' || *h == ']' || *h == '}') pd--;
+                if (*h == ':' && pd == 0) { *h = 0; spec = h + 1; break; }
             }
-            ast_node_t * expr = parse_expr_from_text(p, hole, tok.pos);
+            if (spec) // a multiline hole may end in whitespace: {\n x:.2\n}
+                for (int k = (int)strlen(spec); k > 0 && strchr(" \t\r\n", spec[k - 1]); k--)
+                    spec[k - 1] = 0;
+            ast_node_t * expr = parse_expr_from_text(p, hole, at);
             if (spec) // lower to format(expr, "spec")
             {
-                ast_node_t * call = make_node(AST_CALL, tok.pos);
-                ast_node_t * callee = make_node(AST_IDENT, tok.pos);
+                ast_node_t * call = make_node(AST_CALL, at);
+                ast_node_t * callee = make_node(AST_IDENT, at);
                 callee->name = "format";
                 call->op = "fspec"; // lets ir.hpp format straight into the f-string
                 add_child(call, callee);
                 add_child(call, expr);
-                add_child(call, make_str_lit(tok.pos, spec, (int)strlen(spec)));
+                add_child(call, make_str_lit(at, spec, (int)strlen(spec)));
                 expr = call;
             }
             add_child(node, expr);
         }
-        else if (s[i] == '}')
+        else if (c == '}')
+            error_at(lexer_pos(lx), "unmatched '}' in f-string (use \\} for a literal brace)");
+        else if (c == '\\')
         {
-            error_at(tok.pos, "unmatched '}' in f-string (use \\} for a literal brace)");
+            lexer_advance(lx);
+            if (lx.at[0] == '\r' && lx.at[1] == '\n') lexer_advance(lx);
+            if (*lx.at == '\n') lexer_advance(lx); // '\' at a line end joins the next line
+            else sb_append_char(text, decode_escape(lx));
         }
-        else sb_append_char(text, s[i]);
+        else
+        {
+            lexer_advance(lx);
+            if (c != '\r' || *lx.at != '\n') sb_append_char(text, c); // CRLF -> LF
+        }
     }
     if (text.len || node->children.count == 0)
-        add_child(node, make_str_lit(tok.pos, text.data ? text.data : "", text.len));
+        add_child(node, make_str_lit(piece, text.data ? text.data : "", text.len));
     free(text.data);
     advance(p);
     return node;

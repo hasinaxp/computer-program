@@ -25,7 +25,7 @@ enum token_kind_t
     TOK_INT,        // 42, 0xff, 'a'
     TOK_UINT,       // 42u
     TOK_FLOAT,      // 3.14, 1e9
-    TOK_STR,        // "hello",  """multi line"""
+    TOK_STR,        // "hello" (one line; f-strings may span lines)
     TOK_FSTR,       // f"x = {x}"   (raw text kept, parser splits the {})
     TOK_PUNCT,      // + - * / == != <= => -> ...
 };
@@ -39,8 +39,8 @@ struct token_t
                                  // this powers optional semicolons (ASI).
     int64_t      int_val;        // TOK_INT / TOK_UINT
     double       float_val;      // TOK_FLOAT
-    const char * str_val;        // TOK_STR / TOK_FSTR: decoded string content
-    int          str_len;        // decoded length (may contain \0)
+    const char * str_val;        // TOK_STR: decoded content. TOK_FSTR: raw body
+    int          str_len;        // its length (a TOK_STR may contain \0)
 };
 
 // ----------------------------------------------------------------------------
