@@ -18,6 +18,8 @@ Rules for using this document:
 - There are two builds. The default is optimized (section 15). `-O0` is a
   literal translation of the IR, and it is the reference: every program must
   behave identically in both. The test suite checks this (section 14).
+- Every section ends with examples. The comment after a statement shows what
+  it prints or what it evaluates to.
 
 Contents
 
@@ -78,6 +80,19 @@ an expression *after* preprocessing, so macros don't expand inside holes. A
 **Newline tracking:** every token records whether a newline came before it.
 The statement and expression rules in 3.2 depend on this.
 
+```c
+let i = 42             // int
+let h = 0xff           // int 255
+let u = 42u            // uint
+let big = 9223372036854775808   // wraps: int -9223372036854775808
+let f = 2.5e-3         // float (a 64 bit double)
+let c = 'a'            // int 97, not char (Q1)
+let s = "tab\tend"     // char *, null terminated, escapes decoded
+let r = """raw \t text
+on two lines"""         // no escape processing
+let m = f"{i} items at {f:.4} each"   // "42 items at 0.0025 each"
+```
+
 ## 2. Preprocessing
 
 Preprocessing works on tokens, before parsing.
@@ -91,6 +106,18 @@ Preprocessing works on tokens, before parsing.
 - `define NAME tokens...` is an object-like macro. The body runs to the end of
   the line. Every later `NAME` token is replaced. There are no function-like
   macros.
+
+```c
+include "thread"         // lib/thread.cp, spliced in once however often included
+include "geometry"       // geometry.cp next to this file, else in --lib
+
+define BUF_SIZE 4096     // every later BUF_SIZE token becomes 4096
+define GREETING "hello"  // any tokens up to the end of the line
+
+char buf[BUF_SIZE]
+print(GREETING)          // hello
+print(f"{BUF_SIZE}")     // error: unknown identifier (no macros in f-string holes)
+```
 
 ## 3. Program structure
 
@@ -107,6 +134,18 @@ Top-level **declaration order never matters** for name lookup: structs,
 functions and enums are hoisted (registered before any body is compiled).
 Global *initializers* still run in source order (9.3).
 
+```c
+int main() => helper(2)              // helper is declared further down: fine
+
+int helper(int x) => x * 21
+
+struct node_t { int value; node_t * next }   // contains itself through a pointer
+enum color_t { red, green, blue = 10 }       // int constants: 0, 1, 10
+
+int counter = 1, limit = 100         // typed globals
+let greeting = "hi"                  // a global with an inferred type
+```
+
 ### 3.2 Statement termination (optional semicolons)
 
 A statement ends at `;`, at a newline, at `}`, or at end of file. Several `;`
@@ -121,6 +160,24 @@ Outside brackets:
   the expression they apply to. On a new line they start a new statement.
 - `.` and `->` member access **may** continue on the next line.
 - `return` followed by a newline is `return` with no value.
+
+```c
+let a = 1
+let b = 2; let c = 3          // ';' separates statements on one line
+
+let total = (a                // inside ( ) newlines are ignored
+             + b
+             + c)             // 6
+
+let oops = a
+    + b                       // a NEW statement (+b, evaluated and dropped): oops == 1
+
+let px = point
+    .x                        // member access may continue on the next line
+
+return                        // `return` then a newline: returns nothing ...
+    42                        // ... and this is the next statement
+```
 
 ## 4. Types and memory representation
 
@@ -158,6 +215,22 @@ types structurally (return type and parameter types).
 
 **Strings** are plain `char*`. There is no string type.
 
+```c
+struct header_t { char tag; int size; bool live }
+print(sizeof(header_t))      // 24: tag at 0, size at 8 (aligned), live at 16, rounded up
+
+(int, char *) pair = (1, "one")   // a tuple: an anonymous struct with fields _0, _1
+print(pair._1)                    // one
+
+template<T> struct box_t { T value }
+box_t<int> a = {5}                // box_t<int> and box_t<float> are different types
+box_t<float> b = {2.5}
+
+enum level_t { low, high }
+level_t l = high                  // just an int
+int n = l + 1                     // 2
+```
+
 ## 5. Conversions
 
 ### 5.1 Implicit conversions
@@ -184,6 +257,18 @@ Integer-to-integer conversions:
 
 Overload resolution ranks implicit conversions by cost (see 8.2).
 
+```c
+char  c = 300            // integer -> char masks: 44
+bool  b = 7              // integer -> bool: true (1)
+float f = 3              // integer -> float: 3.0
+uint  u = -1             // int -> uint: the bits are unchanged
+int arr[4]
+int * p = arr            // an array decays to a pointer to its first element
+void * v = p             // any pointer <-> void *
+char * bytes = p         // T* -> U*: allowed, like C
+int n = 2.5              // error: cannot convert 'float' to 'int' (use a cast)
+```
+
 ### 5.2 Casts `(T)expr`
 
 | cast | what it does |
@@ -197,6 +282,17 @@ Overload resolution ranks implicit conversions by cost (see 8.2).
 
 `F2I` of NaN or of an out-of-range value gives `0x8000000000000000`
 (x86 `cvttsd2si` behavior).
+
+```c
+print((int)3.99)         // 3: truncates toward zero
+print((int)-3.99)        // -3
+print((char)-1)          // 255 as a char, printed as that byte
+print((int)(char)-1)     // 255
+print((bool)42)          // true
+print((uint)-1)          // 18446744073709551615
+print((int)(0.0 / 0.0))  // -9223372036854775808: NaN has no integer value
+let f = (fn(int) -> int)address   // integers, pointers and functions: bits unchanged
+```
 
 ## 6. Expressions
 
@@ -219,6 +315,14 @@ Overload resolution ranks implicit conversions by cost (see 8.2).
 Unary `+` does nothing. `(name)` is a parenthesized expression. `(name*)`,
 `(int)`, `(fn(...) -> R)` are casts. `(a, b)` is a tuple literal.
 
+```c
+print(1 + 2 * 3 << 1)    // 14: ((1 + (2 * 3)) << 1)
+print(5 & 4 == 4)        // 1: == binds tighter than & (as in C): 5 & (4 == 4)
+print(-2 * -3)           // 6: unary minus binds tighter than *
+let x = flag ? 1 : 2     // the ternary binds looser than everything but assignment
+a = b = 0                // assignment is right associative: a = (b = 0)
+```
+
 ### 6.2 Evaluation order
 
 Evaluation order is fixed. Optimizers must keep it whenever a side effect
@@ -240,6 +344,16 @@ could be observed.
 | tuple literal / `return a, b` | elements left to right |
 | f-string | holes left to right; the literal pieces have no effects |
 | switch | scrutinee once; then case labels **at runtime, in order**, until one matches |
+
+```c
+int counter
+int next() { counter++; return counter }
+
+int a[4]
+a[next()] = next()           // the right side first: a[2] = 1
+print(f"{next()} {next()}")  // holes left to right: "3 4"
+print(next() - next())       // left operand first: 5 - 6 = -1
+```
 
 ### 6.3 Arithmetic
 
@@ -277,6 +391,21 @@ exploitation).
   *signed* division) by the element size; the result is `int`.
 - `p + q` is an error.
 
+```c
+print(-7 / 2)                // -3: truncates toward zero
+print(-7 % 2)                // -1: the sign follows the dividend
+print(1 << 65)               // 2: the shift count is taken mod 64
+print(-16 >> 2)              // -4: arithmetic shift on int
+print((uint)16 >> 2u)        // 4: logical shift on uint
+print(9223372036854775807 + 1)   // -9223372036854775808: wraps, never traps
+print(7 / 0)                 // SIGFPE: crash trace, exit code 136
+
+int a[8]
+int * p = a
+int * q = p + 3              // three elements on: 24 bytes
+print(q - p)                 // 3
+```
+
 ### 6.4 Comparisons and truth
 
 - All comparison operators give a `bool` with value 0 or 1.
@@ -290,6 +419,17 @@ exploitation).
 - `!x` gives 0 or 1. `a && b` and `a || b` give 0 or 1, never the operand's
   value.
 
+```c
+print(-1 > 0u)               // true: compared as uint
+let nan = 0.0 / 0.0
+print(nan == nan)            // false
+print(nan != nan)            // true
+print(nan < 1.0)             // false
+if (nan) print("NaN is truthy")   // printed: a float is true iff != 0.0
+print(!5)                    // false
+print(3 && 4)                // true (1), never the operand's value
+```
+
 ### 6.5 Ternary
 
 The type is the common type of the two branches:
@@ -300,6 +440,12 @@ The type is the common type of the two branches:
 - otherwise an error.
 
 Each branch is converted to that type.
+
+```c
+let x = big ? 1 : 2.5        // float: the int branch converts to 1.0
+char * p = full ? buf : null // char *: null (void *) takes the other side's type
+let s = n > 1 ? "items" : "item"
+```
 
 ### 6.6 Member, index and dereference
 
@@ -313,6 +459,18 @@ Each branch is converted to that type.
   any lvalue. A struct rvalue (a call result, say) already lives in a
   temporary, so `&` of it gives the temporary's address.
 - Lvalues: variables, `s.f`, `p->f`, `a[i]`, `*p`.
+
+```c
+struct pt_t { int x; int y }
+pt_t p = {1, 2}
+pt_t * pp = &p
+p.x = 5                      // on a value (or a reference)
+pp->y = 6                    // through a pointer (null checked with --safe)
+(*pp).x = 7                  // the same as pp->x
+int a[3]
+a[1] = 9                     // bounds checked with --safe
+int * at = &a[1]             // the address of any lvalue
+```
 
 ### 6.7 Assignment
 
@@ -329,6 +487,19 @@ Each branch is converted to that type.
   - pointer target: only `+=` and `-=`, scaled by the element size;
   - struct target: error.
 
+```c
+pt_t a = {1, 2}
+pt_t b = a              // a byte copy: b is independent of a
+b.x = 10                // a.x is still 1
+a = {.y = 5}            // zero all of a, then fill: a is {0, 5}
+int n = 10
+n += 2.7                // computed in float, truncated back: 12
+char * s = "hello"
+s += 1                  // pointers: += and -= only, scaled by the element size
+print(s)                // ello
+let v = (n = 3) * 2     // an assignment's value is the stored value: 6
+```
+
 ### 6.8 Operator overloading
 
 - For `a op b`, where `op` is any binary operator except `&&` and `||`: if
@@ -338,6 +509,21 @@ Each branch is converted to that type.
   comparison.
 - Compound assignment on structs is not rewritten (it is an error).
 - Unary operators are not overloadable.
+
+```c
+struct money_t { int cents }
+
+money_t operator + (money_t a, money_t b) { money_t r = {a.cents + b.cents}; return r }
+bool operator == (money_t a, money_t b) => a.cents == b.cents
+bool operator < (money_t a, money_t b) => a.cents < b.cents
+
+money_t a = {150}, b = {250}
+let c = a + b              // operator+(a, b)
+print(c.cents)             // 400
+print(a == b)              // false
+print(min(a, b).cents)     // 150: std's min<T> uses operator<
+a += b                     // error: compound assignment is not rewritten for structs
+```
 
 ### 6.9 f-strings
 
@@ -362,9 +548,31 @@ result is appended, not freed, because the compiler can't know where it came
 from. Without std (`--no-std`) the old lowering remains:
 `concat(concat("a", to_str(x)), ...)`.
 
+```c
+let name = "ada", n = 3, price = 2.5
+print(f"{name} bought {n} at {price:.2}")       // ada bought 3 at 2.50
+print(f"[{n:5}] [{n:-5}] [{n:05}] [{name:.2}]")  // [    3] [3    ] [00003] [ad]
+print(f"{n > 2} {price}")                        // true 2.500000
+print(f"{(n > 2 ? 1 : 0)}")                      // a ternary in a hole needs parens
+
+struct pt_t { int x; int y }
+char * to_str(pt_t p) => f"({p.x}, {p.y})"
+pt_t p = {1, 2}
+print(f"p = {p}")          // p = (1, 2): through your to_str
+let s = f"{n} items"       // a fresh string: free it when done
+free(s)
+```
+
 ### 6.10 `sizeof(T)`
 
 `sizeof(T)` is a compile-time `int` constant equal to the size in section 4.
+
+```c
+print(sizeof(int))                        // 8
+print(sizeof(char *))                     // 8
+print(sizeof(pt_t))                       // 16
+let nums = (int *)alloc(100 * sizeof(int))
+```
 
 ## 7. Statements
 
@@ -439,8 +647,99 @@ innermost switch). Using them outside one is an error.
 - Only defers whose `defer` statement was actually reached at runtime run.
   The deferred code is re-emitted at each exit point of the region it was
   registered in, after the statement in source order.
+- **Names in a defer resolve where the defer is written**, not where it
+  runs: a `return` inside an inner block that declares its own `x` does not
+  change which `x` an outer defer means.
 - Inside a defer body these are errors: `defer`, `return`, and
   `break`/`continue` that would leave the defer body.
+
+Declarations and loops:
+
+```c
+int a, b = 2                  // a == 0, b == 2
+let name = "x"                // char *
+int primes[] = {2, 3, 5}      // int[3]: sized by the initializer
+{
+    int a = 7                 // shadows the outer a inside this block
+}
+for (let i = 0; i < 3; i++)
+{
+    int fresh                 // zeroed again on every iteration
+    fresh += i
+}
+for (let i = 0; i < 10; i++)
+{
+    if (i % 2) continue       // continue runs i++
+    if (i > 6) break
+    print(i)                  // 0 2 4 6
+}
+for (;;) { if (done()) break }   // an empty condition loops forever
+
+for (i in 0..5) print(i)     // 0 1 2 3 4: the end is evaluated once
+int xs[4] = {1, 2, 3, 4}
+for (x in xs) x *= 10        // x is a reference: xs is {10, 20, 30, 40}
+```
+
+`switch`:
+
+```c
+switch (code)
+{
+    case 1:
+    case 2:     print("one or two")   // falls through like C
+                break
+    case limit + 1: print("labels are expressions, tested in order")
+                break
+    default:    print("other")
+}
+
+switch (command)                      // a char * scrutinee: compared by content
+{
+    case "start": start(); break
+    case "stop":  stop(); break
+}
+```
+
+`return` and multiple values:
+
+```c
+int, int divmod(int a, int b) { return a / b, a % b }
+let q, r = divmod(17, 5)     // 3, 2
+
+int value_before_defers()
+{
+    int x = 1
+    defer x = 99
+    return x                 // returns 1: the value is computed before defers run
+}
+```
+
+`defer`:
+
+```c
+bool copy_file(char * from, char * to)
+{
+    let src = open(from)
+    if (src < 0) return false
+    defer close(src)                       // runs on every way out of this block
+
+    let dst = open(to, O_CREAT | O_WRONLY | O_TRUNC, 420)
+    if (dst < 0) return false              // closes src
+    defer close(dst)
+
+    let data = read_file(from)
+    defer free(data)
+    write(dst, data, len(data))
+    return true                            // frees data, closes dst, closes src
+}
+
+int x = 1
+defer print(x)          // means this x, wherever the defer runs
+{
+    int x = 2
+    return 0            // prints 1
+}
+```
 
 ## 8. Functions
 
@@ -460,6 +759,18 @@ innermost switch). Using them outside one is an error.
     temporary and passes that temporary's address. The callee may modify its
     copy freely.
 - Everything is hoisted. Mutual recursion just works.
+
+```c
+int add(int a, int b = 10) => a + b    // defaults are trailing, evaluated per call
+void grow(int & x) { x *= 2 }          // a reference: the caller's variable
+void reset(pt_t p) { p.x = 0 }         // by value: the caller's struct is untouched
+int sum(int a[], int n) => n > 0 ? a[0] + sum(a + 1, n - 1) : 0  // int a[] is int * a
+
+let n = 5
+grow(n)                                // n == 10
+grow(5)                                // error: no matching function (a reference needs an lvalue)
+print(add(1))                          // 11
+```
 
 ### 8.2 Overload resolution
 
@@ -483,6 +794,18 @@ required/total parameter counts fit the call. Each argument costs:
 - The lowest total cost wins. A tie for the lowest is an "ambiguous call"
   error.
 
+```c
+void show(int x)    { print(f"int {x}") }
+void show(float x)  { print(f"float {x}") }
+void show(char * s) { print(f"str {s}") }
+
+show(3)          // int 3:   exact match, cost 0
+show(2.5)        // float 2.500000
+show('c')        // int 99:  char literals are int (Q1)
+show(true)       // int 1:   bool -> int costs 1, bool -> float costs 2
+show("hi")       // str hi
+```
+
 ### 8.3 UFCS ("methods")
 
 - `v.f(a)` becomes `f(&v, a)` if `v` is a struct value, or `f(v, a)` if `v` is
@@ -492,6 +815,18 @@ required/total parameter counts fit the call. Each argument costs:
 - If the struct has a **field** `f` of function type, `v.f(a)` calls the field
   instead.
 
+```c
+struct counter_t { int n }
+void bump(counter_t & c, int by = 1) { c.n += by }
+
+counter_t c = {0}
+c.bump()          // bump(c)
+c.bump(5)         // bump(c, 5)
+counter_t * p = &c
+p->bump()         // bump(*p): the pointer binds to the reference
+print(c.n)        // 7
+```
+
 ### 8.4 Templates
 
 - `template<T, ...>` on a function: template parameters are inferred from the
@@ -500,6 +835,33 @@ required/total parameter counts fit the call. Each argument costs:
 - There is one instance per distinct binding. Instances are generated on
   demand and type-checked at instantiation.
 - You can't take the address of a template.
+
+```c
+template<T> T largest(T * a, int n)
+{
+    T best = a[0]
+    for (let i = 1; i < n; i++) if (a[i] > best) best = a[i]
+    return best
+}
+int xs[3] = {4, 9, 2}
+print(largest(xs, 3))        // 9: T = int, from int[3] against T *
+
+template<T> struct vec_t { T * items; int count; int cap }
+
+template<T> void push(vec_t<T> & v, T item)
+{
+    if (v.count == v.cap)
+    {
+        v.cap = v.cap ? v.cap * 2 : 8
+        v.items = (T *)realloc((char *)v.items, v.cap * sizeof(T))
+    }
+    v.items[v.count] = item
+    v.count++
+}
+
+vec_t<float> v = {0}
+v.push(2.5)                  // T = float, unified through vec_t<T>
+```
 
 ### 8.5 Function values and lambdas
 
@@ -513,6 +875,23 @@ required/total parameter counts fit the call. Each argument costs:
 - Calling through a function value uses the same internal calling convention
   as a direct call (section 11).
 
+```c
+int twice(int x) => x * 2
+let f = twice                           // fn(int) -> int
+print(f(21))                            // 42
+
+let add = (int a, int b) => a + b       // a lambda (no captures)
+fn(int, int) -> int op = add
+print(op(2, 3))                         // 5
+
+void each(int * a, int n, fn(int) -> void visit) { for (i in 0..n) visit(a[i]) }
+each(xs, 3, (int v) => print(v))        // 4 9 2
+
+struct button_t { char * label; fn(int) -> int on_click }
+button_t b = {"ok", twice}
+print(b.on_click(4))                    // 8: a field of function type is called
+```
+
 ### 8.6 Builtins (handled by the compiler, not std)
 
 | builtin | meaning |
@@ -521,8 +900,18 @@ required/total parameter counts fit the call. Each argument costs:
 | `__clone(flags, stack_top, ctid, fn, arg)` | create a kernel thread; returns the child tid, or -1 on Windows. The child runs `fn(arg)` and then `exit` (thread only). |
 | `__atomic_xchg(ptr, v)` | atomically sets `*ptr = v` (64-bit) and returns the old value. |
 | `__ccall(fn, a1..a6)` | call C code with the System V ABI; integer and pointer arguments only; returns `int` (rax). |
+| `__sqrt(x)` | square root (`sqrtsd`): correctly rounded, NaN below zero. An integer argument converts to float. |
+| `__memcpy(dst, src, n)` | copy `n` bytes front to back (`rep movsb`); `void`. `n` must not be negative. |
+| `__memset(dst, byte, n)` | set `n` bytes to the low byte of `byte` (`rep stosb`); `void`. |
 | `__func_table()` | address of the embedded function table (11.4), or 0 if absent. |
 | `__crash_entry()`, `__sigreturn_entry()` | addresses of the signal trampolines, or 0 if absent. |
+
+```c
+let pid = syscall(39)                   // getpid
+let old = __atomic_xchg(&flag, 1)       // set flag to 1, get what it was
+let r = __sqrt(2.0)                     // 1.414214
+__memcpy(dst, src, 4096)                // std's memcpy uses this from 64 bytes up
+```
 
 ## 9. Initialization and storage
 
@@ -543,6 +932,19 @@ Every variable is zero-initialized. There is never uninitialized memory:
 - **A literal `0` item means "leave this zeroed"**, whatever the field's type.
   That's what makes `= {0}` work for any struct.
 - `int x = {5}` is a scalar in braces, which is fine.
+
+```c
+int x                    // 0
+char * p                 // null
+pt_t pt                  // {0, 0}
+
+struct rect_t { pt_t min; pt_t max; char * name }
+rect_t r = {{0, 0}, {.x = 10, .y = 5}, "box"}   // nested lists
+rect_t s = {.max = {3, 4}}                      // everything else stays zero
+rect_t z = {0}                                  // all zero, whatever the fields
+int digits[10] = {1, 2}                         // {1, 2, 0, 0, ...}
+int n = {5}                                     // a scalar in braces
+```
 
 ### 9.3 Globals
 
@@ -572,13 +974,40 @@ Every variable is zero-initialized. There is never uninitialized memory:
 - **Threads:** the heap is thread-safe. `spawn` sets std's `__threaded`, and
   from then on `alloc` and `free` take a spin lock. Single-threaded programs
   never touch the lock.
+- `realloc(p, n)` resizes a block, keeping its contents: `realloc(null, n)`
+  is `alloc(n)`; within the block's size class it returns `p` itself.
+  Bytes past the old contents read as zero, like `alloc`.
+- `memcpy` / `memset` copy and fill with `rep movsb` / `rep stosb` from 64
+  bytes up, and with an inline loop below that.
 - **Every std function that returns a string returns a fresh block** the
   caller may free: `to_str`, `format`, `hex`, `concat`, `substr`,
   `read_file`, f-strings. That includes `to_str(char *)`, which returns a
   copy, and `to_str(bool)`.
-- `print` and `eprint` build the whole line, newline included, and write it
-  with **one** `write` call. They allocate nothing unless a line exceeds 80
+- **Standard output is buffered when it is not a terminal** (a file or a
+  pipe): `print` and `putstr` collect output in a 4 KiB buffer, written a
+  buffer at a time, like C's stdio. On a terminal every line goes out at
+  once. The buffer is flushed when it fills, before anything is written to
+  stderr or through `write()` (so stdout and stderr stay in order), by
+  `exit()`, when `main` returns, and by the crash handler. Only a kill from
+  outside (`SIGKILL`, an unhandled signal) or a raw `syscall(60, ...)` can
+  lose buffered output. With threads, the buffer is guarded by a spin lock
+  like the heap. (Windows: always unbuffered.)
+- A line built by `print` / `eprint` allocates nothing unless it exceeds 80
   bytes.
+
+```c
+let p = alloc(100)        // 100 zero bytes (from the 128 byte class)
+p = realloc(p, 1000)      // contents kept, the new 900 bytes are zero
+free(p)
+free(null)                // fine
+free("literal")           // panic: free: not a block from alloc (exit 134)
+
+let s = to_str(42)        // every string std returns is yours to free
+print(s)
+free(s)
+
+for (let i = 0; i < 1000000; i++) print(i)   // to a file or pipe: ~250 writes, not a million
+```
 
 ## 10. Program startup and exit
 
@@ -588,22 +1017,60 @@ The entry point is the compiler-generated `_start` (Linux):
 2. Push `argc`, then `argv`, so `main(int argc, char ** argv)` works if
    declared that way.
 3. Call `__global_init`.
-4. Call std's `__runtime_init` if present. It installs SIGSEGV, SIGFPE and
-   SIGBUS handlers.
+4. Call std's `__runtime_init` if present. It decides whether stdout is
+   buffered (9.4), gives signal handlers an alternate stack of their own
+   (`sigaltstack`, 64 KiB), and installs SIGSEGV, SIGFPE and SIGBUS
+   handlers on it.
 5. Call `main`.
-6. `exit_group(rax)`: main's return value is the exit code. A `void main`
+6. Call std's `__runtime_fini` if present: it flushes buffered stdout.
+7. `exit_group(rax)`: main's return value is the exit code. A `void main`
    exits with 0.
 
-`exit(code)` in std is `exit_group`, so it ends every thread.
+`exit(code)` in std flushes stdout, then calls `exit_group`, so it ends
+every thread.
 
-**Crash output** (std's `__on_crash`): prints
+**Crash output** (std's `__on_crash`): flushes buffered stdout, prints
 `== <description> ==`, then `  at <fn>`, then one `  by <fn>` per frame
-(at most 64), then exits with 128 + signal number. Inlined calls are frames
+(at most 64), then exits with 128 + signal number. A SIGSEGV whose
+faulting address lies within 64 KiB of the stack pointer is reported as
+`stack overflow (runaway recursion?)`; the handler can still run because
+it has a stack of its own. Inlined calls are frames
 too. Each one prints as if it hadn't been inlined, so the output is the same
 in both builds (see 11.4).
 
 **`--safe` failures** call `__panic("<what> at file:line")`, which prints
 `panic: ...` and exits with 134.
+
+```c
+int main(int argc, char ** argv)    // or int main() / void main()
+{
+    for (i in 0..argc) print(argv[i])
+    if (argc < 2) exit(2)           // exit code 2 (stdout is flushed first)
+    return 0                        // the exit code
+}
+```
+
+A crash, and what it prints (stderr, after everything already printed):
+
+```c
+int down(int n) => n == 0 ? 0 : 1 + down(n - 1)
+
+int main()
+{
+    print("before")
+    print(down(100000000))
+    return 0
+}
+```
+
+```
+before
+
+== stack overflow (runaway recursion?) ==
+  at down
+  by down
+  ...
+```
 
 ## 11. Runtime ABI (the backend contract)
 
@@ -647,6 +1114,16 @@ but these rules hold at every boundary.
   - The Windows API preserves all of them.
 - The stack is **not** kept 16-byte aligned internally. Only `__ccall` and the
   Windows shim realign.
+
+A call `f(a, b)` in each convention:
+
+```
+; pushed convention                      ; register convention
+push a              ; [rbp+24] in f      mov rdi, a
+push b              ; [rbp+16] in f      mov rsi, b
+call f                                   call f
+add rsp, 16         ; the caller pops    ; result in rax either way
+```
 
 ### 11.2 Frames
 
@@ -704,7 +1181,9 @@ Function names follow the entries as C strings.
   `__on_crash(sig, uc)` with the internal convention. `__on_crash` reads RIP
   at `uc+168` and RBP at `uc+120`.
 - **Sigreturn trampoline:** `mov eax, 15; syscall`, installed with
-  `SA_RESTORER`.
+  `SA_RESTORER`. The handlers are installed with `SA_ONSTACK` and run on the
+  alternate stack `__runtime_init` sets up (main thread only; threads made
+  by `spawn` run their handler on their own stack).
 - **Thread child** (`__clone`): starts on the new stack, where the top two
   words are `[arg][fn]`. It calls `fn` with `arg` as the single pushed
   argument (at `[rbp+16]` inside `fn`), then calls `SYS_exit(0)`. So **a
@@ -774,7 +1253,7 @@ Notation: `[a, b]` means `b` is on top of the stack.
 | `I2F` | | i → f | signed |
 | `U2F` | | u → f | correct for u ≥ 2^63 |
 | `F2I` | | f → i | truncates; NaN or out of range → INT_MIN |
-| `LABEL` | a = id | – | label ids are **global across functions**, unique, not contiguous per function |
+| `LABEL` | a = id | – | while generating and inlining, label ids are unique across the program; `renumber_labels` (before the optimizer passes and the backend) then gives each function dense ids `0 .. label_count-1` |
 | `JMP` | a = label | – | |
 | `JZ JNZ` | a = label | v → | tests all 64 bits |
 | `CALL` | a = func index, b = arg words | [args...] → rax | callee follows 11.1; the caller removes `b` words |
@@ -787,6 +1266,30 @@ Notation: `[a, b]` means `b` is on top of the stack.
 | `CALL_ABI` | a = arg count | [args..., fn] → rax | System V: rdi, rsi, rdx, rcx, r8, r9; 16-byte aligned |
 | `PUSH_RT` | a = 0/1/2 | → addr or 0 | function table / crash trampoline / sigreturn trampoline |
 | `INLINE_BEGIN` / `INLINE_END` | a = function index | – | brackets an inlined body (only after inlining). No code. The backend records the range for 11.4 |
+| `FSQRT` | | f → sqrt(f) | `sqrtsd`: correctly rounded; NaN below zero |
+| `MEMCOPY` | | [dst, src, n] → dst | copy `n` bytes front to back (`rep movsb`); partial overlap as in 6.7 |
+| `MEMFILL` | | [dst, byte, n] → dst | set `n` bytes to the low byte of `byte` (`rep stosb`) |
+
+`int clamp0(int x) => x < 0 ? 0 : x`, as `--emit-ir -O0` prints it:
+
+```
+fn clamp0  (frame 0, arg words 1)
+    nop
+    local_addr   16          ; x: the only argument word, at [rbp+16]
+    load         8
+    push_int     0
+    lt
+    jz           L0          ; the condition is a branch, not a 0/1 value
+    push_int     0
+    jmp          L1
+  L0:
+    local_addr   16
+    load         8
+  L1:                        ; one value on the stack along both paths
+    ret
+    push_int     0           ; falling off the end returns 0 (Q4); unreachable here
+    ret
+```
 
 ### Facts about the IR the frontend produces
 
@@ -796,10 +1299,14 @@ Notation: `[a, b]` means `b` is on top of the stack.
 - The stack depth at each label is the same along every incoming edge. For
   example, at the join after `&&`, `||` and `?:`, every path has pushed
   exactly one value.
-- `infer_type` builds expressions into a throwaway buffer. As side effects,
-  it uses up label ids, frame temporaries and string-table entries, and it
-  instantiates functions. So frames contain unused slots, and label ids have
-  gaps. This is harmless, but don't assume dense numbering.
+- `infer_type` learns an expression's type by generating it into a fragment
+  of its own, which the real generation then splices in (same scope, no
+  name declared in between). So each expression is generated once, not once
+  per enclosing expression that asks for its type. When the context did
+  change (a `let`'s initializer, after its name is declared), the expression
+  is generated again, and the first attempt's frame temporaries stay unused.
+  Inference also instantiates functions and interns strings. Frames can
+  contain unused slots; don't assume every slot is referenced.
 - Temporaries (`alloc_temp`) are never reused within a function.
 - Every frame slot is recorded in `ir_func_t::slots` (offset, size, and a
   mask of which 8-byte words hold floats). Every negative `LOCAL_ADDR` lands
@@ -831,6 +1338,20 @@ Current behavior. Keep it unless you change it on purpose.
   until it is stored back.
 - **Q7** — Pointer comparisons and `ptr - ptr` mix kinds: comparisons are
   unsigned, the division in `ptr - ptr` is signed.
+
+```c
+let c = 'a'
+print(c)                  // 97 (Q1)
+char d = 'a'
+print(d)                  // a
+
+let b = (bool)2.5         // Q2: stored as the byte 2
+if (b) print("truthy")    // printed
+print(b == true)          // false: 2 != 1
+
+char x = 200, y = 100
+let z = x + y             // Q6: int 300, not a wrapped char
+```
 
 ## 14. Invariants checklist for optimizer and backend work
 
@@ -869,7 +1390,14 @@ Before merging a backend or optimizer change, confirm that it:
 
 ## 15. The optimizer
 
-The default build runs these stages; `-O0` skips all of them.
+The default build runs these stages; `-O0` skips all of them (it still
+runs `renumber_labels`, which changes no behavior).
+
+Two things happen earlier, in the frontend, for both builds: conditions of
+`if`, `while`, `for` and `?:` are generated as jumps (`a && b` jumps out as
+soon as `a` is false, instead of computing 0 or 1 and testing that), and
+type inference reuses the code it generated (section 12), so compile time
+grows linearly with the size of an expression.
 
 1. **Inlining** (`src/inline.hpp`):
    - Callees of up to 64 IR instructions are inlined, callees first, so
@@ -879,7 +1407,11 @@ The default build runs these stages; `-O0` skips all of them.
      value left on the stack, so the stack depth after the body equals the
      depth after a call.
    - `INLINE_BEGIN`/`INLINE_END` keep crash traces exact (11.4).
-2. **IR passes** (`src/optimize.hpp`):
+2. **Label renumbering** (`renumber_labels` in `src/ir_util.hpp`): each
+   function gets dense label ids, so every per function table below is sized
+   by the function, not by the program (compile time stays linear in the
+   number of functions).
+3. **IR passes** (`src/optimize.hpp`):
    - `cleanup`: unreachable code, jumps to the next instruction, unused
      labels, and values pushed only to be popped.
    - `forward`: a slot stored exactly once, with a constant or a frame
@@ -892,7 +1424,7 @@ The default build runs these stages; `-O0` skips all of them.
      life ends at its last read, including reads through the copy's result.
    - `dead zeroing`: a zeroing that is fully overwritten before any read is
      removed.
-3. **Code generation** (`src/codegen_opt.hpp`):
+4. **Code generation** (`src/codegen_opt.hpp`):
    - The IR stack is simulated at compile time. Constants fold (never a
      trapping division) and address arithmetic folds into
      `[base + index*scale + disp]` operands.
@@ -915,3 +1447,25 @@ The default build runs these stages; `-O0` skips all of them.
    - Direct calls to functions taking register arguments (11.1) move the
      arguments into place as one parallel move, with a cycle broken through
      `r11`.
+
+What it produces: `int fib(int n) => n < 2 ? n : fib(n - 1) + fib(n - 2)`
+becomes
+
+```
+push rbp; mov rbp, rsp; push rbx    ; n lives in rbx across the calls
+mov rbx, rdi                        ; register argument
+cmp rbx, 2
+jge L_rec
+mov rax, rbx
+jmp L_ret
+L_rec:
+lea rdi, [rbx-1]                    ; n - 1 straight into the argument register
+call fib
+push rax                            ; the left result waits on the stack
+lea rdi, [rbx-2]
+call fib
+pop rcx
+lea rax, [rcx+rax]
+L_ret:
+lea rsp, [rbp-8]; pop rbx; pop rbp; ret
+```

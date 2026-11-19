@@ -72,6 +72,8 @@ struct type_t
     int             array_size; // ARRAY
     struct_info_t * strct;      // STRUCT
     list_t<type_t*> params;     // FUNC parameter types
+    type_t *        ptr_to;     // cached `this*`  (built once, then shared)
+    type_t *        ref_to;     // cached `this&`
 };
 
 struct field_info_t
@@ -282,6 +284,10 @@ enum ir_op_t
     // crash traces can still name it. no code, no stack effect.
     IR_INLINE_BEGIN,
     IR_INLINE_END,
+
+    IR_FSQRT,        // f -> sqrt(f)  (sqrtsd: correctly rounded, NaN below 0)
+    IR_MEMCOPY,      // [dst, src, n] -> dst   copy n bytes front to back (rep movsb)
+    IR_MEMFILL,      // [dst, byte, n] -> dst  set n bytes to byte (rep stosb)
 };
 
 struct ir_ins_t
@@ -310,6 +316,7 @@ struct ir_func_t
     bool              is_defined;
     list_t<ir_slot_t> slots;
     list_t<bool>      param_float; // per parameter word ([rbp+16] is word 0)
+    int               label_count; // labels are 0 .. label_count-1 (after renumber_labels)
 };
 
 struct ir_t
@@ -323,5 +330,6 @@ struct ir_t
     int                argc_offset;  // bss offset of std's __argc global (-1 if absent)
     int                argv_offset;  // bss offset of std's __argv global (-1 if absent)
     int                runtime_init_index; // std's __runtime_init (-1 if absent)
+    int                runtime_fini_index; // std's __runtime_fini (-1 if absent): runs after main
     int                crash_index;        // std's __on_crash     (-1 if absent)
 };

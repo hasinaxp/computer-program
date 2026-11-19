@@ -114,6 +114,7 @@
 #define OP2_CVTSI2SD   0x2A  // F2 [REX_W] 0F 2A: xmm <- int64
 #define OP2_CVTTSD2SI  0x2C  // F2 [REX_W] 0F 2C: int64 <- xmm, truncating
 #define OP2_UCOMISD    0x2E  // 66 0F 2E: ordered compare, sets ZF/CF/PF
+#define OP2_SQRTSD     0x51  // F2 0F 51: xmm <- sqrt(xmm / m64)
 #define OP2_ADDSD      0x58
 #define OP2_MULSD      0x59
 #define OP2_SUBSD      0x5C

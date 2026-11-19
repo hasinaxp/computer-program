@@ -42,16 +42,28 @@ Optimized builds (the default) against gcc on equivalent C programs
 
 | benchmark | what it stresses               | cpc     | gcc -O0 | gcc -O1 | gcc -O2 |
 |-----------|--------------------------------|---------|---------|---------|---------|
-| loop      | array indexing, loop counters  | 0.063s  | 0.318s  | 0.074s  | 0.058s  |
-| qsort     | pointers, recursion, branches  | 0.396s  | 0.613s  | 0.411s  | 0.386s  |
-| sieve     | byte arrays                    | 0.371s  | 0.774s  | 0.296s  | 0.287s  |
-| mandel    | float arithmetic               | 0.221s  | 0.394s  | 0.178s  | 0.179s  |
-| vec       | small structs by value, operators | 0.022s | 0.124s | 0.016s  | 0.018s  |
-| strings   | f-strings, alloc / free        | 0.166s  | 0.126s  | 0.123s  | 0.130s  |
-| fib       | call overhead                  | 0.193s  | 0.161s  | 0.159s  | 0.086s  |
+| loop      | array indexing, loop counters  | 0.063s  | 0.314s  | 0.074s  | 0.059s  |
+| qsort     | pointers, recursion, branches  | 0.397s  | 0.600s  | 0.389s  | 0.376s  |
+| sieve     | byte arrays                    | 0.384s  | 0.831s  | 0.291s  | 0.288s  |
+| mandel    | float arithmetic               | 0.210s  | 0.397s  | 0.175s  | 0.176s  |
+| vec       | small structs by value, operators | 0.022s | 0.125s | 0.015s  | 0.017s  |
+| strings   | f-strings, alloc / free        | 0.160s  | 0.123s  | 0.127s  | 0.130s  |
+| fib       | call overhead                  | 0.195s  | 0.167s  | 0.162s  | 0.089s  |
 
 Peak memory is lower than C across the board (about 200 KB against about
 1.3 MB for the non-allocating ones), since there is no libc to load.
+
+Beyond the kernels above:
+
+- **Output** is buffered like C's stdio when stdout is a file or a pipe:
+  a million `print`s take 0.03s (the same as `printf`), not 0.24s.
+- **`sqrt`** is one `sqrtsd` instruction: exact over the whole double range
+  and about as fast as C's.
+- **The compiler** runs in time linear in the program: deeply nested
+  expressions (`a + b + c + ...`, `f(g(h(...)))`) and programs with
+  thousands of functions compile in milliseconds (30k lines: 0.17s, 72 MB).
+- **Threads** give their stack back on `join`, and an uncontended mutex
+  costs one atomic exchange per lock and unlock, no system call.
 
 Debugging the compiler itself: `--emit-tokens`, `--emit-ast`, `--emit-ir` print
 each stage and stop. `--safe` compiles in runtime bounds and null checks.
@@ -271,14 +283,17 @@ define MAX_SIZE 4096   // object-like macros, one line
 
 Always available, written in the language itself, readable code over raw
 syscalls: `print putstr eprint` · `len concat substr str_eq starts_with index_of
-parse_int to_str hex` · `max min clamp swap abs sqrt pow` · `alloc free alloc_pages
-memcpy memset` · `open read write close read_file write_file` · `sleep_ms
-time_ms` · `rand rand_range` · `argc arg exit assert` · `syscall(n, ...)` for
-anything else · `load_dynamic_lib load_dynamic_func`.
+parse_int to_str hex` · `max min clamp swap abs sqrt pow` · `alloc realloc free
+alloc_pages memcpy memset` · `open read write close read_file write_file` ·
+`sleep_ms time_ms` · `rand rand_range` · `argc arg exit assert` · `syscall(n, ...)`
+for anything else · `load_dynamic_lib load_dynamic_func`.
 
-`alloc` returns zeroed memory and `free` takes it back (a size-class allocator,
-thread-safe once a thread is spawned). Every string a std function or an
-f-string returns is a fresh block you may `free`:
+`alloc` returns zeroed memory, `realloc` grows or shrinks a block keeping its
+contents, and `free` takes it back (a size-class allocator, thread-safe once a
+thread is spawned). `print` buffers when stdout is a file or a pipe and flushes
+at exit, before stderr output, and on a crash, so nothing is lost or
+reordered. Every string a std function or an f-string returns is a fresh block
+you may `free`:
 
 ```c
 let s = f"item {i} = {i * 3}"
@@ -372,7 +387,9 @@ where you were instead of just "Segmentation fault":
   by main
 ```
 
-Covers SIGSEGV, SIGFPE (division by zero) and SIGBUS on linux.
+Covers SIGSEGV, SIGFPE (division by zero) and SIGBUS on linux. The handler
+runs on a stack of its own, so runaway recursion is reported too, as
+`== stack overflow (runaway recursion?) ==` with its trace.
 
 ### --safe mode
 
@@ -418,7 +435,8 @@ language_manual.md       the precise semantics, abi and ir contract
 ```
 
 Each stage is one readable header with one job; `--emit-tokens/-ast/-ir` let you
-watch a program move through the pipeline.
+watch a program move through the pipeline. `language_manual.md` is the
+reference: every section has worked examples.
 
 ### How the backend works
 

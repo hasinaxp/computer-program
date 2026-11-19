@@ -37,15 +37,24 @@ thread_t spawn(fn(int) -> void f, int arg)
     return t
 }
 
-// block until the thread finishes
+// block until the thread finishes, then give back its stack
 void join(thread_t & t)
 {
+    if (t.done == null) return     // already joined
     while (*t.done != 0)
         syscall(202, t.done, 0, *t.done, 0, 0, 0)   // FUTEX_WAIT while running
+    // the kernel clears `done` once the thread is gone for good
+    syscall(11, t.stack, 1 << 20)                   // munmap the stack
+    free((char *)t.done)
+    t.done  = null
+    t.stack = null
 }
 
 // ---- mutex ------------------------------------------------------------------
 
+// locked: 0 free, 1 held, 2 held and someone may be waiting. the kernel is
+// only involved under contention: an uncontended lock / unlock is a single
+// atomic exchange each, no system call.
 struct mutex_t
 {
     int locked
@@ -53,12 +62,13 @@ struct mutex_t
 
 void lock(mutex_t & m)
 {
-    while (__atomic_xchg(&m.locked, 1) != 0)
-        syscall(202, &m.locked, 0, 1, 0, 0, 0)      // FUTEX_WAIT while locked
+    if (__atomic_xchg(&m.locked, 1) == 0) return    // it was free: ours
+    while (__atomic_xchg(&m.locked, 2) != 0)        // mark it contended ...
+        syscall(202, &m.locked, 128, 2, 0, 0, 0)    // ... and sleep while it is (FUTEX_WAIT_PRIVATE)
 }
 
 void unlock(mutex_t & m)
 {
-    __atomic_xchg(&m.locked, 0)
-    syscall(202, &m.locked, 1, 1, 0, 0, 0)          // FUTEX_WAKE one waiter
+    if (__atomic_xchg(&m.locked, 0) == 2)           // someone may be asleep
+        syscall(202, &m.locked, 129, 1, 0, 0, 0)    // FUTEX_WAKE_PRIVATE one
 }

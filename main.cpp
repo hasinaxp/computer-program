@@ -92,11 +92,15 @@ int main(int argc, char ** argv)
 
     // 2. parse
     ast_node_t * program = parse_program(tokens);
+    free(tokens.items); // the tree holds everything it needs
+    tokens = {};
     if (emit_ast) { dump_ast(program); return 0; }
 
     // 3. semantic analysis + ir
     ir_t * ir = generate_ir(program);
-    if (g_optimize) { inline_program(ir); optimize_program(ir); }
+    if (g_optimize) inline_program(ir);
+    renumber_labels(ir); // dense label ids per function from here on
+    if (g_optimize) optimize_program(ir);
     if (emit_ir) { dump_ir(ir); return 0; }
 
     // 4. machine code + executable container

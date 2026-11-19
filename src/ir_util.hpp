@@ -20,7 +20,8 @@ static void stack_effect(ir_ins_t & ins, int * pops, int * pushes)
         case IR_DUP: *pops = 1; *pushes = 2; break;
         case IR_POP: case IR_JZ: case IR_JNZ: *pops = 1; break;
         case IR_LOAD: case IR_ZERO: case IR_NEG: case IR_BNOT: case IR_LNOT: case IR_FNEG:
-        case IR_I2F: case IR_F2I: case IR_U2F: *pops = 1; *pushes = 1; break;
+        case IR_I2F: case IR_F2I: case IR_U2F: case IR_FSQRT: *pops = 1; *pushes = 1; break;
+        case IR_MEMCOPY: case IR_MEMFILL: *pops = 3; *pushes = 1; break;
         case IR_CALL:     *pops = (int)ins.b; *pushes = 1; break;
         case IR_CALL_PTR: *pops = (int)ins.b + 1; *pushes = 1; break;
         case IR_SYSCALL:  *pops = (int)ins.a; *pushes = 1; break;
@@ -36,7 +37,8 @@ static void stack_effect(ir_ins_t & ins, int * pops, int * pushes)
 // by a backward jump get their depth from that jump). -1: unreachable.
 static void ir_label_depths(ir_t * ir, ir_func_t * fn, int * depth_of)
 {
-    for (int i = 0; i < ir->label_count; i++) depth_of[i] = -1;
+    (void)ir;
+    for (int i = 0; i < fn->label_count; i++) depth_of[i] = -1;
     for (bool changed = true; changed; )
     {
         changed = false;
@@ -66,6 +68,38 @@ static void ir_label_depths(ir_t * ir, ir_func_t * fn, int * depth_of)
     }
 }
 
+// give every function its own dense label ids 0 .. label_count-1. labels are
+// numbered program wide while generating (and inlining); after this every
+// per function table of the passes and the backend is sized by the function
+// instead of by the whole program - which made compile time quadratic.
+static void renumber_labels(ir_t * ir)
+{
+    int * map = (int *)malloc(((size_t)ir->label_count + 1) * sizeof(int));
+    for (int i = 0; i < ir->label_count; i++) map[i] = -1;
+    list_t<int> used = {};
+    int most = 0;
+    for (int f = 0; f < ir->funcs.count; f++)
+    {
+        ir_func_t * fn = ir->funcs[f];
+        int n = 0;
+        for (int i = 0; i < fn->code.count; i++)
+        {
+            ir_ins_t & ins = fn->code[i];
+            if (ins.op != IR_LABEL && ins.op != IR_JMP && ins.op != IR_JZ && ins.op != IR_JNZ) continue;
+            int old = (int)ins.a;
+            if (map[old] < 0) { map[old] = n++; push(used, old); }
+            ins.a = map[old];
+        }
+        for (int k = 0; k < used.count; k++) map[used[k]] = -1;
+        used.count = 0;
+        fn->label_count = n;
+        if (n > most) most = n;
+    }
+    ir->label_count = most; // now: the most any one function has
+    free(map);
+    free(used.items);
+}
+
 // the frame slot containing rbp offset `off` (slots are recorded in
 // allocation order: offsets strictly decreasing), or -1
 static int slot_index(ir_func_t * fn, int64_t off)
@@ -88,7 +122,7 @@ static bool spills_stack(ir_op_t op) // ops after which nothing stays in registe
     {
         case IR_JMP: case IR_JZ: case IR_JNZ: case IR_CALL: case IR_CALL_PTR:
         case IR_SYSCALL: case IR_CLONE: case IR_XCHG: case IR_CALL_ABI: case IR_PUSH_RT:
-        case IR_U2F: case IR_RET: case IR_RET_VOID:
+        case IR_U2F: case IR_RET: case IR_RET_VOID: case IR_MEMCOPY: case IR_MEMFILL:
             return true;
         default:
             return false;

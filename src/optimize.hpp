@@ -31,7 +31,8 @@ static bool is_marker(ir_op_t op) { return op == IR_NOP || op == IR_INLINE_BEGIN
 static bool cleanup_pass(ir_t * ir, ir_func_t * fn)
 {
     int n = fn->code.count;
-    int * refs = (int *)calloc((size_t)ir->label_count + 1, sizeof(int));
+    (void)ir;
+    int * refs = (int *)calloc((size_t)fn->label_count + 1, sizeof(int));
     for (int i = 0; i < n; i++)
     {
         ir_op_t op = fn->code[i].op;
@@ -139,8 +140,8 @@ static void forward_function(ir_t * ir, ir_func_t * fn)
     }
 
     // simulate the stack symbolically to learn what each store writes
-    int * depth_at = (int *)malloc(((size_t)ir->label_count + 1) * sizeof(int));
-    for (int i = 0; i < ir->label_count; i++) depth_at[i] = -1;
+    int * depth_at = (int *)malloc(((size_t)fn->label_count + 1) * sizeof(int));
+    for (int i = 0; i < fn->label_count; i++) depth_at[i] = -1;
     ir_label_depths(ir, fn, depth_at);
 
     list_t<sym_t> st = {};
@@ -392,7 +393,7 @@ static bool propagate_one_copy(ir_t * ir, ir_func_t * fn, bool * clean)
 static void propagate_copies(ir_t * ir, ir_func_t * fn)
 {
     if (!fn->slots.count) return;
-    int * depth_at = (int *)malloc(((size_t)ir->label_count + 1) * sizeof(int));
+    int * depth_at = (int *)malloc(((size_t)fn->label_count + 1) * sizeof(int));
     bool * clean = (bool *)malloc((size_t)fn->slots.count + 1);
     for (int k = 0; k < 64; k++)
     {
@@ -411,7 +412,7 @@ static void drop_dead_zeroing(ir_t * ir, ir_func_t * fn)
 {
     int n = fn->code.count;
     if (!fn->slots.count) return;
-    int * depth_at = (int *)malloc(((size_t)ir->label_count + 1) * sizeof(int));
+    int * depth_at = (int *)malloc(((size_t)fn->label_count + 1) * sizeof(int));
     bool * clean = (bool *)malloc((size_t)fn->slots.count + 1);
     ir_label_depths(ir, fn, depth_at);
     ir_splittable(fn, depth_at, clean, 8, 64);

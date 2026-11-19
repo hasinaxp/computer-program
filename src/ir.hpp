@@ -43,19 +43,25 @@ static type_t * type_prim(type_kind_t kind)
     return &prims[kind];
 }
 
+// pointer and reference types are built once per pointee and then shared
+// (never mutated): less memory, and type_equal mostly hits on `a == b`
 static type_t * type_ptr(type_t * inner)
 {
+    if (inner->ptr_to) return inner->ptr_to;
     type_t * t = allocate<type_t>(g_arena);
     t->kind = TYPE_PTR;
     t->inner = inner;
+    inner->ptr_to = t;
     return t;
 }
 
 static type_t * type_ref(type_t * inner)
 {
+    if (inner->ref_to) return inner->ref_to;
     type_t * t = allocate<type_t>(g_arena);
     t->kind = TYPE_REF;
     t->inner = inner;
+    inner->ref_to = t;
     return t;
 }
 
@@ -203,6 +209,19 @@ struct sema_t
     ir_t *                 ir;
     int                    lambda_count;
     int                    fstring_count; // names the hidden builder of each f-string
+
+    // lookup tables (everything above stays the source of truth)
+    strmap_t               func_by_name;  // name -> first func_srcs index with it ...
+    list_t<int>            func_next;     // ... and per func_src the next one (-1: last)
+    strmap_t               global_by_name;
+    strmap_t               constant_by_name;
+    strmap_t               struct_src_by_name;
+    strmap_t               struct_by_name;  // resolved structs by (mangled) name
+    strmap_t               enum_by_name;
+    ptrmap_t               inst_by_node;    // ast node -> first instance of it ...
+    list_t<int>            inst_next;       // ... and per instance the next of the same node
+    int *                  str_slots;       // string literal dedup: offset + 1, 0 = empty
+    int                    str_cap;
 };
 
 struct local_t
@@ -216,6 +235,19 @@ struct scope_t
 {
     list_t<local_t> locals;
     scope_t *       parent;
+};
+
+// the code and type an expression generated while its type was being
+// inferred: the real generation splices that code in instead of generating
+// the expression again (see infer_type)
+struct infer_entry_t
+{
+    ast_node_t *     node;     // 0: empty slot
+    scope_t *        scope;    // the context it was generated in: same scope ...
+    int              version;  // ... and no name declared since
+    type_t *         type;
+    list_t<ir_ins_t> code;
+    bool             pending;  // code is waiting to be spliced
 };
 
 struct genfn_t // per-function generation state
@@ -233,9 +265,16 @@ struct genfn_t // per-function generation state
 
     // defer: pending statements, re-emitted at every exit from their scope.
     list_t<ast_node_t*> defers;
+    list_t<scope_t*>    defer_scopes;        // where each defer was written (its names)
     list_t<int>         break_defer_base;    // defers alive when the loop began
     list_t<int>         continue_defer_base;
     bool                in_defer;
+
+    // inference cache (infer_type / gen_expr)
+    infer_entry_t *     infer;
+    int                 infer_cap;
+    int                 infer_count;
+    int                 scope_version;       // bumped whenever a user visible name is declared
 };
 
 // ---- small helpers ----------------------------------------------------------
@@ -298,11 +337,13 @@ static uint64_t float_words(type_t * t, int at)
     }
 }
 
-static local_t * add_local(genfn_t & g, const char * name, type_t * type, src_pos_t pos)
+static local_t * add_local(genfn_t & g, const char * name, type_t * type, src_pos_t pos,
+                           bool hidden = false)
 {
     for (int i = 0; i < g.scope->locals.count; i++)
         if (str_eq(g.scope->locals[i].name, name))
             error_at(pos, "redefinition of '%s'", name);
+    if (!hidden) g.scope_version++; // names resolve differently from here on
     int size  = type_size(type) < 8 ? 8 : type_size(type);
     size = (size + 7) & ~7;
     g.frame_size += size;
@@ -348,30 +389,47 @@ static void emit_addr(genfn_t & g, addr_t t)
 
 static global_var_t * find_global(sema_t & sema, const char * name)
 {
-    for (int i = 0; i < sema.globals.count; i++)
-        if (str_eq(sema.globals[i].name, name)) return &sema.globals[i];
-    return 0;
+    int * i = strmap_find(sema.global_by_name, name);
+    return i ? &sema.globals[*i] : 0;
+}
+
+static void add_global(sema_t & sema, global_var_t gv)
+{
+    strmap_put(sema.global_by_name, gv.name, sema.globals.count);
+    push(sema.globals, gv);
 }
 
 static constant_t * find_constant(sema_t & sema, const char * name)
 {
-    for (int i = 0; i < sema.constants.count; i++)
-        if (str_eq(sema.constants[i].name, name)) return &sema.constants[i];
-    return 0;
+    int * i = strmap_find(sema.constant_by_name, name);
+    return i ? &sema.constants[*i] : 0;
 }
 
 static bool is_enum_name(sema_t & sema, const char * name)
 {
-    for (int i = 0; i < sema.enum_names.count; i++)
-        if (str_eq(sema.enum_names[i], name)) return true;
-    return false;
+    return strmap_find(sema.enum_by_name, name) != 0;
 }
 
+// a string literal's offset in the data segment (each distinct one stored once)
 static int intern_string(sema_t & sema, const char * s, int len)
 {
-    for (int i = 0; i < sema.strings.count; i++)
+    if ((sema.strings.count + 1) * 2 > sema.str_cap)
     {
-        string_entry_t & e = sema.strings[i];
+        free(sema.str_slots);
+        sema.str_cap   = sema.str_cap ? sema.str_cap * 2 : 256;
+        sema.str_slots = (int *)calloc((size_t)sema.str_cap, sizeof(int));
+        for (int k = 0; k < sema.strings.count; k++)
+        {
+            string_entry_t & e = sema.strings[k];
+            int i = (int)(hash_bytes(sema.ir->data.data + e.offset, (size_t)e.len) & (uint64_t)(sema.str_cap - 1));
+            while (sema.str_slots[i]) i = (i + 1) & (sema.str_cap - 1);
+            sema.str_slots[i] = k + 1;
+        }
+    }
+    int i = (int)(hash_bytes(s, (size_t)len) & (uint64_t)(sema.str_cap - 1));
+    for (; sema.str_slots[i]; i = (i + 1) & (sema.str_cap - 1))
+    {
+        string_entry_t & e = sema.strings[sema.str_slots[i] - 1];
         if (e.len == len && memcmp(sema.ir->data.data + e.offset, s, (size_t)len) == 0)
             return e.offset;
     }
@@ -380,6 +438,7 @@ static int intern_string(sema_t & sema, const char * s, int len)
     sb_append_char(sema.ir->data, 0);
     string_entry_t e = { offset, len };
     push(sema.strings, e);
+    sema.str_slots[i] = sema.strings.count;
     return offset;
 }
 
@@ -391,16 +450,20 @@ static type_t * resolve_type(sema_t & sema, ast_node_t * node, list_t<binding_t>
 
 static ast_node_t * find_struct_src(sema_t & sema, const char * name)
 {
-    for (int i = 0; i < sema.struct_srcs.count; i++)
-        if (str_eq(sema.struct_srcs[i]->name, name)) return sema.struct_srcs[i];
-    return 0;
+    int * i = strmap_find(sema.struct_src_by_name, name);
+    return i ? sema.struct_srcs[*i] : 0;
 }
 
 static struct_info_t * find_struct_info(sema_t & sema, const char * mangled)
 {
-    for (int i = 0; i < sema.structs.count; i++)
-        if (str_eq(sema.structs[i]->name, mangled)) return sema.structs[i];
-    return 0;
+    int * i = strmap_find(sema.struct_by_name, mangled);
+    return i ? sema.structs[*i] : 0;
+}
+
+static void add_struct_info(sema_t & sema, struct_info_t * info)
+{
+    strmap_put(sema.struct_by_name, info->name, sema.structs.count);
+    push(sema.structs, info);
 }
 
 // instantiate (or fetch) a struct: `node` is its AST_STRUCT, `args` bind its
@@ -435,7 +498,7 @@ static struct_info_t * instantiate_struct(sema_t & sema, ast_node_t * node,
     info->name       = mangled;
     info->templ_name = node->name;
     info->templ_args = args;
-    push(sema.structs, info); // register before fields: self pointers are fine
+    add_struct_info(sema, info); // register before fields: self pointers are fine
 
     list_t<binding_t> bindings = {};
     for (int i = 0; i < node->template_params.count; i++)
@@ -506,7 +569,7 @@ static type_t * tuple_type(sema_t & sema, list_t<type_t*> & types)
         info->size     = (offset + align - 1) & ~(align - 1);
         info->align    = align;
         info->complete = true;
-        push(sema.structs, info);
+        add_struct_info(sema, info);
     }
     return type_struct(info);
 }
@@ -596,8 +659,9 @@ static ast_node_t * func_body_node(ast_node_t * fn)
 
 static func_inst_t * get_instance(sema_t & sema, ast_node_t * node, list_t<binding_t> bindings, src_pos_t pos)
 {
-    for (int i = 0; i < sema.instances.count; i++)
-        if (sema.instances[i]->node == node && bindings_equal(sema.instances[i]->bindings, bindings))
+    int * head = ptrmap_find(sema.inst_by_node, node);
+    for (int i = head ? *head : -1; i >= 0; i = sema.inst_next[i])
+        if (bindings_equal(sema.instances[i]->bindings, bindings))
             return sema.instances[i];
 
     func_inst_t * inst = allocate<func_inst_t>(g_arena);
@@ -652,6 +716,9 @@ static func_inst_t * get_instance(sema_t & sema, ast_node_t * node, list_t<bindi
     inst->index  = sema.ir->funcs.count;
     push(sema.ir->funcs, f);
 
+    int * first = ptrmap_find(sema.inst_by_node, node); // (newest first: order does not matter)
+    push(sema.inst_next, first ? *first : -1);
+    ptrmap_put(sema.inst_by_node, node, sema.instances.count);
     push(sema.instances, inst);
     push(sema.queue, inst);
     return inst;
@@ -781,10 +848,10 @@ static bool resolve_overload(sema_t & sema, const char * name,
     best.cost = 1 << 30;
     int best_count = 0;
 
-    for (int i = 0; i < sema.func_srcs.count; i++)
+    int * head = strmap_find(sema.func_by_name, name);
+    for (int i = head ? *head : -1; i >= 0; i = sema.func_next[i])
     {
         ast_node_t * fn = sema.func_srcs[i];
-        if (!str_eq(fn->name, name)) continue;
         ast_node_t * params = func_params_node(fn);
         int required = 0; // parameters without default values
         for (int k = 0; k < params->children.count; k++)
@@ -861,18 +928,107 @@ static bool resolve_overload(sema_t & sema, const char * name,
 // ============================================================================
 
 static type_t * gen_expr(genfn_t & g, ast_node_t * node);
+static type_t * gen_expr_now(genfn_t & g, ast_node_t * node);
 static type_t * gen_addr(genfn_t & g, ast_node_t * node);
 static void     gen_stmt(genfn_t & g, ast_node_t * node);
 static void     gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_pos_t pos, addr_t target);
 
-// generate `node` into a throwaway fragment just to learn its type.
+// ---- type inference ---------------------------------------------------------
+//
+// the type of an expression is learned by generating it into a fragment of
+// its own. the fragment is kept: when the expression is then generated for
+// real - same scope, no name declared in between - the fragment is spliced
+// in instead. so every expression is generated once, not once per enclosing
+// expression that asks for its type (which was exponential in the nesting
+// depth: `a + b + c + ...` or `f(g(h(...)))`). a fragment is spliced at most
+// once; generating the same node again (a defer at several exits, a default
+// argument at several calls) generates it afresh.
+
+static void free_infer_cache(genfn_t & g)
+{
+    for (int i = 0; i < g.infer_cap; i++) free(g.infer[i].code.items);
+    free(g.infer);
+    g.infer = 0;
+    g.infer_cap = g.infer_count = 0;
+}
+
+static infer_entry_t * infer_slot(genfn_t & g, ast_node_t * node, bool insert)
+{
+    if (insert && (g.infer_count + 1) * 2 > g.infer_cap)
+    {
+        infer_entry_t * old = g.infer;
+        int old_cap = g.infer_cap;
+        g.infer_cap = old_cap ? old_cap * 2 : 256;
+        g.infer = (infer_entry_t *)calloc((size_t)g.infer_cap, sizeof(infer_entry_t));
+        for (int i = 0; i < old_cap; i++)
+        {
+            if (!old[i].node) continue;
+            int j = (int)(hash_ptr(old[i].node) & (uint64_t)(g.infer_cap - 1));
+            while (g.infer[j].node) j = (j + 1) & (g.infer_cap - 1);
+            g.infer[j] = old[i];
+        }
+        free(old);
+    }
+    if (!g.infer_cap) return 0;
+    for (int i = (int)(hash_ptr(node) & (uint64_t)(g.infer_cap - 1)); ; i = (i + 1) & (g.infer_cap - 1))
+    {
+        infer_entry_t & e = g.infer[i];
+        if (e.node == node) return &e;
+        if (!e.node)
+        {
+            if (!insert) return 0;
+            e.node = node;
+            g.infer_count++;
+            return &e;
+        }
+    }
+}
+
+static bool infer_current(genfn_t & g, infer_entry_t * e)
+{
+    return e && e->scope == g.scope && e->version == g.scope_version;
+}
+
 static type_t * infer_type(genfn_t & g, ast_node_t * node)
 {
+    infer_entry_t * e = infer_slot(g, node, false);
+    if (infer_current(g, e)) return e->type;
+
     list_t<ir_ins_t> saved = g.out->code;
     g.out->code = {};
-    type_t * t = gen_expr(g, node);
-    free(g.out->code.items);
+    type_t * t = gen_expr_now(g, node);
+    list_t<ir_ins_t> frag = g.out->code;
     g.out->code = saved;
+
+    e = infer_slot(g, node, true); // (generation may have grown the table)
+    free(e->code.items);
+    e->scope   = g.scope;
+    e->version = g.scope_version;
+    e->type    = t;
+    e->code    = frag;
+    e->pending = true;
+    return t;
+}
+
+static type_t * gen_expr(genfn_t & g, ast_node_t * node)
+{
+    infer_entry_t * e = infer_slot(g, node, false);
+    if (infer_current(g, e) && e->pending) // generated while inferring: splice it
+    {
+        for (int i = 0; i < e->code.count; i++) push(g.out->code, e->code[i]);
+        free(e->code.items);
+        e->code    = {};
+        e->pending = false;
+        return e->type;
+    }
+    type_t * t = gen_expr_now(g, node);
+    e = infer_slot(g, node, true); // remember the type: inferring it later is free
+    free(e->code.items);
+    e->code    = {};
+    e->pending = false;
+    e->scope   = g.scope;
+    e->version = g.scope_version;
+    e->type    = t;
     return t;
 }
 
@@ -889,6 +1045,9 @@ static bool is_lvalue_node(genfn_t & g, ast_node_t * node)
 
 // value is on the stack; make sure it is a clean 0/1 style truth value where
 // needed (floats compare against 0.0, everything else tests raw bits).
+static type_t * gen_expr(genfn_t & g, ast_node_t * node);
+static int new_label(genfn_t & g);
+
 static void gen_truthy(genfn_t & g, type_t * t)
 {
     if (t->kind == TYPE_FLOAT)
@@ -896,6 +1055,38 @@ static void gen_truthy(genfn_t & g, type_t * t)
         emit(g, IR_PUSH_INT, 0); // bits of 0.0
         emit(g, IR_FNE);
     }
+}
+
+// jump to `label` when the truth of `node` is `when`, fall through otherwise.
+// && || ! become jumps instead of a 0 / 1 value that is then tested again
+// (same evaluation order, same short circuit).
+static void gen_branch(genfn_t & g, ast_node_t * node, int label, bool when)
+{
+    if (node->kind == AST_BINOP && (str_eq(node->op, "&&") || str_eq(node->op, "||")))
+    {
+        bool is_and = str_eq(node->op, "&&");
+        if (is_and != when) // either side alone decides the jump
+        {
+            gen_branch(g, node->children[0], label, when);
+            gen_branch(g, node->children[1], label, when);
+        }
+        else                // both sides must agree
+        {
+            int skip = new_label(g);
+            gen_branch(g, node->children[0], skip, !when);
+            gen_branch(g, node->children[1], label, when);
+            emit(g, IR_LABEL, skip);
+        }
+        return;
+    }
+    if (node->kind == AST_UNOP && str_eq(node->op, "!"))
+    {
+        gen_branch(g, node->children[0], label, !when);
+        return;
+    }
+    type_t * t = gen_expr(g, node);
+    gen_truthy(g, t);
+    emit(g, when ? IR_JNZ : IR_JZ, label);
 }
 
 static void emit_conversion(genfn_t & g, type_t * from, type_t * to)
@@ -1048,6 +1239,28 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
         gen_expr(g, args[1]);
         emit(g, IR_XCHG);
         return type_prim(TYPE_INT);
+    }
+    if (str_eq(name, "__sqrt")) // sqrtsd: correctly rounded square root
+    {
+        if (args.count != 1) error_at(pos, "__sqrt takes 1 argument");
+        type_t * t = gen_expr(g, args[0]);
+        if (is_int_family(t)) emit_conversion(g, t, type_prim(TYPE_FLOAT));
+        else if (t->kind != TYPE_FLOAT) error_at(args[0]->pos, "__sqrt needs a number");
+        emit(g, IR_FSQRT);
+        return type_prim(TYPE_FLOAT);
+    }
+    if (str_eq(name, "__memcpy") || str_eq(name, "__memset")) // rep movsb / rep stosb
+    {
+        if (args.count != 3) error_at(pos, "%s takes 3 arguments (dst, %s, n)", name,
+                                      str_eq(name, "__memcpy") ? "src" : "byte");
+        for (int i = 0; i < 3; i++)
+        {
+            type_t * t = gen_expr(g, args[i]);
+            if (t->kind == TYPE_FLOAT || t->kind == TYPE_STRUCT)
+                error_at(args[i]->pos, "%s arguments must be integers or pointers", name);
+        }
+        emit(g, str_eq(name, "__memcpy") ? IR_MEMCOPY : IR_MEMFILL);
+        return type_prim(TYPE_VOID);
     }
     // runtime anchors used by std's crash tracer (0 when the target lacks them)
     if (str_eq(name, "__func_table") || str_eq(name, "__crash_entry") || str_eq(name, "__sigreturn_entry"))
@@ -1561,8 +1774,19 @@ static void gen_defers(genfn_t & g, int base)
     g.break_labels = {}; g.continue_labels = {};
     g.break_defer_base = {}; g.continue_defer_base = {};
 
+    // a defer's names resolve where it was written, not where it runs: a
+    // `return` inside an inner block that declares its own `x` must not
+    // change which `x` an outer defer means. (a fresh scope on top keeps
+    // anything the defer body declares to this one emission.)
     for (int i = g.defers.count - 1; i >= base; i--)
+    {
+        scope_t * here = g.scope;
+        scope_t * s = allocate<scope_t>(g_arena);
+        s->parent = g.defer_scopes[i];
+        g.scope = s;
         gen_stmt(g, g.defers[i]);
+        g.scope = here;
+    }
 
     free(g.break_labels.items); free(g.continue_labels.items);
     free(g.break_defer_base.items); free(g.continue_defer_base.items);
@@ -1770,7 +1994,7 @@ static type_t * gen_fstring(genfn_t & g, ast_node_t * node)
         list_t<type_t*> none = {};
         type_t * sbt = type_struct(instantiate_struct(*g.sema, sb_src, none, node->pos));
         const char * name = str_format("__fs%d", g.sema->fstring_count++);
-        local_t * b = add_local(g, name, sbt, node->pos);
+        local_t * b = add_local(g, name, sbt, node->pos, true);
         emit(g, IR_LOCAL_ADDR, b->offset);
         emit(g, IR_ZERO, type_size(sbt));
         emit(g, IR_POP);
@@ -1830,7 +2054,7 @@ static type_t * gen_fstring(genfn_t & g, ast_node_t * node)
 
 // ---- expressions ------------------------------------------------------------
 
-static type_t * gen_expr(genfn_t & g, ast_node_t * node)
+static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
 {
     switch (node->kind)
     {
@@ -1876,11 +2100,11 @@ static type_t * gen_expr(genfn_t & g, ast_node_t * node)
                 emit(g, IR_PUSH_INT, c->value);
                 return type_prim(TYPE_INT);
             }
-            // maybe a function used as a value
-            for (int i = 0; i < g.sema->func_srcs.count; i++)
+            // maybe a function used as a value (the first declaration with the name)
+            int * first = strmap_find(g.sema->func_by_name, node->name);
+            for (int i = first ? *first : -1; i >= 0; i = -1)
             {
                 ast_node_t * fn = g.sema->func_srcs[i];
-                if (!str_eq(fn->name, node->name)) continue;
                 if (fn->template_params.count)
                     error_at(node->pos, "cannot take the address of template '%s' "
                              "(call it, or wrap it in a lambda)", node->name);
@@ -1951,9 +2175,7 @@ static type_t * gen_expr(genfn_t & g, ast_node_t * node)
         {
             int l_else = new_label(g);
             int l_end  = new_label(g);
-            type_t * ct = gen_expr(g, node->children[0]);
-            gen_truthy(g, ct);
-            emit(g, IR_JZ, l_else);
+            gen_branch(g, node->children[0], l_else, false);
 
             type_t * at = infer_type(g, node->children[1]);
             type_t * bt = infer_type(g, node->children[2]);
@@ -2181,7 +2403,7 @@ static void gen_switch(genfn_t & g, ast_node_t * node)
         for (int s = first_stmt; s < c->children.count; s++)
             gen_stmt(g, c->children[s]);
         gen_defers(g, dbase);
-        g.defers.count = dbase;
+        g.defers.count = g.defer_scopes.count = dbase;
     }
     pop(g.break_labels);
     pop(g.break_defer_base);
@@ -2205,7 +2427,7 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             if (scoped)
             {
                 gen_defers(g, dbase);       // scope exit: run this block's defers
-                g.defers.count = dbase;
+                g.defers.count = g.defer_scopes.count = dbase;
                 pop_scope(g);
             }
             return;
@@ -2214,6 +2436,7 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
         case AST_DEFER:
             if (g.in_defer) error_at(node->pos, "defer inside defer is not allowed");
             push(g.defers, node->children[0]);
+            push(g.defer_scopes, g.scope);
             return;
 
         case AST_VAR: gen_var_stmt(g, node); return;
@@ -2265,9 +2488,7 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
         {
             int l_else = new_label(g);
             int l_end  = new_label(g);
-            type_t * ct = gen_expr(g, node->children[0]);
-            gen_truthy(g, ct);
-            emit(g, IR_JZ, l_else);
+            gen_branch(g, node->children[0], l_else, false);
             gen_stmt(g, node->children[1]);
             emit(g, IR_JMP, l_end);
             emit(g, IR_LABEL, l_else);
@@ -2295,9 +2516,7 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             pop(g.break_defer_base);
             pop(g.continue_defer_base);
             emit(g, IR_LABEL, l_cond);
-            type_t * ct = gen_expr(g, node->children[0]);
-            gen_truthy(g, ct);
-            emit(g, IR_JNZ, l_body);
+            gen_branch(g, node->children[0], l_body, true);
             emit(g, IR_LABEL, l_end);
             return;
         }
@@ -2405,7 +2624,7 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             emit(g, IR_JNZ, l_body);
             emit(g, IR_LABEL, l_end);
             gen_defers(g, dbase);
-            g.defers.count = dbase;
+            g.defers.count = g.defer_scopes.count = dbase;
             pop_scope(g);
             return;
         }
@@ -2435,15 +2654,11 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
                 gen_discarded(g, node->children[2]);
             emit(g, IR_LABEL, l_cond);
             if (node->children[1]->kind != AST_NOP)
-            {
-                type_t * ct = gen_expr(g, node->children[1]);
-                gen_truthy(g, ct);
-                emit(g, IR_JNZ, l_body);
-            }
+                gen_branch(g, node->children[1], l_body, true);
             else emit(g, IR_JMP, l_body);
             emit(g, IR_LABEL, l_end);
             gen_defers(g, dbase);
-            g.defers.count = dbase;
+            g.defers.count = g.defer_scopes.count = dbase;
             pop_scope(g);
             return;
         }
@@ -2604,6 +2819,9 @@ static void gen_function(sema_t & sema, func_inst_t * inst)
 
     free(g.break_labels.items);
     free(g.continue_labels.items);
+    free(g.defers.items);
+    free(g.defer_scopes.items);
+    free_infer_cache(g);
 }
 
 // ============================================================================
@@ -2619,6 +2837,7 @@ static ir_t * generate_ir(ast_node_t * program)
     sema.ir->argc_offset = -1;
     sema.ir->argv_offset = -1;
     sema.ir->runtime_init_index = -1;
+    sema.ir->runtime_fini_index = -1;
     sema.ir->crash_index = -1;
 
     // ---- pass 1: hoist every declaration ----
@@ -2629,6 +2848,7 @@ static ir_t * generate_ir(ast_node_t * program)
         {
             if (find_struct_src(sema, decl->name))
                 error_at(decl->pos, "duplicate struct '%s'", decl->name);
+            strmap_put(sema.struct_src_by_name, decl->name, sema.struct_srcs.count);
             push(sema.struct_srcs, decl);
         }
         else if (decl->kind == AST_FUNC)
@@ -2639,6 +2859,7 @@ static ir_t * generate_ir(ast_node_t * program)
         {
             if (is_enum_name(sema, decl->name))
                 error_at(decl->pos, "duplicate enum '%s'", decl->name);
+            strmap_put(sema.enum_by_name, decl->name, sema.enum_names.count);
             push(sema.enum_names, decl->name);
             for (int m = 0; m < decl->children.count; m++)
             {
@@ -2646,9 +2867,19 @@ static ir_t * generate_ir(ast_node_t * program)
                 if (find_constant(sema, member->name))
                     error_at(member->pos, "duplicate enum member '%s'", member->name);
                 constant_t c = { member->name, member->int_val };
+                strmap_put(sema.constant_by_name, member->name, sema.constants.count);
                 push(sema.constants, c);
             }
         }
+    }
+
+    // overload sets: chain the functions sharing a name, in declaration order
+    for (int i = 0; i < sema.func_srcs.count; i++) push(sema.func_next, -1);
+    for (int i = sema.func_srcs.count - 1; i >= 0; i--)
+    {
+        int * head = strmap_find(sema.func_by_name, sema.func_srcs[i]->name);
+        sema.func_next[i] = head ? *head : -1;
+        strmap_put(sema.func_by_name, sema.func_srcs[i]->name, i);
     }
 
     // ---- pass 2: globals (typed ones now, `let` ones as their init runs) ----
@@ -2674,7 +2905,7 @@ static ir_t * generate_ir(ast_node_t * program)
         sema.ir->globals_size = (sema.ir->globals_size + align - 1) & ~(align - 1);
         gv.offset = sema.ir->globals_size;
         sema.ir->globals_size += type_size(gv.type);
-        push(sema.globals, gv);
+        add_global(sema, gv);
     }
 
     // ---- pass 3: build __global_init (also registers `let` globals) ----
@@ -2708,7 +2939,7 @@ static ir_t * generate_ir(ast_node_t * program)
                 sema.ir->globals_size = (sema.ir->globals_size + 7) & ~7;
                 gv.offset = sema.ir->globals_size;
                 sema.ir->globals_size += type_size(t) < 8 ? 8 : type_size(t);
-                push(sema.globals, gv);
+                add_global(sema, gv);
             }
 
             global_var_t * gv = find_global(sema, decl->name);
@@ -2721,6 +2952,7 @@ static ir_t * generate_ir(ast_node_t * program)
 
         emit(g, IR_RET_VOID);
         pop_scope(g);
+        free_infer_cache(g);
         initf->frame_size = (g.frame_size + 15) & ~15;
         initf->code[0].a  = initf->frame_size;
         initf->is_defined = true;
@@ -2744,6 +2976,8 @@ static ir_t * generate_ir(ast_node_t * program)
         if (fn->template_params.count) continue;
         if (str_eq(fn->name, "__runtime_init"))
             sema.ir->runtime_init_index = get_instance(sema, fn, no_bindings, fn->pos)->index;
+        if (str_eq(fn->name, "__runtime_fini"))
+            sema.ir->runtime_fini_index = get_instance(sema, fn, no_bindings, fn->pos)->index;
         if (str_eq(fn->name, "__on_crash"))
             sema.ir->crash_index = get_instance(sema, fn, no_bindings, fn->pos)->index;
     }
@@ -2779,6 +3013,7 @@ static void dump_ir(ir_t * ir)
         "call", "call_ptr", "ret", "ret_void",
         "syscall", "clone", "xchg", "call_abi", "push_rt",
         "inline_begin", "inline_end",
+        "fsqrt", "memcopy", "memfill",
     };
     for (int f = 0; f < ir->funcs.count; f++)
     {
@@ -2793,7 +3028,8 @@ static void dump_ir(ir_t * ir)
             else if (ins.op == IR_PUSH_FUNC || ins.op == IR_INLINE_BEGIN || ins.op == IR_INLINE_END)
                 printf(" %s", ir->funcs[(int)ins.a]->name);
             else if (ins.op == IR_JMP || ins.op == IR_JZ || ins.op == IR_JNZ) printf(" L%lld", (long long)ins.a);
-            else if (ins.a || ins.b) printf(" %lld%s%s", (long long)ins.a, ins.b ? ", " : "",
+            else if (ins.a || ins.b || ins.op == IR_PUSH_INT)
+                printf(" %lld%s%s", (long long)ins.a, ins.b ? ", " : "",
                                             ins.b ? str_format("%lld", (long long)ins.b) : "");
             printf("\n");
         }

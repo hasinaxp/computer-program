@@ -717,7 +717,7 @@ static frame_plan_t plan_frame(opt_t & o)
     int ncand = ncells + p.nparams;
 
     // loops: every backward jump closes one, [label position, jump]
-    int * label_pos = (int *)calloc((size_t)o.cg->ir->label_count + 1, sizeof(int));
+    int * label_pos = (int *)calloc((size_t)fn->label_count + 1, sizeof(int));
     int * nest      = (int *)calloc((size_t)n + 1, sizeof(int));
     list_t<int> loop_lo = {}, loop_hi = {};
     for (int i = 0; i < n; i++)
@@ -1362,8 +1362,12 @@ static void gen_float_op(opt_t & o, ir_op_t op)
 
     if (op == IR_FEQ || op == IR_FNE) // cmpsd gets NaN right: NaN == x false, NaN != x true
     {
+        // both operands in registers: cmpsd ends in an imm8 predicate, so a
+        // rip relative constant operand (whose disp32 must end the
+        // instruction) would be read one byte off
         int xa = to_xreg(o, a, xowned(b));
-        o_sse_op(o, PFX_F2, OP2_CMPSD, xa, b);
+        int xb = xreg_of(o, b, reg_bit(xa));
+        o_sse_rr(cg, PFX_F2, OP2_CMPSD, xa, xb);
         b1(cg, op == IR_FEQ ? CMPSD_EQ : CMPSD_NEQ);
         int r = alloc_reg(o, 0);
         o_movq_rx(cg, r, xa);
@@ -1619,8 +1623,9 @@ static void plan_calls(codegen_t & cg)
     ir_t * ir = cg.ir;
     cg.regcall = allocate<bool>(g_arena, ir->funcs.count + 1);
     for (int f = 0; f < ir->funcs.count; f++) cg.regcall[f] = ir->funcs[f]->arg_words <= 6;
-    int entry[4] = { ir->main_index, ir->init_index, ir->runtime_init_index, ir->crash_index };
-    for (int k = 0; k < 4; k++) if (entry[k] >= 0) cg.regcall[entry[k]] = false;
+    int entry[5] = { ir->main_index, ir->init_index, ir->runtime_init_index, ir->crash_index,
+                     ir->runtime_fini_index };
+    for (int k = 0; k < 5; k++) if (entry[k] >= 0) cg.regcall[entry[k]] = false;
     for (int f = 0; f < ir->funcs.count; f++)
     {
         ir_func_t * fn = ir->funcs[f];
@@ -1916,6 +1921,30 @@ static void gen_ins_opt(opt_t & o, int i)
 
         case IR_U2F: gen_fallback(o, ins, 1, 1); break;
 
+        case IR_FSQRT:
+        {
+            vval_t v = vpop(o);
+            if (v.kind == V_IMM)
+            {
+                double d;
+                memcpy(&d, &v.val, 8);
+                if (d >= 0.0) // sqrt is correctly rounded: folding gives the same bits
+                {
+                    d = sqrt(d);
+                    int64_t bits;
+                    memcpy(&bits, &d, 8);
+                    vpush(o, v_imm(bits));
+                    break;
+                }
+            }
+            int x = to_xreg(o, v, 0);
+            o_sse_rr(cg, PFX_F2, OP2_SQRTSD, x, x);
+            vpush(o, v_xreg(x));
+            break;
+        }
+
+        case IR_MEMCOPY: case IR_MEMFILL: gen_fallback(o, ins, 3, 1); break;
+
         case IR_LABEL:
         {
             int l = (int)ins.a;
@@ -2031,16 +2060,16 @@ static void gen_func_code_opt(codegen_t & cg, int index)
 {
     ir_func_t * fn = cg.ir->funcs[index];
     cg.func_offsets[index] = cg.code.count;
-    for (int i = 0; i < cg.ir->label_count; i++) cg.label_offsets[i] = -1;
+    for (int i = 0; i < fn->label_count; i++) cg.label_offsets[i] = -1;
 
     if (!cg.regcall) plan_calls(cg);
     opt_t o = {};
     o.cg = &cg;
     o.fn = fn;
     o.regcall = cg.regcall[index];
-    o.label_depth = (int *)malloc(((size_t)cg.ir->label_count + 1) * sizeof(int));
-    for (int i = 0; i < cg.ir->label_count; i++) o.label_depth[i] = -1;
-    o.label_depth_pre = (int *)malloc(((size_t)cg.ir->label_count + 1) * sizeof(int));
+    o.label_depth = (int *)malloc(((size_t)fn->label_count + 1) * sizeof(int));
+    for (int i = 0; i < fn->label_count; i++) o.label_depth[i] = -1;
+    o.label_depth_pre = (int *)malloc(((size_t)fn->label_count + 1) * sizeof(int));
     compute_label_depths(o, o.label_depth_pre);
 
     frame_plan_t plan = plan_frame(o);

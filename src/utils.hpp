@@ -20,6 +20,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdarg.h>
+#include <math.h>
 
 // ----------------------------------------------------------------------------
 // arena allocator
@@ -114,6 +115,36 @@ struct src_pos_t
 
 static void error_at(src_pos_t pos, const char * fmt, ...);   // prints + exit(1)
 static void fatal(const char * fmt, ...);                     // no position
+
+// ----------------------------------------------------------------------------
+// hashing: interned strings, and maps from a string / a pointer to an int.
+// these keep name lookup constant time, so compile time grows linearly with
+// the size of the program.
+// ----------------------------------------------------------------------------
+
+static const char * intern(const char * s, int n);   // one shared copy per spelling
+
+struct strmap_t // string (by content) -> int
+{
+    const char ** keys;
+    int *         vals;
+    int           cap;   // power of two, 0 while empty
+    int           count;
+};
+
+static int * strmap_find(strmap_t & m, const char * key);      // 0: absent
+static void  strmap_put(strmap_t & m, const char * key, int val);
+
+struct ptrmap_t // pointer -> int
+{
+    const void ** keys;
+    int *         vals;
+    int           cap;
+    int           count;
+};
+
+static int * ptrmap_find(ptrmap_t & m, const void * key);
+static void  ptrmap_put(ptrmap_t & m, const void * key, int val);
 
 // ============================================================================
 // implementations
@@ -255,6 +286,114 @@ static char * read_entire_file(const char * path)
     fclose(f);
     data[got] = 0;
     return data;
+}
+
+static uint64_t hash_bytes(const char * s, size_t n) // fnv-1a
+{
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) { h ^= (uint8_t)s[i]; h *= 1099511628211ull; }
+    return h;
+}
+
+static uint64_t hash_ptr(const void * p)
+{
+    uint64_t h = (uint64_t)(uintptr_t)p;
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
+    return h;
+}
+
+struct intern_table_t { const char ** slots; int cap; int count; };
+static intern_table_t g_interned;
+
+static const char * intern(const char * s, int n)
+{
+    intern_table_t & t = g_interned;
+    if ((t.count + 1) * 2 > t.cap)
+    {
+        intern_table_t old = t;
+        t.cap   = old.cap ? old.cap * 2 : 4096;
+        t.slots = (const char **)calloc((size_t)t.cap, sizeof(char *));
+        for (int i = 0; i < old.cap; i++)
+        {
+            const char * k = old.slots[i];
+            if (!k) continue;
+            int j = (int)(hash_bytes(k, strlen(k)) & (uint64_t)(t.cap - 1));
+            while (t.slots[j]) j = (j + 1) & (t.cap - 1);
+            t.slots[j] = k;
+        }
+        free(old.slots);
+    }
+    for (int i = (int)(hash_bytes(s, (size_t)n) & (uint64_t)(t.cap - 1)); ; i = (i + 1) & (t.cap - 1))
+    {
+        const char * k = t.slots[i];
+        if (!k)
+        {
+            t.slots[i] = str_dup(s, n);
+            t.count++;
+            return t.slots[i];
+        }
+        if (strncmp(k, s, (size_t)n) == 0 && k[n] == 0) return k;
+    }
+}
+
+static int * strmap_find(strmap_t & m, const char * key)
+{
+    if (!m.cap) return 0;
+    for (int i = (int)(hash_bytes(key, strlen(key)) & (uint64_t)(m.cap - 1)); ; i = (i + 1) & (m.cap - 1))
+    {
+        if (!m.keys[i]) return 0;
+        if (m.keys[i] == key || str_eq(m.keys[i], key)) return &m.vals[i];
+    }
+}
+
+static void strmap_put(strmap_t & m, const char * key, int val)
+{
+    if ((m.count + 1) * 2 > m.cap)
+    {
+        strmap_t old = m;
+        m.cap   = old.cap ? old.cap * 2 : 64;
+        m.keys  = (const char **)calloc((size_t)m.cap, sizeof(char *));
+        m.vals  = (int *)calloc((size_t)m.cap, sizeof(int));
+        m.count = 0;
+        for (int i = 0; i < old.cap; i++) if (old.keys[i]) strmap_put(m, old.keys[i], old.vals[i]);
+        free(old.keys);
+        free(old.vals);
+    }
+    for (int i = (int)(hash_bytes(key, strlen(key)) & (uint64_t)(m.cap - 1)); ; i = (i + 1) & (m.cap - 1))
+    {
+        if (!m.keys[i]) { m.keys[i] = key; m.vals[i] = val; m.count++; return; }
+        if (m.keys[i] == key || str_eq(m.keys[i], key)) { m.vals[i] = val; return; }
+    }
+}
+
+static int * ptrmap_find(ptrmap_t & m, const void * key)
+{
+    if (!m.cap) return 0;
+    for (int i = (int)(hash_ptr(key) & (uint64_t)(m.cap - 1)); ; i = (i + 1) & (m.cap - 1))
+    {
+        if (!m.keys[i]) return 0;
+        if (m.keys[i] == key) return &m.vals[i];
+    }
+}
+
+static void ptrmap_put(ptrmap_t & m, const void * key, int val)
+{
+    if ((m.count + 1) * 2 > m.cap)
+    {
+        ptrmap_t old = m;
+        m.cap   = old.cap ? old.cap * 2 : 64;
+        m.keys  = (const void **)calloc((size_t)m.cap, sizeof(void *));
+        m.vals  = (int *)calloc((size_t)m.cap, sizeof(int));
+        m.count = 0;
+        for (int i = 0; i < old.cap; i++) if (old.keys[i]) ptrmap_put(m, old.keys[i], old.vals[i]);
+        free(old.keys);
+        free(old.vals);
+    }
+    for (int i = (int)(hash_ptr(key) & (uint64_t)(m.cap - 1)); ; i = (i + 1) & (m.cap - 1))
+    {
+        if (!m.keys[i]) { m.keys[i] = key; m.vals[i] = val; m.count++; return; }
+        if (m.keys[i] == key) { m.vals[i] = val; return; }
+    }
 }
 
 static void print_source_line(src_pos_t pos)

@@ -34,6 +34,7 @@ struct inliner_t
 {
     ir_t * ir;
     int *  state;   // per function: 0 = untouched, 1 = in progress, 2 = done
+    int *  size;    // per function: inline_size once done, -1 before
 };
 
 static int inline_size(ir_func_t * fn)
@@ -56,7 +57,8 @@ static bool can_inline(inliner_t & in, int caller, int callee)
     if (in.state[callee] == 1) return false; // recursion
     inline_function(in, callee);
     ir_func_t * f = ir->funcs[callee];
-    return f->is_defined && inline_size(f) <= INLINE_MAX_SIZE;
+    if (in.size[callee] < 0) in.size[callee] = inline_size(f); // final now: count it once
+    return f->is_defined && in.size[callee] <= INLINE_MAX_SIZE;
 }
 
 static void emit_into(list_t<ir_ins_t> & out, ir_op_t op, int64_t a = 0, int64_t b = 0)
@@ -174,6 +176,9 @@ static void inline_program(ir_t * ir)
     inliner_t in = {};
     in.ir = ir;
     in.state = (int *)calloc((size_t)ir->funcs.count + 1, sizeof(int));
+    in.size  = (int *)malloc(((size_t)ir->funcs.count + 1) * sizeof(int));
+    for (int i = 0; i < ir->funcs.count; i++) in.size[i] = -1;
     for (int i = 0; i < ir->funcs.count; i++) inline_function(in, i);
     free(in.state);
+    free(in.size);
 }

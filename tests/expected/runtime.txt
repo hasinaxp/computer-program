@@ -1,0 +1,22 @@
+inner x = 2
+defer sees x = 1
+12
+taken
+123
+3 123
+yes
+1.414214
+1.000000
+1.000000
+0.000000
+true
+0.250000
+a j 0 0
+d 0
+7 7 0
+120
+24
+to stdout
+to stderr
+putstr
+done

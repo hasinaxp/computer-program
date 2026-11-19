@@ -14,11 +14,16 @@ char ** __argv
 int argc() => __argc
 char * arg(int i) => __argv[i]
 
-void exit(int code) { syscall(231, code) }  // exit_group: ends every thread
+void exit(int code) { __out_sync(); syscall(231, code) }  // exit_group: ends every thread
 
 // ---- raw io -----------------------------------------------------------------
 
-int write(int fd, char * buf, int n) => syscall(1, fd, buf, n)
+// buffered stdout (see print) is flushed first, so output stays in order
+int write(int fd, char * buf, int n)
+{
+    if (__out_len > 0 && (fd == 1 || fd == 2)) __out_sync()
+    return syscall(1, fd, buf, n)
+}
 int read(int fd, char * buf, int n)  => syscall(0, fd, buf, n)
 int open(char * path, int flags, int mode) => syscall(2, path, flags, mode)
 int open(char * path) => syscall(2, path, 0, 0)  // O_RDONLY
@@ -64,6 +69,7 @@ void __heap_release() { if (__threaded) __heap_lock = 0 }
 // zero n bytes: n a multiple of 8, p 8 byte aligned
 void __zero8(char * p, int n)
 {
+    if (n >= 64) { __memset(p, 0, n); return }
     let w = (int *)p
     for (let i = 0; i < n / 8; i++) w[i] = 0
 }
@@ -100,7 +106,12 @@ char * alloc(int n)
 {
     if (n > 4096) return __alloc_big(n)
     let c = 0
-    while (__class_size[c] < n) c++
+    if (n > 16) c = (n - 1) >> 4    // 16, 32, 48, 64: straight from the size
+    if (c > 3)                      // then 96, 128, 192, ...
+    {
+        c = 4
+        while (__class_size[c] < n) c++
+    }
     let size = __class_size[c]
     __heap_acquire()
     let p = __free_list[c]
@@ -141,8 +152,42 @@ void free(char * p)
     __heap_release()
 }
 
+// the usable size of a block from alloc (at least what was asked for)
+int __block_size(char * p)
+{
+    let span = (char *)((int)p & -__SPAN)
+    let tag = *(int *)span
+    if ((tag & -65536) != __SPAN_MAGIC) __panic("realloc: not a block from alloc")
+    let c = (tag & 65535) - 1
+    if (c < 0)
+    {
+        let h = (int *)span
+        return h[1] + h[2] - (int)p     // to the end of its own mapping
+    }
+    return __class_size[c]
+}
+
+// resize a block from alloc, keeping its contents (null: a fresh block).
+// like alloc, the bytes past the old contents read as zero.
+char * realloc(char * p, int n)
+{
+    if (p == null) return alloc(n)
+    let have = __block_size(p)
+    if (n <= have)
+    {
+        if (n >= 0 && n < have) memset(p + n, 0, have - n)
+        return p
+    }
+    let q = alloc(n)
+    memcpy(q, p, have)
+    free(p)
+    return q
+}
+
+// small copies inline, big ones with rep movsb / rep stosb
 void memcpy(char * dst, char * src, int n)
 {
+    if (n >= 64) { __memcpy(dst, src, n); return }
     let i = 0
     while (i + 8 <= n) { *(int *)(dst + i) = *(int *)(src + i); i += 8 }
     while (i < n) { dst[i] = src[i]; i++ }
@@ -150,6 +195,7 @@ void memcpy(char * dst, char * src, int n)
 
 void memset(char * p, int value, int n)
 {
+    if (n >= 64) { __memset(p, value, n); return }
     for (let i = 0; i < n; i++) p[i] = (char)value
 }
 
@@ -536,14 +582,60 @@ char * format(bool v, char * spec)   { __sb_t b = {0}; __sb_fmt(b, v, spec); ret
 char * format(char c, char * spec)   { __sb_t b = {0}; __sb_fmt(b, c, spec); return __sb_finish(b) }
 
 // ---- print --------------------------------------------------------------------
+// when stdout is a file or a pipe, print collects output in a 4 KiB buffer
+// and writes it a buffer at a time (the same as C's stdio); on a terminal
+// every line goes out at once. the buffer is flushed when it fills, before
+// anything goes to stderr or through write(), at exit() and when main
+// returns, and by the crash handler - so output is never lost or reordered.
 
-void putstr(char * s) { write(1, s, len(s)) }
+char   __out_buf[4096]
+int    __out_len
+bool   __out_buffered       // set by __runtime_init when stdout is not a terminal
+int    __out_lock
 
-// the line goes out in one write
+void __out_acquire() { if (__threaded) { while (__atomic_xchg(&__out_lock, 1) != 0) {} } }
+void __out_release() { if (__threaded) __out_lock = 0 }
+
+void __out_raw(char * s, int n)     // all of it, past short writes
+{
+    while (n > 0)
+    {
+        let k = syscall(1, 1, s, n)
+        if (k == -4) continue       // EINTR
+        if (k <= 0) return
+        s = s + k
+        n -= k
+    }
+}
+
+void __out_flush() { __out_raw(__out_buf, __out_len); __out_len = 0 }
+void __out_sync()  { if (__out_len > 0) { __out_acquire(); __out_flush(); __out_release() } }
+
+void __out_put(char * s, int n)
+{
+    __out_acquire()
+    if (__out_len + n > 4096) __out_flush()
+    if (n > 4096) __out_raw(s, n)
+    else
+    {
+        memcpy(__out_buf + __out_len, s, n)
+        __out_len += n
+    }
+    __out_release()
+}
+
+void putstr(char * s)
+{
+    if (__out_buffered) __out_put(s, len(s))
+    else write(1, s, len(s))
+}
+
+// the line goes out in one piece
 void __sb_line(__sb_t & b, int fd)
 {
     __sb_char(b, '\n')
-    write(fd, b.buf, b.len)
+    if (fd == 1 && __out_buffered) __out_put(b.buf, b.len)
+    else write(fd, b.buf, b.len)
     __sb_drop(b)
 }
 
@@ -566,20 +658,19 @@ template<T> void swap(T & a, T & b) { T t = a; a = b; b = t }
 int abs(int v)     => v < 0 ? -v : v
 float abs(float v) => v < 0.0 ? -v : v
 
-float sqrt(float x)   // newton's method, converges to double precision
-{
-    if (x <= 0.0) return 0.0
-    let r = x
-    for (let i = 0; i < 48; i++) r = 0.5 * (r + x / r)
-    return r
-}
+float sqrt(float x) => x <= 0.0 ? 0.0 : __sqrt(x)   // one sqrtsd, correctly rounded
 
-float pow(float base, int e)
+float pow(float base, int e)  // by squaring: log2(e) multiplications
 {
     let r = 1.0
     let neg = e < 0
     if (neg) e = -e
-    while (e > 0) { r = r * base; e-- }
+    while (e > 0)
+    {
+        if (e & 1) r = r * base
+        base = base * base
+        e = e >> 1
+    }
     return neg ? 1.0 / r : r
 }
 
@@ -798,15 +889,25 @@ void __print_frames(int addr, bool first)
 
 void __on_crash(int sig, char * uc)
 {
+    // whoever held these is never coming back: printing must not wait on them
+    __out_lock = 0
+    __heap_lock = 0
+    __out_flush()                   // what the program printed comes first
+
+    // ucontext_t offsets on linux x86-64: gregs start at 40; RBP=10, RSP=15,
+    // RIP=16, CR2 (the faulting address) = 22
+    let rip   = *(int *)(uc + 168)
+    let rbp   = *(int *)(uc + 120)
+    let rsp   = *(int *)(uc + 160)
+    let fault = *(int *)(uc + 216)
+
     let what = "fatal signal"
     if (sig == 11) what = "segmentation fault (invalid memory access)"
+    if (sig == 11 && fault > rsp - 65536 && fault < rsp + 65536)
+        what = "stack overflow (runaway recursion?)"
     if (sig == 8)  what = "arithmetic fault (division by zero?)"
     if (sig == 7)  what = "bus error"
     eprint(f"\n== {what} ==")
-
-    // ucontext_t offsets on linux x86-64: gregs start at 40; RBP=10, RIP=16
-    let rip = *(int *)(uc + 168)
-    let rbp = *(int *)(uc + 120)
 
     __print_frames(rip, true)
 
@@ -825,18 +926,32 @@ void __on_crash(int sig, char * uc)
 void __runtime_init()   // called by the runtime before main
 {
     let entry = __crash_entry()
-    if (entry == 0) return   // this target has no signal handling
+    if (entry == 0) return   // this target has no signal handling (and no buffering)
+
+    // stdout: buffered unless it is a terminal (TCGETS only works on one)
+    int termios[8]
+    __out_buffered = syscall(16, 1, 0x5401, termios) != 0
+
+    // the handler runs on a stack of its own, so a stack overflow still
+    // gets its trace:  sigaltstack({ sp, flags, size })
+    int ss[3]
+    ss[0] = (int)alloc_pages(65536)
+    ss[1] = 0
+    ss[2] = 65536
+    syscall(131, ss, 0)
 
     // struct sigaction { handler, flags, restorer, mask }
     int sa[4]
     sa[0] = entry
-    sa[1] = 0x04000004       // SA_SIGINFO | SA_RESTORER
+    sa[1] = 0x0C000004       // SA_SIGINFO | SA_RESTORER | SA_ONSTACK
     sa[2] = __sigreturn_entry()
     sa[3] = 0
     syscall(13, 11, sa, 0, 8)   // rt_sigaction(SIGSEGV)
     syscall(13, 8, sa, 0, 8)    // SIGFPE
     syscall(13, 7, sa, 0, 8)    // SIGBUS
 }
+
+void __runtime_fini() { __out_sync() }   // called by the runtime after main returns
 
 // resolve an exported function; call the result with __ccall(fn, args...)
 char * load_dynamic_func(dynlib_t & lib, char * name)

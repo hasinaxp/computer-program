@@ -533,6 +533,30 @@ static void gen_ins(codegen_t & cg, ir_func_t * fn, ir_ins_t & ins,
             x_push_rcx(cg);                                   // the old value
             break;
 
+        case IR_FSQRT:
+            x_pop_rax(cg);
+            x_movq_xmm0_rax(cg);
+            B(PFX_F2, OP_ESC, OP2_SQRTSD, MODRM_RR(XMM0, XMM0)); // sqrtsd xmm0, xmm0
+            x_movq_rax_xmm0(cg);
+            x_push_rax(cg);
+            break;
+
+        case IR_MEMCOPY:                   // [dst, src, n] -> dst
+            x_pop_rcx(cg);                 // n
+            x_pop_rsi(cg);                 // src
+            x_pop_rdi(cg);                 // dst
+            x_push(cg, RDI);               // the result: dst (rep movsb advances rdi)
+            B(PFX_REP, OP_MOVSB);          // rep movsb
+            break;
+
+        case IR_MEMFILL:                   // [dst, byte, n] -> dst
+            x_pop_rcx(cg);                 // n
+            x_pop_rax(cg);                 // the byte, in al
+            x_pop_rdi(cg);                 // dst
+            x_push(cg, RDI);
+            B(PFX_REP, OP_STOSB);          // rep stosb
+            break;
+
         case IR_CALL_ABI: // call C code: args into sysv registers, aligned stack
         {
             x_pop_rax(cg); // function address
@@ -564,7 +588,7 @@ static void gen_func_code(codegen_t & cg, int index)
     cg.func_offsets[index] = cg.code.count;
 
     // reset label table for this function
-    for (int i = 0; i < cg.ir->label_count; i++) cg.label_offsets[i] = -1;
+    for (int i = 0; i < fn->label_count; i++) cg.label_offsets[i] = -1;
     list_t<fixup_t> label_fixups = {};
 
     x_prologue(cg, fn->frame_size);
@@ -626,6 +650,14 @@ static void gen_start(codegen_t & cg)
     b4(cg, 0);                       // call main
 
     x_add_rsp(cg, 16);
+    if (ir->runtime_fini_index >= 0)
+    {
+        x_push(cg, RAX);             // keep main's result
+        B(OP_CALL_REL32);            // call __runtime_fini (flushes buffered output)
+        add_fixup(cg, fixup_t::FUNC_REL32, ir->runtime_fini_index);
+        b4(cg, 0);
+        x_pop(cg, RAX);
+    }
     B(REX_W, OP_MOV_STORE, MODRM_RR(RAX, RDI)); // mov rdi, rax  (exit code = main's return)
     x_mov_r32_imm(cg, RAX, SYS_EXIT_GROUP);     // mov eax, SYS_exit_group (ends every thread)
     B(OP_ESC, OP2_SYSCALL);                     // syscall

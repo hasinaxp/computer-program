@@ -209,7 +209,7 @@ static void lex_number(lexer_t & lx, token_t & tok)
         if (tok.kind != TOK_INT) error_at(pos, "'u' suffix only valid on integers");
         tok.kind = TOK_UINT;
     }
-    tok.text = str_dup(start, (int)(lx.at - start));
+    tok.text = intern(start, (int)(lx.at - start));
 }
 
 // longest-match punctuation table (order matters: longest first)
@@ -263,7 +263,7 @@ static list_t<token_t> lex_source(source_file_t * file, const char * src, src_po
                 push(tokens, tok);
                 continue;
             }
-            tok.text = str_dup(start, (int)(lx.at - start));
+            tok.text = intern(start, (int)(lx.at - start)); // one copy per spelling
             tok.kind = is_keyword(tok.text) ? TOK_KEYWORD : TOK_IDENT;
             push(tokens, tok);
             continue;

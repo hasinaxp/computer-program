@@ -337,6 +337,14 @@ static void gen_start_windows(codegen_t & cg)
     add_fixup(cg, fixup_t::FUNC_REL32, ir->main_index);
     b4(cg, 0);                       // call main
     x_add_rsp(cg, 16);
+    if (ir->runtime_fini_index >= 0)
+    {
+        x_push(cg, RAX);             // keep main's result
+        B(OP_CALL_REL32);            // call __runtime_fini (flushes buffered output)
+        add_fixup(cg, fixup_t::FUNC_REL32, ir->runtime_fini_index);
+        b4(cg, 0);
+        x_pop(cg, RAX);
+    }
 
     B(REX_W, OP_MOV_STORE, MODRM_RR(RAX, RCX));                    // mov rcx, rax
     B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_AND, RSP), (uint8_t)-16);  // and rsp, -16
