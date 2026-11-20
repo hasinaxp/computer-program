@@ -30,6 +30,9 @@
 //              variables and through the parameters of inlined calls, and
 //              the branches they decide take their dead code with them.
 //
+//    reuse     a repeated memory load / division is read back from a
+//              temporary; a loop invariant one is computed before the loop
+//
 //    dead      a slot only ever written (never read, never addressed
 //    stores    otherwise) loses its writes; then slots nothing refers to are
 //              dropped and the recorded frame shrinks to match.
@@ -631,6 +634,282 @@ static void compact_frame(ir_func_t * fn)
     free(used);
 }
 
+// ---- reusing values: common subexpressions, loop invariants --------------------
+//
+// a pure expression - a run of constants, addresses, loads and arithmetic
+// pushing one value - computed again with nothing in between that could
+// change it is read back from a temporary; one that can't change inside a
+// loop is computed once, before it. only worth it for loads from memory
+// (through a pointer, of a global) and divisions: locals already live in
+// registers and address arithmetic folds into operands. what a loop hoists
+// must not crash where the loop wouldn't have run: an expression that could
+// (a load through a pointer, a division) only comes from the start of the
+// loop's condition, which runs on every entry anyway.
+
+struct reuse_t { ir_func_t * fn; bool * escapes; }; // per local: address used other than by a direct access
+
+static int local_id(ir_func_t * fn, int64_t off) // slots, then parameter words
+{
+    if (off < 0) return slot_index(fn, off);
+    int w = (int)(off - 16) / 8;
+    return off >= 16 && w < fn->arg_words ? fn->slots.count + w : -1;
+}
+
+// what instruction k writes: -1 nothing, a (non escaping) local's id, -2 memory
+static int writes_at(reuse_t & r, int k)
+{
+    ir_ins_t * c = r.fn->code.items;
+    switch (c[k].op)
+    {
+        case IR_STORE: case IR_ZERO: case IR_COPY:
+        {
+            int id = k > 0 && c[k - 1].op == IR_LOCAL_ADDR ? local_id(r.fn, c[k - 1].a) : -1;
+            return id >= 0 && !r.escapes[id] ? id : -2;
+        }
+        case IR_CALL: case IR_CALL_PTR: case IR_SYSCALL: case IR_CLONE: case IR_XCHG:
+        case IR_CALL_ABI: case IR_MEMCOPY: case IR_MEMFILL: return -2;
+        default: return -1;
+    }
+}
+
+static bool is_pure(ir_op_t op)
+{
+    return op == IR_PUSH_INT || op == IR_PUSH_STR || op == IR_PUSH_FUNC || op == IR_LOCAL_ADDR
+        || op == IR_GLOBAL_ADDR || op == IR_LOAD || (op >= IR_ADD && op <= IR_U2F) || op == IR_FSQRT;
+}
+
+// the start of the pure expression whose value instruction e pushes, or -1
+static int expr_start(ir_func_t * fn, int e)
+{
+    for (int k = e, need = 1; k >= 0 && is_pure(fn->code[k].op); k--)
+    {
+        int pops, pushes;
+        stack_effect(fn->code[k], &pops, &pushes);
+        need += pops - pushes;
+        if (need == 0) return k;
+    }
+    return -1;
+}
+
+// could instruction k crash if it ran early? a division by a variable, a load through a pointer
+static bool op_faults(ir_func_t * fn, int k)
+{
+    ir_op_t op = fn->code[k].op;
+    ir_ins_t & prev = fn->code[k > 0 ? k - 1 : 0];
+    if (op == IR_DIV || op == IR_MOD || op == IR_UDIV || op == IR_UMOD)
+        return !(prev.op == IR_PUSH_INT && prev.a != 0 && prev.a != -1);
+    return op == IR_LOAD && prev.op != IR_GLOBAL_ADDR && prev.op != IR_LOCAL_ADDR;
+}
+
+// does [s, e] read memory? could it crash? is keeping it worth a temporary?
+// with w a write (writes_at): does that write change it?
+static bool expr_facts(reuse_t & r, int s, int e, bool * mem, bool * faults, int w = -1)
+{
+    ir_ins_t * c = r.fn->code.items;
+    bool worth = *mem = *faults = false, changed = false;
+    for (int k = s; k <= e; k++)
+    {
+        ir_op_t op = c[k].op; // (a load or division is never first: its operand comes before it)
+        *faults |= op_faults(r.fn, k);
+        if (op == IR_DIV || op == IR_MOD || op == IR_UDIV || op == IR_UMOD || op == IR_FDIV || op == IR_FSQRT) worth = true;
+        if (op != IR_LOAD) continue;
+        int id = c[k - 1].op == IR_LOCAL_ADDR ? local_id(r.fn, c[k - 1].a) : -1;
+        if (id >= 0 && !r.escapes[id]) { changed |= id == w; continue; } // in effect a register
+        *mem = worth = true;
+    }
+    if (w != -1) return changed || (w == -2 && *mem);
+    return worth;
+}
+
+static bool same_code(ir_func_t * fn, int a, int b, int len)
+{
+    for (int k = 0; k < len; k++)
+    {
+        ir_ins_t & x = fn->code[a + k], & y = fn->code[b + k];
+        if (x.op != y.op || x.a != y.a || x.b != y.b) return false;
+    }
+    return true;
+}
+
+// [s, e] goes to a new temporary: kept in place (hoist < 0: the first
+// occurrence stores it as it passes) or computed before instruction `hoist`;
+// every occurrence starting at starts[] (ascending) loads it instead
+static void reuse_rewrite(ir_func_t * fn, int s, int e, list_t<int> & starts, int hoist)
+{
+    ir_op_t last = fn->code[e].op;
+    bool fl = (last >= IR_FADD && last <= IR_FNEG) || last == IR_I2F || last == IR_U2F || last == IR_FSQRT
+           || (last == IR_LOAD && fn->code[e].b);
+    fn->frame_size += 8;
+    ir_slot_t slot = { -fn->frame_size, 8, fl ? 1ull : 0 };
+    push(fn->slots, slot);
+    ir_ins_t addr = { IR_LOCAL_ADDR, slot.offset, 0 }, store = { IR_STORE, 8, 0 };
+    ir_ins_t load = { IR_LOAD, 8, fl }, drop = { IR_POP, 0, 0 };
+    list_t<ir_ins_t> out = {};
+    for (int i = 0, next = 0; i < fn->code.count; i++)
+    {
+        if (i == hoist)
+        {
+            for (int k = s; k <= e; k++) push(out, fn->code[k]);
+            push(out, addr); push(out, store); push(out, drop);
+        }
+        if (next < starts.count && i == starts[next])
+        {
+            push(out, addr); push(out, load);
+            i += e - s;
+            next++;
+            continue;
+        }
+        push(out, fn->code[i]);
+        if (hoist < 0 && i == e) { push(out, addr); push(out, store); }
+    }
+    free(fn->code.items);
+    fn->code = out;
+}
+
+// one common subexpression: a later copy in the same block, nothing changed in between
+static bool cse_one(reuse_t & r)
+{
+    ir_func_t * fn = r.fn;
+    int n = fn->code.count;
+    list_t<int> starts = {};
+    for (int e = 0; e < n; e++)
+    {
+        int s = expr_start(fn, e);
+        bool mem, faults;
+        if (s < 0 || s == e || !expr_facts(r, s, e, &mem, &faults)) continue;
+        int len = e - s + 1;
+        starts.count = 0;
+        for (int k = e + 1; k + len <= n; k++)
+        {
+            ir_op_t op = fn->code[k].op;
+            if (op == IR_LABEL || op == IR_JMP || op == IR_RET || op == IR_RET_VOID || op == IR_JTABLE) break;
+            if (expr_facts(r, s, e, &mem, &faults, writes_at(r, k))) break;
+            if (same_code(fn, s, k, len)) { push(starts, k); k += len - 1; }
+        }
+        if (!starts.count) continue;
+        reuse_rewrite(fn, s, e, starts, -1);
+        free(starts.items);
+        return true;
+    }
+    free(starts.items);
+    return false;
+}
+
+// the base a load at k reads through: [*bs, *be], the load at base + a small field offset
+static bool load_base(ir_func_t * fn, int k, int * bs, int * be)
+{
+    int e = k - 1;
+    if (e >= 2 && fn->code[e].op == IR_ADD && fn->code[e - 1].op == IR_PUSH_INT
+        && fn->code[e - 1].a >= 0 && fn->code[e - 1].a < 4096) e -= 2;
+    *be = e;
+    *bs = e >= 0 ? expr_start(fn, e) : -1;
+    return *bs >= 0;
+}
+
+// may the load at k (a loop's, entered at `entry`) run before the loop? yes
+// when its base was loaded through on the way in - in the straight code just
+// before the loop, or at the start of the condition - so it isn't null
+static bool load_proven(reuse_t & r, int k, int lo, int entry, int always_end)
+{
+    ir_func_t * fn = r.fn;
+    int bs, be, s2, e2;
+    if (!load_base(fn, k, &bs, &be)) return false;
+    bool mem, f;
+    for (int j = lo - 2; j >= 0; j--)
+    {
+        ir_op_t op = fn->code[j].op;
+        if (is_label_ref(op) || op == IR_RET || op == IR_RET_VOID || op == IR_JTABLE) break;
+        if (expr_facts(r, bs, be, &mem, &f, writes_at(r, j))) break; // the base changed: older loads prove nothing
+        if (op == IR_LOAD && load_base(fn, j, &s2, &e2) && e2 - s2 == be - bs && same_code(fn, bs, s2, be - bs + 1))
+            return true;
+    }
+    for (int j = entry + 1; j < always_end; j++)
+        if (fn->code[j].op == IR_LOAD && load_base(fn, j, &s2, &e2) && e2 - s2 == be - bs
+            && same_code(fn, bs, s2, be - bs + 1)) return true;
+    return false;
+}
+
+// one loop invariant. loops are rotated (`jmp cond; body: ...; cond: ...;
+// jnz body`): the jump into the condition is the only way in, and the code
+// right before it runs once per entry to the loop.
+static bool hoist_one(reuse_t & r)
+{
+    ir_func_t * fn = r.fn;
+    int n = fn->code.count;
+    int * pos = (int *)malloc(((size_t)fn->label_count + 1) * sizeof(int));
+    for (int i = 0; i < n; i++) if (fn->code[i].op == IR_LABEL) pos[fn->code[i].a] = i;
+    bool * written = (bool *)malloc((size_t)fn->slots.count + fn->arg_words + 1);
+    list_t<int> starts = {};
+    bool done = false;
+    for (int hi = 0; hi < n && !done; hi++)
+    {
+        ir_ins_t & back = fn->code[hi];
+        if (back.op != IR_JMP && back.op != IR_JZ && back.op != IR_JNZ) continue;
+        int lo = pos[back.a];
+        if (lo >= hi || lo < 1 || fn->code[lo - 1].op != IR_JMP) continue;
+        int entry = pos[fn->code[lo - 1].a];
+        if (entry <= lo || entry > hi) continue;
+        bool single = true; // nothing else jumps into the loop
+        for (int k = 0; k < n && single; k++)
+            if ((k < lo - 1 || k > hi) && fn->code[k].op != IR_LABEL && is_label_ref(fn->code[k].op)
+                && pos[fn->code[k].a] >= lo && pos[fn->code[k].a] <= hi) single = false;
+        if (!single) continue;
+        bool memw = false;
+        memset(written, 0, (size_t)fn->slots.count + fn->arg_words + 1);
+        for (int k = lo; k <= hi; k++)
+        {
+            int w = writes_at(r, k);
+            if (w == -2) memw = true;
+            else if (w >= 0) written[w] = true;
+        }
+        int always_end = entry + 1; // the condition's start: runs on every entry
+        while (always_end < hi && is_pure(fn->code[always_end].op)) always_end++;
+        for (int e = hi; e >= lo && !done; e--) // the largest expressions first
+        {
+            int s = expr_start(fn, e);
+            bool mem, faults;
+            if (s < lo || s == e || !expr_facts(r, s, e, &mem, &faults)) continue;
+            if (mem && memw) continue;
+            bool invariant = true;
+            bool early = s > entry && e < always_end; // runs on every entry anyway
+            for (int k = s; k <= e && faults && !early && invariant; k++)
+                if (op_faults(fn, k)) invariant = fn->code[k].op == IR_LOAD && load_proven(r, k, lo, entry, always_end);
+            for (int k = s + 1; k <= e && invariant; k++)
+                if (fn->code[k].op == IR_LOAD && fn->code[k - 1].op == IR_LOCAL_ADDR)
+                {
+                    int id = local_id(fn, fn->code[k - 1].a);
+                    if (id >= 0 && written[id]) invariant = false;
+                }
+            if (!invariant) continue;
+            int len = e - s + 1;
+            starts.count = 0;
+            for (int k = lo; k + len <= hi + 1; k++)
+                if (same_code(fn, s, k, len)) { push(starts, k); k += len - 1; }
+            reuse_rewrite(fn, s, e, starts, lo - 1);
+            done = true;
+        }
+    }
+    free(pos); free(written); free(starts.items);
+    return done;
+}
+
+static void reuse_values(ir_func_t * fn)
+{
+    for (int round = 0; round < 64; round++)
+    {
+        reuse_t r = { fn, (bool *)calloc((size_t)fn->slots.count + fn->arg_words + 1, sizeof(bool)) };
+        for (int i = 0; i + 1 < fn->code.count; i++)
+        {
+            ir_op_t next = fn->code[i + 1].op;
+            int id = fn->code[i].op == IR_LOCAL_ADDR ? local_id(fn, fn->code[i].a) : -1;
+            if (id >= 0 && next != IR_LOAD && next != IR_STORE && next != IR_ZERO) r.escapes[id] = true;
+        }
+        bool did = cse_one(r) || hoist_one(r);
+        free(r.escapes);
+        if (!did) break;
+    }
+}
+
 static void optimize_program(ir_t * ir)
 {
     for (int i = 0; i < ir->funcs.count; i++)
@@ -656,6 +935,7 @@ static void optimize_program(ir_t * ir)
             if (fn->code.count == before) break;
         }
         drop_dead_zeroing(ir, fn);
+        reuse_values(fn);
         if (drop_dead_stores(fn)) cleanup_function(ir, fn);
         compact_frame(fn);
     }

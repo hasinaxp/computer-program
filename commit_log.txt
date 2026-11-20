@@ -1,0 +1,21 @@
+optimizer: magic division, jump tables, dead stores, sret in place, tail calls,
+common subexpressions, loop invariant hoisting
+
+- codegen: division / remainder by a constant -> multiply by a magic reciprocal
+  + shifts (signed and unsigned, exact); no div/idiv for constant divisors
+- switch: dense constant integer cases (>= 4, >= 1/3 of the range, <= 4096)
+  compile to one bounds check + a jump table (new IR ops JTABLE / CASE, in
+  both backends, inliner, cleanup, folding, label analysis)
+- optimizer: dead stores (slots only ever written lose their writes); unused
+  slots dropped and the IR frame size recomputed (--emit-ir is honest)
+- struct results built in place: `T x = f()`, `let v = a + b` (operator),
+  `return f()` pass the real destination as the hidden sret pointer, no copy
+- codegen: tail calls - `return f(...)` to a register-argument function
+  becomes epilogue + jmp (not when a local's address escapes; not in -O0)
+- optimizer: reuse - a repeated load through a pointer / of a global, or a
+  division, is kept in a temporary (same block, nothing written in between);
+  a loop invariant one is computed before the loop (pointer loads only when
+  the base was dereferenced on the way in, so nothing new can crash)
+- the general x86 encoder moved from codegen_opt.hpp to compile_linux.hpp
+- tests: const_div, switch_table, sret_into, tail_calls, reuse
+- docs: manual (IR table, switch, sret, optimizer + codegen sections), README

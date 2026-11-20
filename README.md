@@ -482,7 +482,7 @@ src/
     ir.hpp               statements, functions and the program -> a tiny stack-machine ir
     inline.hpp           optimizer: inlining of small functions (ir -> ir)
     optimize.hpp         optimizer: constant folding, cleanup, forwarding, copy propagation,
-                         dead stores (ir -> ir)
+                         reuse (cse + loop invariants), dead stores (ir -> ir)
     ir_util.hpp          ir facts + constant evaluation shared by the optimizer and codegen
     x64.hpp              named x86-64 encoding bytes (registers, opcodes, ModRM)
     codegen_opt.hpp      optimizing code generator: registers, folding, scalar replacement,

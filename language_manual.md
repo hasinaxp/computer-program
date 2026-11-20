@@ -1987,6 +1987,19 @@ grows linearly with the size of an expression.
      life ends at its last read, including reads through the copy's result.
    - `dead zeroing`: a zeroing that is fully overwritten before any read is
      removed.
+   - `reuse`: a pure expression (constants, addresses, loads, arithmetic)
+     that reads memory through a pointer or a global, or divides, is
+     computed once when it repeats: again later in the same block with no
+     store through a pointer or call in between (common subexpression), or
+     inside a loop that can't change it (hoisted before the loop). A hoisted
+     expression must not crash where the loop wouldn't have run: a pointer
+     load is hoisted only when its base was dereferenced on the way in (the
+     start of the condition, or the code just before the loop).
+
+     ```c
+     for (int i = 0; i < v->len; i++)   // v->len and v->data: loaded once, before the loop
+         s += v->data[i]
+     ```
    - `dead stores`: a slot that is only ever written (stored to, zeroed,
      copied into) and never read or addressed otherwise loses its writes.
      The values are still computed, for their side effects. Inlining leaves
