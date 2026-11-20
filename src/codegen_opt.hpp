@@ -1506,6 +1506,7 @@ static void gen_ins_opt(opt_t & o, int i)
             v.sym    = ins.op == IR_PUSH_STR ? fixup_t::DATA_ABS64
                      : ins.op == IR_PUSH_FUNC ? fixup_t::FUNC_ABS64 : fixup_t::BSS_ABS64;
             v.target = ins.a;
+            if (ins.op == IR_PUSH_FUNC) v.val = -8; // a function value: the record before its code
             vpush(o, v);
             break;
         }
@@ -1821,11 +1822,10 @@ static void gen_ins_opt(opt_t & o, int i)
             }
             else
             {
-                vval_t f = vpop(o);
+                vval_t f = vpop(o); // a record: [code, ...], passed in r11
                 spill_all(o);
-                int r = is_plain(f) ? f.base : R11;
-                if (r == R11) move_to(o, f, R11);
-                e_rr(cg, OP_GRP5, false, EXT_CALL, r);
+                move_to(o, f, R11);
+                e_rm(cg, OP_GRP5, false, EXT_CALL, M(R11, 0));
             }
             if (ins.b) o_alu_ri(cg, EXT_ADD, RSP, (int32_t)(ins.b * 8));
             o.stack.count -= (int)ins.b;

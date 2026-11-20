@@ -318,6 +318,54 @@ level_t l = high                  // just an int
 int n = l + 1                     // 2
 ```
 
+### Tagged unions
+
+An `enum` whose members carry values is a **tagged union**: an 8 byte tag
+(the member's index) followed by the largest member's values. Members are
+built by name, read with `match`, and `?` passes failures up.
+
+```c
+enum shape { circle(float r), rect(float w, float h), empty }
+template<T> enum result { ok(T value), err(char * msg) }   // unions may be templates
+
+shape s = circle(2.0)                 // a member with values: called like a function
+shape e = empty                       // one without: just its name
+area(shape s) => match (s)
+{
+    circle(r)  => 3.14 * r * r        // r, w, h: references into s
+    rect(w, h) => w * h
+    else       => 0.0                 // or list every member
+}
+
+result<int> parse(char * s)
+{
+    if (!s[0]) return err("empty")    // result<int> comes from the function's type
+    return ok(parse_int(s))
+}
+result<int> sum2(char * a, char * b)
+{
+    int x = parse(a)?                 // ok: its value; err: returned as is
+    return ok(x + parse(b)?)
+}
+```
+
+- Member names are global: one can't be reused by another union, a function
+  or an enum constant.
+- A template union's arguments come from the member's values, or from where
+  the value goes (a declared variable, an assignment, a `return`). When
+  neither says, `err("x")` is an error: give the variable a type.
+- **`match (u) { ... }`**: one arm per member (`name(a, b) => ...`, `_` skips a
+  value; `a, b => ...` covers several members without values), or `else =>`.
+  A missing member is a compile error. When every arm is an expression the
+  match is a value of their common type; an arm with a `{ block }` makes it a
+  statement. Arms bind references: assigning to them changes the subject.
+  From 4 members up it dispatches through a jump table.
+- **`u?`**: `u`'s first member is the success: `u?` is its (single) value.
+  Any other member returns from the current function at once (running its
+  defers), as the member with the same name and values of the function's own
+  result type, so `result<int>`'s `err` passes up through a function
+  returning `result<float>`.
+
 ## 5. Conversions
 
 ### 5.1 Implicit conversions
@@ -951,6 +999,19 @@ defer print(x)          // means this x, wherever the defer runs
 ### 8.1 Declarations
 
 - `R name(T a, U b = default) { ... }` or `R name(T a) => expr`.
+- **The result type may be left out**: `name(T a) => expr` or `name(T a) { ... }`.
+  It is the type of the first `return` (void without one). A function that
+  calls itself, directly or through others, needs its result type written.
+
+  ```c
+  square(int x) => x * x                  // int
+  mid(pt_t a, pt_t b) => pt_t{(a.x + b.x) / 2, (a.y + b.y) / 2}
+  label(int n) { if (n < 0) return "negative"; return "fine" }   // char *
+  ```
+- **`T{...}` is a value of struct type T** anywhere an expression goes
+  (`let p = pt_t{1, 2}`, `f(pt_t{.x = 3})`), and a bare `{...}` works wherever
+  the type is already known: a struct parameter (`dot({1, 2}, {3, 4})`) and
+  `return {a, b}` in a function returning a struct.
 - `R1, R2 name(...)` returns a tuple `(R1, R2)`.
 - Default values must be trailing. They are evaluated **at each call site,
   in the caller**, every time the call runs. A reference parameter cannot have
@@ -1106,8 +1167,21 @@ v.push(2.5)                  // T = float, unified through vec_t<T>
 - A bare non-template function name used as a value is its code address, of
   type `fn(params) -> R`. If the function is overloaded, the first
   declaration with that name is used.
-- `(T a, U b) => expr` and `(T a) { ... }` are lambdas. They are hoisted to
-  top-level functions named `__lambda_N` and **capture nothing**.
+- `(T a, U b) => expr` and `(T a) => { ... }` are lambdas. They are hoisted to
+  top-level functions named `__lambda_N`.
+- **A lambda captures the enclosing function's locals by reference**: it reads
+  and writes them in place. Such a lambda lives in the function's frame, so it
+  can't outlive it: returning it, storing it somewhere longer lived, or
+  passing it to a parameter that keeps it is a compile error (the same checks
+  as scoped heap blocks, 9.5). A thread can't run one.
+
+  ```c
+  int total = 0
+  each(xs, 5, (int v) => total += v)     // total changes in place
+  let add_base = (int x) => x + base     // fine as a local; returning it is an error
+  ```
+- A function value with a result fits a `fn(...) -> void` parameter: the
+  result is ignored.
 - A lambda's return type is inferred from its first `return`. Lambdas cannot
   return structs.
 - Calling through a function value uses the same internal calling convention
@@ -1538,6 +1612,47 @@ String literals stay `char*` for C compatibility. std's read-only string
 functions (`print`, `len`, `str_eq`, `concat`, `to_str`, `format`, ...) take
 `const char*`, so both kinds of string work everywhere.
 
+### 9.7 `_on_destroy`: values that clean up after themselves
+
+Declare `void _on_destroy(T & x)` and every `T` value is destroyed exactly once,
+when its owner goes away. Types without one (and without a field that has
+one) are untouched: no flags, no calls, no cost.
+
+- **Locals and by-value parameters** are destroyed at every exit from their
+  scope (end of block, `return`, `break`, `continue`), last declared first.
+- **A struct with such fields** destroys them (last field first) after its own
+  `_on_destroy`, if it has one. Arrays destroy their elements. A zero value
+  (a field left out of an initializer, a declaration without one) is
+  destroyed too, so `_on_destroy` should accept zeros.
+- **Copying out of a local moves it**: `let b = a`, `b = a`, `take(a)` (a
+  by-value parameter), `return a`. The local's hidden alive flag drops and it
+  is not destroyed again. Using it afterwards is an error until it is
+  assigned again. A move inside a loop of a local declared outside it is an
+  error (it would be gone the next time round).
+- **Assignment** destroys the old value first.
+- **Temporaries**: a call result discarded as a statement is destroyed at
+  once. Taking a temporary's address (`make().x`, passing it to a `T&`) is an
+  error: store it in a variable first.
+- **Fields, elements, references and globals can't give their value away**:
+  moving out of them is an error; pass them by reference (`T&`).
+- Globals are never destroyed. A tagged union can't hold such a value yet.
+
+```c
+struct file_t { int fd }
+void _on_destroy(file_t & f) { if (f.fd > 0) close(f.fd) }
+
+file_t open_log() => file_t{open("log.txt", 1)}
+void archive(file_t f) { ... }     // by value: archive destroys it
+
+void run()
+{
+    file_t a = open_log()
+    file_t b = open_log()
+    archive(a)                      // moved: run won't close it again
+    if (bad) return                 // b is closed here ...
+}                                   // ... or here
+```
+
 ## 10. Program startup and exit
 
 The entry point is the compiler-generated `_start` (Linux):
@@ -1686,8 +1801,13 @@ restore xmm; lea rsp, [rbp - 8*pushed]; pop ...; pop rbp; ret   (or leave; ret)
 
 ### 11.3 Function values
 
-A function value is the absolute address of the function's first byte. An
-indirect call uses exactly the convention in 11.1.
+A function value points at a **record** whose first word is the code address.
+A plain function's record is the 8 bytes right before its code (written by the
+backend); a capturing lambda's record is `[code, &capture0, &capture1, ...]`
+in the frame that made it. An indirect call loads the code from the record,
+passes the record in `r11`, and otherwise uses exactly the convention in 11.1.
+A lambda with captures saves `r11` first thing (`PUSH_RT 3`). `__clone` and
+`__ccall` take the code address out of a function value themselves.
 
 ### 11.4 Function table (for stack traces)
 
@@ -1764,7 +1884,7 @@ Notation: `[a, b]` means `b` is on top of the stack.
 | `NOP` | a | – | nothing. `code[0]` is always a NOP whose `a` = frame size; codegen reads `fn->frame_size` instead. |
 | `PUSH_INT` | a = imm64 | → v | also floats (raw bits) |
 | `PUSH_STR` | a = data offset | → addr | absolute address of a string in the data segment |
-| `PUSH_FUNC` | a = function index | → addr | code address |
+| `PUSH_FUNC` | a = function index | → addr | the function's record (its code address - 8, see 11.3) |
 | `LOCAL_ADDR` | a = rbp offset | → rbp+a | params > 0, locals < 0 |
 | `GLOBAL_ADDR` | a = bss offset | → addr | |
 | `LOAD` | a = 1 or 8, b = 1: float | addr → v | size 1 zero-extends. `b` is only a hint (load into an xmm register) |
@@ -1794,14 +1914,14 @@ Notation: `[a, b]` means `b` is on top of the stack.
 | `JTABLE` | a = n | k → | jumps to the label of the k-th of the `n` `CASE` entries right after it (0 ≤ k < n: the frontend checks first); the path ends here |
 | `CASE` | a = label | – | a jump table entry: data, not an instruction; a table and its entries are kept or removed together |
 | `CALL` | a = func index, b = arg words | [args...] → rax | callee follows 11.1; the caller removes `b` words |
-| `CALL_PTR` | b = arg words | [args..., fn] → rax | |
+| `CALL_PTR` | b = arg words | [args..., fn] → rax | `fn` is a record: calls its first word, with the record in `r11` |
 | `RET` | | v → | `rax = v`; epilogue |
 | `RET_VOID` | | – | `rax = 0`; epilogue |
 | `SYSCALL` | a = count incl. number | [n, a1..] → result | Linux register order: rax, rdi, rsi, rdx, r10, r8, r9 |
 | `CLONE` | | [flags, stack, ctid, fn, arg] → tid | see 11.5 |
 | `XCHG` | | [addr, v] → old | locked 64-bit swap |
 | `CALL_ABI` | a = arg count | [args..., fn] → rax | System V: rdi, rsi, rdx, rcx, r8, r9; 16-byte aligned |
-| `PUSH_RT` | a = 0/1/2 | → addr or 0 | function table / crash trampoline / sigreturn trampoline |
+| `PUSH_RT` | a = 0/1/2/3 | → addr or 0 | function table / crash trampoline / sigreturn trampoline / this closure's record (`r11` on entry: only as a lambda's first instruction) |
 | `INLINE_BEGIN` / `INLINE_END` | a = function index | – | brackets an inlined body (only after inlining). No code. The backend records the range for 11.4 |
 | `FSQRT` | | f → sqrt(f) | `sqrtsd`: correctly rounded; NaN below zero |
 | `MEMCOPY` | | [dst, src, n] → dst | copy `n` bytes front to back (`rep movsb`); partial overlap as in 6.7 |

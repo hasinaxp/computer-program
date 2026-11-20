@@ -1,13 +1,22 @@
-optimizer: flow-sensitive constant propagation, compile-time evaluation
+language: tagged unions + match + ?, closures, inferred result types, T{...}, _on_destroy
 
-- propagate: what each non-escaping local holds, followed along every path
-  (merges / loops -> unknown); branches on known values follow only the side
-  that runs; reads of a local constant on every path become the constant
-- evaluate: calls with all-constant arguments run at compile time in an IR
-  interpreter (frame-only memory, tagged addresses; globals, strings,
-  syscalls, call_ptr give up; 2M steps per call, 50M per program, memoized)
-- both join fold / forward in the optimizer's fixpoint loop
-- cleanup: a value computed only to be popped drops its operands instead
-  (pure, non-trapping ops and loads of locals / globals)
-- tests: const_eval
-- docs: manual optimizer section, optimize.hpp header, README
+- tagged unions: `enum shape { circle(float r), rect(float w, float h), empty }`
+  (also templates: `template<T> enum result { ok(T v), err(char * m) }`); members
+  built by name, template args from the values or the destination type
+- match (expression or statement): arms bind references, exhaustiveness checked,
+  jump table from 4 members; `x?` unwraps the first member or returns the
+  same-named member of the function's result type (defers run)
+- closures: lambdas capture enclosing locals by reference; function values are
+  records [code, captures...] (plain functions: 8 bytes before their code),
+  CALL_PTR passes the record in r11 (PUSH_RT 3 reads it); capturing lambdas
+  can't escape (ownership checks); fn(...) -> T fits fn(...) -> void
+- inferred result types: `square(int x) => x * x` / block bodies (scratch
+  generation; self-recursion needs a written type)
+- `T{...}` values anywhere; `{...}` as a struct argument and in `return {...}`
+- _on_destroy(T&): locals / by-value params destroyed at every scope exit,
+  structs destroy fields, arrays elements; copies out of locals move (alive
+  flags); errors for moving out of fields/refs/globals, moves in loops, use
+  after move, temporaries used in place; zero cost for other types
+- codegen: function entries 16 byte aligned (the record sits in the padding)
+- tests: less_types, closures, unions, destroy
+- docs: manual (8.1, 8.5, 11.3, IR table, tagged unions, 9.7), README

@@ -1,0 +1,35 @@
+scope:
+  destroy 2
+  destroy 1
+move:
+  took 3
+  destroy 3
+return:
+  destroy 10
+  destroy 11
+  destroy 10
+1 11
+assign:
+  destroy 5
+7
+  destroy 7
+  destroy 6
+discarded:
+  destroy 8
+fields:
+4
+  destroy 21
+  destroy 20
+loop:
+  destroy 30
+  destroy 31
+  destroy 32
+conditional:
+  took 40
+  destroy 40
+  destroy 41
+array:
+  destroy 52
+  destroy 51
+  destroy 50
+end

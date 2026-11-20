@@ -365,10 +365,11 @@ static void gen_ins(codegen_t & cg, ir_func_t * fn, ir_ins_t & ins,
             x_push_rax(cg);
             break;
 
-        case IR_PUSH_FUNC:
+        case IR_PUSH_FUNC: // a function value: its record, the 8 bytes before its code
             B(REX_W, OP_MOV_IMM + RAX);
             add_fixup(cg, fixup_t::FUNC_ABS64, ins.a);
             b8(cg, 0);
+            B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_SUB, RAX), 8); // sub rax, 8
             x_push_rax(cg);
             break;
 
@@ -511,9 +512,10 @@ static void gen_ins(codegen_t & cg, ir_func_t * fn, ir_ins_t & ins,
             x_push_rax(cg);
             break;
 
-        case IR_CALL_PTR:
+        case IR_CALL_PTR: // through a record: its first word is the code; the record goes in r11
             x_pop_rax(cg);
-            B(OP_GRP5, MODRM_RR(EXT_CALL, RAX)); // call rax
+            B(REX_W | REX_B, OP_MOV_STORE, MODRM_RR(RAX, R11)); // mov r11, rax
+            B(OP_GRP5, MODRM(MOD_IND, EXT_CALL, RAX));          // call [rax]
             if (ins.b) x_add_rsp(cg, (int32_t)(ins.b * 8));
             x_push_rax(cg);
             break;
@@ -533,6 +535,7 @@ static void gen_ins(codegen_t & cg, ir_func_t * fn, ir_ins_t & ins,
 
         case IR_PUSH_RT: // runtime anchor address, or 0 when this target lacks it
         {
+            if (ins.a == 3) { x_push(cg, R11); break; } // a closure's record (r11 on entry)
             bool have = !cg.windows && (ins.a == 0 || cg.ir->crash_index >= 0);
             if (!have)
             {
@@ -606,6 +609,11 @@ static void gen_func_code_opt(codegen_t & cg, int index);
 
 static void gen_func_code(codegen_t & cg, int index)
 {
+    // the function's record, right before its code: what its function values
+    // point at (padded so the code starts 16 byte aligned)
+    while ((cg.code.count + 8) % 16) b1(cg, 0xCC);
+    add_fixup(cg, fixup_t::FUNC_ABS64, index);
+    b8(cg, 0);
     if (g_optimize) { gen_func_code_opt(cg, index); return; }
     ir_func_t * fn = cg.ir->funcs[index];
     cg.func_offsets[index] = cg.code.count;

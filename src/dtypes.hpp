@@ -87,6 +87,13 @@ struct field_info_t
     int          offset;
 };
 
+// one variant of a tagged union: its fields sit after the 8 byte tag
+struct variant_info_t
+{
+    const char *         name;
+    list_t<field_info_t> fields;
+};
+
 struct struct_info_t
 {
     const char *         name;   // possibly mangled: "vec_t<int>"
@@ -101,6 +108,12 @@ struct struct_info_t
     list_t<type_t*>      templ_args;
 
     int                  bytes_n; // > 0: the primitive bytes<N> (no fields, N bytes)
+
+    bool                   is_union; // a tagged union: `enum shape { circle(float r), ... }`
+    list_t<variant_info_t> variants; // (tag = index; no fields of its own)
+
+    char                   drop;     // 0 unknown, 1 nothing to destroy, 2 needs destroying (_on_destroy)
+    void *                 dtor;     // its own _on_destroy (a func_inst_t), or null
 };
 
 // ----------------------------------------------------------------------------
@@ -180,6 +193,10 @@ enum ast_kind_t
     AST_TYPE_CONST,  // const T   children: [inner]
     AST_TYPE_BYTES,  // bytes<N>  int_val = N, or name = a named constant
     AST_TYPEDEF,     // typedef T name   name; children: [type_node]
+    AST_MATCH,       // children: [subject, AST_ARM*]
+    AST_DESTROY,     // name: a local whose value is destroyed here, if still alive (a queued defer)
+    AST_ARM,         // children: [body (expression or block), patterns: AST_IDENT* (name "_": else;
+                     //            template_params: the bound names; op "()": written with parens)]
 };
 
 struct ast_node_t

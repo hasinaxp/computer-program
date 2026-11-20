@@ -526,6 +526,48 @@ static ast_node_t * parse_primary(parser_t & p)
                 expect_punct(p, "]");
                 return n;
             }
+            if (match_kw(p, "match")) // match (s) { circle(r) => 3.14 * r * r, rect(w, h) => w * h }
+            {
+                ast_node_t * m = make_node(AST_MATCH, pos);
+                expect_punct(p, "(");
+                p.paren_depth++;
+                add_child(m, parse_expr(p));
+                p.paren_depth--;
+                expect_punct(p, ")");
+                expect_punct(p, "{");
+                int depth = p.paren_depth;
+                p.paren_depth = 0; // a newline ends an arm
+                while (!is_punct(p, "}"))
+                {
+                    ast_node_t * arm = make_node(AST_ARM, cur(p).pos);
+                    list_t<ast_node_t*> pats = {};
+                    do
+                    {
+                        ast_node_t * pat = make_node(AST_IDENT, cur(p).pos);
+                        pat->name = match_kw(p, "else") ? "_" : expect_ident(p);
+                        if (match_punct(p, "("))
+                        {
+                            pat->op = "()";
+                            while (!is_punct(p, ")"))
+                            {
+                                push(pat->template_params, expect_ident(p));
+                                if (!is_punct(p, ")")) expect_punct(p, ",");
+                            }
+                            expect_punct(p, ")");
+                        }
+                        push(pats, pat);
+                    } while (match_punct(p, ","));
+                    expect_punct(p, "=>");
+                    add_child(arm, is_punct(p, "{") ? parse_block(p) : parse_assign_expr(p));
+                    for (int i = 0; i < pats.count; i++) add_child(arm, pats[i]);
+                    free(pats.items);
+                    add_child(m, arm);
+                    match_punct(p, ",");
+                }
+                p.paren_depth = depth;
+                expect_punct(p, "}");
+                return m;
+            }
             if (match_kw(p, "sizeof"))
             {
                 expect_punct(p, "(");
@@ -555,6 +597,14 @@ static ast_node_t * parse_primary(parser_t & p)
                 return n;
             }
             advance(p);
+            if (is_punct(p, "{") && !cur(p).newline_before) // pt_t{1, 2}: a value of that type
+            {
+                ast_node_t * lit = make_node(AST_CAST, pos);
+                n->kind = AST_TYPE_NAME;
+                add_child(lit, n);
+                add_child(lit, parse_initializer(p));
+                return lit;
+            }
             return n;
         }
         case TOK_PUNCT:
@@ -605,10 +655,10 @@ static ast_node_t * parse_postfix(parser_t & p)
                     ast_node_t * named = make_node(AST_NAMED_ARG, cur(p).pos);
                     named->name = cur(p).text;
                     advance(p); advance(p);
-                    add_child(named, parse_assign_expr(p));
+                    add_child(named, parse_initializer(p));
                     add_child(call, named);
                 }
-                else add_child(call, parse_assign_expr(p));
+                else add_child(call, parse_initializer(p)); // f({1, 2}): a struct parameter's value
                 if (!is_punct(p, ")")) expect_punct(p, ",");
             }
             p.paren_depth--;
@@ -645,6 +695,19 @@ static ast_node_t * parse_postfix(parser_t & p)
             mem->name = expect_ident(p);
             add_child(mem, expr);
             expr = mem;
+        }
+        else if (tok_is_punct(tok, "?") && same_line && [&]() { // x? : the success value, or return the failure
+                     token_t & n = peek(p, 1);
+                     if (n.newline_before || n.kind == TOK_EOF) return true;
+                     static const char * ends[] = { ")", ",", ";", "}", "]", ".", "->", "?" };
+                     for (const char * e : ends) if (tok_is_punct(n, e)) return true;
+                     return false; }())
+        {
+            ast_node_t * t = make_node(AST_POSTOP, tok.pos);
+            t->op = "?";
+            add_child(t, expr);
+            advance(p);
+            expr = t;
         }
         else if ((tok_is_punct(tok, "++") || tok_is_punct(tok, "--")) && same_line)
         {
@@ -1011,7 +1074,7 @@ static ast_node_t * parse_statement(parser_t & p)
         if (!tok_is_punct(next, ";") && !tok_is_punct(next, "}")
             && next.kind != TOK_EOF && !next.newline_before)
         {
-            add_child(n, parse_expr(p));
+            add_child(n, parse_initializer(p)); // return {a, b}: the result's type is known
             while (match_punct(p, ","))         // return x, y   (multiple values)
                 add_child(n, parse_expr(p));
         }
@@ -1056,7 +1119,9 @@ static list_t<const char*> parse_template_params(parser_t & p)
 
 // enum weekday_t { monday, tuesday, saturday = 10, sunday }
 // members become int constants; the enum name becomes an alias for int.
-static ast_node_t * parse_enum_decl(parser_t & p)
+// with values it is a tagged union: enum shape { circle(float r), rect(float w, float h), empty }
+// (an AST_STRUCT, op "union", children: AST_FIELD per variant, children[0] its AST_PARAMS)
+static ast_node_t * parse_enum_decl(parser_t & p, list_t<const char*> template_params)
 {
     ast_node_t * en = make_node(AST_ENUM, cur(p).pos);
     advance(p); // enum
@@ -1064,12 +1129,20 @@ static ast_node_t * parse_enum_decl(parser_t & p)
     expect_punct(p, "{");
     p.paren_depth++;
     int64_t next = 0;
+    bool tagged = template_params.count > 0, valued = false;
     while (!is_punct(p, "}"))
     {
         ast_node_t * member = make_node(AST_FIELD, cur(p).pos);
         member->name = expect_ident(p);
+        tagged |= is_punct(p, "(");
+        ast_node_t * params = is_punct(p, "(") ? parse_params(p) : make_node(AST_PARAMS, member->pos);
+        for (int i = 0; i < params->children.count; i++)
+            if (params->children[i]->children.count > 1 || str_eq(params->children[i]->op, "..."))
+                error_at(params->children[i]->pos, "a variant's values have no defaults (and no '...')");
+        add_child(member, params);
         if (match_punct(p, "="))
         {
+            valued = true;
             bool neg = match_punct(p, "-");
             if (cur(p).kind != TOK_INT)
                 error_at(cur(p).pos, "enum values must be integer literals");
@@ -1083,6 +1156,13 @@ static ast_node_t * parse_enum_decl(parser_t & p)
     p.paren_depth--;
     expect_punct(p, "}");
     match_punct(p, ";");
+    if (tagged)
+    {
+        if (valued) error_at(en->pos, "an enum with values (a tagged union) can't number its members");
+        en->kind = AST_STRUCT;
+        en->op = "union";
+        en->template_params = template_params;
+    }
     return en;
 }
 
@@ -1173,8 +1253,7 @@ static ast_node_t * parse_program(list_t<token_t> & tokens)
 
         if (is_kw(p, "enum"))
         {
-            if (template_params.count) error_at(cur(p).pos, "enums cannot be templates");
-            add_child(program, parse_enum_decl(p));
+            add_child(program, parse_enum_decl(p, template_params));
             continue;
         }
 
@@ -1183,6 +1262,14 @@ static ast_node_t * parse_program(list_t<token_t> & tokens)
         {
             parse_var_decls(p, program);
             end_statement(p);
+            continue;
+        }
+
+        if (cur(p).kind == TOK_IDENT && tok_is_punct(peek(p, 1), "(")) // square(int x) => x * x: inferred result
+        {
+            const char * name = cur(p).text;
+            advance(p);
+            add_child(program, parse_func_decl(p, make_node(AST_NOP, cur(p).pos), name, template_params));
             continue;
         }
 
@@ -1294,7 +1381,7 @@ static const char * ast_kind_name(ast_kind_t kind)
         "init_list", "init_item", "fstring",
         "type_name", "type_ptr", "type_ref", "type_array", "type_fn",
         "type_tuple", "let_tuple", "tuple_lit", "defer", "for_in", "enum",
-        "named_arg", "new_array", "type_const", "type_bytes", "typedef",
+        "named_arg", "new_array", "type_const", "type_bytes", "typedef", "match", "destroy", "arm",
     };
     return names[kind];
 }

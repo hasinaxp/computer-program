@@ -219,6 +219,11 @@ struct func_inst_t // one concrete, compilable function
 
     // variadic: `...args` became pack_count hidden params "args#0", "args#1", ...
     // starting at param pack_first, each typed by its argument at the call
+    // a lambda that uses its enclosing function's locals: what it captures (by
+    // reference, through the record its function value points at)
+    list_t<const char*> cap_names;
+    list_t<type_t*>     cap_types;
+
     const char *      pack_name;
     int               pack_first;
     int               pack_count;
@@ -234,6 +239,7 @@ static bool g_safe_mode = false;
 struct sema_t
 {
     ptrmap_t               escape_state; // AST_PARAM -> 1 analyzing, 2 reads, 3 maybe keeps, 4 keeps
+    list_t<ast_node_t*>    inferring;    // functions whose result type is being inferred
     list_t<ast_node_t*>    func_srcs;    // AST_FUNC decls (incl. templates & operators)
     list_t<ast_node_t*>    struct_srcs;  // AST_STRUCT decls (incl. templates)
     list_t<struct_info_t*> structs;      // resolved / instantiated structs
@@ -255,6 +261,9 @@ struct sema_t
     strmap_t               struct_src_by_name;
     strmap_t               struct_by_name;  // resolved structs by (mangled) name
     strmap_t               enum_by_name;
+    strmap_t               variant_by_name; // tagged union variant name -> its union src ...
+    list_t<ast_node_t*>    variant_src;     // ... in here, with its index in
+    list_t<int>            variant_k;       //     the union, in here
     strmap_t               alias_by_name;   // typedef name -> its AST_TYPEDEF ...
     list_t<ast_node_t*>    aliases;         // ... in here
     ptrmap_t               inst_by_node;    // ast node -> first instance of it ...
@@ -274,6 +283,9 @@ struct local_t
                              // one of those (let p = s), 0: none of these
     scope_t *    freed_in;   // set by a `free(x)` statement, until that block ends
     int          freed_line;
+    int          alive;      // owns a value with _on_destroy: the slot of its alive flag (else 0)
+    int          loops;      // loops around its declaration (it can't be moved in a deeper one)
+    int          moved_line; // its value was moved away there (until assigned again)
 };
 
 struct scope_t
@@ -306,6 +318,7 @@ struct genfn_t // per-function generation state
     int               frame_size;
     type_t *          ret;       // null => inferring (lambda)
     bool              is_lambda;
+    bool              infer_ret;  // the first `return` decides the result type (see infer_return)
     list_t<int>       break_labels;
     list_t<int>       continue_labels;
 
@@ -315,12 +328,15 @@ struct genfn_t // per-function generation state
     list_t<int>         break_defer_base;    // defers alive when the loop began
     list_t<int>         continue_defer_base;
     bool                in_defer;
+    ast_node_t *        expect_node;  // an expression whose type is known from where it goes ...
+    type_t *            expect_type;  // ... (lets `return err("x")` pick result<int>)
 
     // inference cache (infer_type / gen_expr)
     infer_entry_t *     infer;
     int                 infer_cap;
     int                 infer_count;
     int                 scope_version;       // bumped whenever a user visible name is declared
+    int                 inferring;           // > 0: generating only to learn a type
 
     // a struct result built in place (see gen_into): the call node, where, and whether it was
     ast_node_t *        sret_node;
@@ -329,6 +345,9 @@ struct genfn_t // per-function generation state
 };
 
 // ---- small helpers ----------------------------------------------------------
+
+// `node` is going where a value of type t is wanted (see gen_variant)
+static void expect(genfn_t & g, ast_node_t * node, type_t * t) { g.expect_node = node; g.expect_type = t; }
 
 static void emit(genfn_t & g, ir_op_t op, int64_t a = 0, int64_t b = 0)
 {
@@ -575,6 +594,7 @@ static type_t * type_bytes(sema_t & sema, int64_t n, src_pos_t pos)
 }
 
 static bool is_bytes(type_t * t) { return t->kind == TYPE_STRUCT && t->strct->bytes_n > 0; }
+static bool is_union(type_t * t) { return t->kind == TYPE_STRUCT && t->strct->is_union; }
 
 // "<open>A, B<close>": names template instances and tuples
 static const char * type_list_name(const char * open, list_t<type_t*> & ts, const char * close)
@@ -636,6 +656,33 @@ static struct_info_t * instantiate_struct(sema_t & sema, ast_node_t * node,
     {
         binding_t b = { node->template_params[i], args[i] };
         push(bindings, b);
+    }
+
+    if (node->op && str_eq(node->op, "union")) // the 8 byte tag, then each variant's fields (overlapping)
+    {
+        int size = 8, align = 8;
+        for (int v = 0; v < node->children.count; v++)
+        {
+            ast_node_t * params = node->children[v]->children[0];
+            struct_info_t lay = {};
+            for (int i = 0; i < params->children.count; i++)
+            {
+                field_info_t f = { params->children[i]->name, resolve_type(sema, params->children[i]->children[0], bindings), 0 };
+                if (type_size(f.type) == 0) error_at(params->children[i]->pos, "'%s' has incomplete type", f.name);
+                push(lay.fields, f);
+            }
+            if (lay.fields.count) layout_fields(&lay);
+            for (int i = 0; i < lay.fields.count; i++) lay.fields[i].offset += 8;
+            variant_info_t var = { node->children[v]->name, lay.fields };
+            push(info->variants, var);
+            if (lay.fields.count && 8 + lay.size > size) size = 8 + lay.size;
+            if (lay.align > align) align = lay.align;
+        }
+        info->is_union = true;
+        info->size     = (size + align - 1) & ~(align - 1);
+        info->align    = align;
+        info->complete = true;
+        return info;
     }
 
     for (int i = 0; i < node->children.count; i++)
@@ -779,6 +826,7 @@ static type_t * resolve_type(sema_t & sema, ast_node_t * node, list_t<binding_t>
 // ============================================================================
 
 static void gen_function(sema_t & sema, func_inst_t * inst); // fwd
+static type_t * infer_return(sema_t & sema, func_inst_t * inst);
 
 static bool bindings_equal(list_t<binding_t> & a, list_t<binding_t> & b)
 {
@@ -824,7 +872,8 @@ static func_inst_t * get_instance(sema_t & sema, ast_node_t * node, list_t<bindi
     }
     else
     {
-        inst->ret = unconst(resolve_type(sema, node->children[0], bindings)); // a result is a fresh value
+        if (node->children[0]->kind != AST_NOP) // (a result is a fresh value: never const)
+            inst->ret = unconst(resolve_type(sema, node->children[0], bindings));
         list_t<type_t*> ts = {};
         for (int i = 0; i < bindings.count; i++) push(ts, bindings[i].type);
         inst->display = ts.count ? type_list_name(str_format("%s<", node->name), ts, ">") : node->name;
@@ -864,6 +913,15 @@ static func_inst_t * get_instance(sema_t & sema, ast_node_t * node, list_t<bindi
         push(inst->param_names, param->name);
     }
 
+    if (!lambda && !inst->ret) // `square(int x) => x * x`: the result's type comes from the body
+    {
+        for (int i = 0; i < sema.inferring.count; i++)
+            if (sema.inferring[i] == node)
+                error_at(pos, "'%s' calls itself, so its result type can't be inferred: write it", node->name);
+        push(sema.inferring, node);
+        inst->ret = unconst(infer_return(sema, inst));
+        sema.inferring.count--;
+    }
     inst->has_sret = inst->ret && inst->ret->kind == TYPE_STRUCT;
 
     ir_func_t * f = allocate<ir_func_t>(g_arena);
@@ -968,8 +1026,18 @@ static bool unify_type(sema_t & sema, ast_node_t * param_ast, type_t * arg,
 // how expensive is passing `from` where `to` is expected? -1 = impossible.
 // `ufcs_obj` marks the object argument of a `x.f()` / `p->f()` call, which may
 // implicitly move between T* and T&/T.
+// the type of a `{...}` argument: it fits any struct parameter, and becomes one there
+static type_t * init_list_type()
+{
+    static struct_info_t info;
+    static type_t t;
+    if (!t.strct) { info.name = "{...}"; info.complete = true; t.kind = TYPE_STRUCT; t.strct = &info; }
+    return &t;
+}
+
 static int conv_cost(type_t * from, type_t * to, bool lvalue, bool ufcs_obj)
 {
+    if (from == init_list_type()) return to->kind == TYPE_STRUCT ? 1 : -1;
     if (to->kind == TYPE_REF)
     {
         // binding a reference: const may be added (cost 1), never dropped
@@ -1008,6 +1076,12 @@ static int conv_cost(type_t * from, type_t * to, bool lvalue, bool ufcs_obj)
         return 2; // c style laxness
     }
     if (from->kind == TYPE_FUNC && to->kind == TYPE_PTR && to->inner->kind == TYPE_VOID) return 1;
+    if (from->kind == TYPE_FUNC && to->kind == TYPE_FUNC && to->inner->kind == TYPE_VOID // its result is ignored
+        && from->params.count == to->params.count)
+    {
+        for (int i = 0; i < from->params.count; i++) if (!type_equal(from->params[i], to->params[i])) return -1;
+        return 1;
+    }
     return -1;
 }
 
@@ -1067,6 +1141,7 @@ static bool fit_params(sema_t & sema, ast_node_t * fn, int n, int * slot, list_t
             continue;
         }
         type_t * arg = arg_types[a];
+        if (arg == init_list_type()) return false; // nothing to infer a T from
         if (arg->kind == TYPE_REF) arg = arg->inner;
         // ufcs object: `s.push(x)` hands a stack_t<int>* to a `stack_t<T> &`
         // parameter - unify against the pointee.
@@ -1217,7 +1292,7 @@ static int callee_keeps(sema_t & sema, const char * name, int k, const char * pn
         if (t->kind == AST_TYPE_REF) { if (worst < 1) worst = 1; continue; }
         bool generic = (t->kind == AST_TYPE_NAME && name_in(fn->template_params, t->name))
                     || t->kind == AST_NOP; // a ...pack element: any type
-        if (t->kind != AST_TYPE_PTR && !generic) continue; // can't hold a pointer
+        if (t->kind != AST_TYPE_PTR && t->kind != AST_TYPE_FUNC && !generic) continue; // can't hold a pointer
         int c = param_keep_code(sema, fn, pk);
         if (c > worst) worst = c;
     }
@@ -1309,7 +1384,7 @@ static int escape_use(escape_t & e, list_t<ast_node_t*> & path, int at)
                 return 1;
             case AST_CALL:
             {
-                if (idx == 0) return 1;
+                if (idx == 0) return 0;             // calling a function value keeps nothing
                 ast_node_t * callee = p->children[0];
                 if (callee->kind == AST_IDENT && !is_function_value(e, callee->name))
                     return callee_keeps(*e.sema, callee->name, idx - 1, 0);
@@ -1397,6 +1472,9 @@ static ast_node_t * synth_call(const char * name, src_pos_t pos, ast_node_t * a,
 static type_t * gen_expr_now(genfn_t & g, ast_node_t * node);
 static type_t * gen_addr(genfn_t & g, ast_node_t * node);
 static void     gen_stmt(genfn_t & g, ast_node_t * node);
+static void     gen_defers(genfn_t & g, int base);
+static void     gen_discarded(genfn_t & g, ast_node_t * expr);
+static void     note_move(genfn_t & g, ast_node_t * src, type_t * t);
 static void     gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_pos_t pos, addr_t target);
 static bool     has_exact_sb_overload(genfn_t & g, const char * name, type_t * sb,
                                       ast_node_t * v, type_t * extra);
@@ -1463,12 +1541,15 @@ static type_t * infer_type(genfn_t & g, ast_node_t * node)
     // an f-string is always a char *. generating it just for that would cost
     // it a builder slot and fix it as a heap string before the call decides
     if (node->kind == AST_FSTRING) return type_ptr(type_prim(TYPE_CHAR));
+    if (node->kind == AST_INIT_LIST) return init_list_type(); // takes the type it is given
     infer_entry_t * e = infer_slot(g, node, false);
     if (infer_current(g, e)) return e->type;
 
     list_t<ir_ins_t> saved = g.out->code;
     g.out->code = {};
+    g.inferring++;
     type_t * t = gen_expr_now(g, node);
+    g.inferring--;
     list_t<ir_ins_t> frag = g.out->code;
     g.out->code = saved;
 
@@ -1633,12 +1714,15 @@ static void emit_call_arg(genfn_t & g, type_t * pt, ast_node_t * arg, bool ufcs_
         else
             gen_addr(g, arg);
     }
-    else if (pt->kind == TYPE_STRUCT)
+    else if (pt->kind == TYPE_STRUCT) // by value: a fresh copy
     {
-        gen_expr(g, arg); // address of the struct (or T*)
         int tmp = alloc_temp_of(g, pt);
+        addr_t at = { IR_LOCAL_ADDR, tmp, false, 0 };
+        if (arg->kind == AST_INIT_LIST) { gen_init_target(g, pt, arg, arg->pos, at); emit(g, IR_LOCAL_ADDR, tmp); return; }
+        gen_expr(g, arg); // address of the struct (or T*)
         emit(g, IR_LOCAL_ADDR, tmp);
-        emit(g, IR_COPY, type_size(pt)); // by-value: copy into a fresh temp
+        emit(g, IR_COPY, type_size(pt));
+        note_move(g, arg, pt);
     }
     else
     {
@@ -1732,4 +1816,135 @@ static int64_t fold_const(sema_t & sema, ast_node_t * n, bool * ok)
     }
     *ok = false;
     return 0;
+}
+
+// ---- _on_destroy: values that clean up after themselves -------------------------
+//
+// a struct with an `_on_destroy(T&)` - or a field (an array element) that has
+// one - is destroyed when its owner goes away: a local at every exit from its
+// scope, a temporary nobody keeps at the end of its statement. copying it out
+// of a local moves it: the local's hidden alive flag drops, so each value is
+// destroyed exactly once. fields, elements, references and globals can't give
+// theirs away. types without one pay nothing.
+
+// the user's `_on_destroy(T&)` for exactly struct type t, or null
+static func_inst_t * dtor_of(sema_t & sema, type_t * t)
+{
+    struct_info_t * s = t->strct;
+    if (s->drop) return (func_inst_t *)s->dtor;
+    s->drop = 1;
+    if (!strmap_find(sema.func_by_name, "_on_destroy") || s->is_union || s == init_list_type()->strct) return 0;
+    list_t<type_t*> ts = {};
+    list_t<bool> lv = {};
+    push(ts, unconst(t)); push(lv, true);
+    candidate_t cand;
+    src_pos_t pos = {};
+    if (resolve_overload(sema, "_on_destroy", ts, lv, false, pos, false, &cand) && cand.cost == 0)
+    {
+        if (func_params_node(cand.node)->children[0]->children[0]->kind != AST_TYPE_REF)
+            error_at(cand.node->pos, "_on_destroy takes its value by reference: _on_destroy(%s & x)", s->name);
+        s->dtor = get_instance(sema, cand.node, cand.bindings, cand.node->pos);
+    }
+    free(ts.items); free(lv.items);
+    return (func_inst_t *)s->dtor;
+}
+
+static bool needs_drop(sema_t & sema, type_t * t)
+{
+    t = unconst(t);
+    if (t->kind == TYPE_ARRAY) return needs_drop(sema, t->inner);
+    if (t->kind != TYPE_STRUCT) return false;
+    struct_info_t * s = t->strct;
+    if (s->drop == 0)
+    {
+        dtor_of(sema, t);
+        s->drop = s->dtor ? 2 : 1;
+        for (int i = 0; i < s->fields.count && s->drop == 1; i++)
+            if (needs_drop(sema, s->fields[i].type)) s->drop = 2;
+    }
+    return s->drop == 2;
+}
+
+// destroy the value of type t at `at`: its _on_destroy, then its fields, last first
+static void emit_destroy(genfn_t & g, type_t * t, addr_t at)
+{
+    t = unconst(t);
+    if (!needs_drop(*g.sema, t)) return;
+    if (t->kind == TYPE_ARRAY) // each element: a loop over the larger ones
+    {
+        int es = type_size(t->inner), n = t->array_size;
+        if (n <= 8) { for (int i = n - 1; i >= 0; i--) { addr_t e = at; e.offset += (int64_t)i * es; emit_destroy(g, t->inner, e); } return; }
+        int idx = alloc_temp(g, 8), p = alloc_temp(g, 8), l_top = new_label(g), l_end = new_label(g);
+        emit(g, IR_PUSH_INT, n); emit_set_local(g, idx);
+        emit(g, IR_LABEL, l_top);
+        emit_get_local(g, idx); emit(g, IR_PUSH_INT, 0); emit(g, IR_GT); emit(g, IR_JZ, l_end);
+        emit_get_local(g, idx); emit(g, IR_PUSH_INT, 1); emit(g, IR_SUB); emit_set_local(g, idx);
+        emit_addr(g, at); emit_get_local(g, idx); emit(g, IR_PUSH_INT, es); emit(g, IR_MUL); emit(g, IR_ADD);
+        emit_set_local(g, p);
+        emit_destroy(g, t->inner, addr_t{ IR_LOCAL_ADDR, p, true, 0 });
+        emit(g, IR_JMP, l_top);
+        emit(g, IR_LABEL, l_end);
+        return;
+    }
+    if (func_inst_t * d = dtor_of(*g.sema, t))
+    {
+        emit_addr(g, at);
+        emit(g, IR_CALL, d->index, 1);
+        emit(g, IR_POP);
+    }
+    for (int i = t->strct->fields.count - 1; i >= 0; i--)
+    {
+        addr_t f = at;
+        f.offset += t->strct->fields[i].offset;
+        emit_destroy(g, t->strct->fields[i].type, f);
+    }
+}
+
+// local `name` (just declared, holding its value) owns it: an alive flag, and
+// its destruction queued like a defer (run at every exit from the scope)
+static void own_value(genfn_t & g, const char * name, src_pos_t pos)
+{
+    local_t * l = find_local(g, name);
+    type_t * t = l->type->kind == TYPE_REF ? l->type->inner : l->type;
+    if (!needs_drop(*g.sema, t)) return;
+    int flag = alloc_temp(g, 8);
+    l = find_local(g, name);
+    l->alive = flag;
+    l->loops = g.continue_labels.count;
+    emit(g, IR_PUSH_INT, 1);
+    emit_set_local(g, flag);
+    ast_node_t * d = make_node(AST_DESTROY, pos);
+    d->name = name;
+    push(g.defers, d);
+    push(g.defer_scopes, g.scope);
+}
+
+// a fresh value nobody else holds: a call's result, a T{...}, an operator's result
+static bool is_temporary(ast_node_t * n)
+{
+    return n->kind == AST_CALL || n->kind == AST_CAST || n->kind == AST_BINOP || n->kind == AST_TUPLE_LIT;
+}
+
+// the value of type t is copied out of `src` and kept elsewhere: a local
+// hands it over (its alive flag drops); a temporary simply is handed over
+static void note_move(genfn_t & g, ast_node_t * src, type_t * t)
+{
+    if (!needs_drop(*g.sema, t)) return;
+    if (src->kind == AST_IDENT)
+    {
+        local_t * l = find_local(g, src->name);
+        if (!l || !l->alive)
+            error_at(src->pos, "'%s' can't give its value away (it has _on_destroy, and '%s' is %s): "
+                     "pass it by reference (T&)", src->name, src->name, l ? "a reference" : "a global");
+        if (g.continue_labels.count > l->loops)
+            error_at(src->pos, "'%s' is moved inside a loop, so it would be gone the next time round: "
+                     "declare it in the loop", src->name);
+        emit(g, IR_PUSH_INT, 0);
+        emit_set_local(g, l->alive);
+        if (!g.inferring) l->moved_line = src->pos.line;
+        return;
+    }
+    if (!is_temporary(src))
+        error_at(src->pos, "this value has _on_destroy: it can only be moved out of a local variable "
+                 "(fields, elements and pointers keep theirs: use a reference T&)");
 }

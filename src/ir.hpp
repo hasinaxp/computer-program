@@ -34,6 +34,7 @@ static void gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_p
     }
     if (init->kind != AST_INIT_LIST) // plain expression initializer
     {
+        expect(g, init, type);
         type_t * vt = gen_expr(g, init);
         if (type->kind != TYPE_STRUCT && type->kind != TYPE_ARRAY) convert_or_error(g, vt, type, pos);
         else if (!type_equal(vt, type))
@@ -41,6 +42,7 @@ static void gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_p
         emit_addr(g, target);
         emit_store(g, type);
         emit(g, IR_POP);
+        note_move(g, init, type);
         return;
     }
 
@@ -210,8 +212,14 @@ static void gen_pack_for(genfn_t & g, ast_node_t * node)
 // reads is the same as `++x`, which needs no copy of the old value.
 static void gen_discarded(genfn_t & g, ast_node_t * expr)
 {
-    if (expr->kind == AST_POSTOP) gen_incdec(g, expr, false);
-    else gen_expr(g, expr);
+    type_t * t = expr->kind == AST_POSTOP && !str_eq(expr->op, "?") ? gen_incdec(g, expr, false) : gen_expr(g, expr);
+    if (needs_drop(*g.sema, t) && is_temporary(expr)) // a temporary nobody keeps: destroyed now
+    {
+        int tmp = alloc_temp(g, 8);
+        emit_set_local(g, tmp);
+        emit_destroy(g, t, addr_t{ IR_LOCAL_ADDR, tmp, true, 0 });
+        return;
+    }
     emit(g, IR_POP);
 }
 
@@ -248,15 +256,16 @@ static void gen_var_stmt(genfn_t & g, ast_node_t * node)
     }
 
     bool owns = is_owning_expr(g, init);
-    bool alias = !owns && init && init->kind != AST_INIT_LIST && auto_freed_root(g, init);
+    local_t * root = !owns && init && init->kind != AST_INIT_LIST ? auto_freed_root(g, init) : 0;
     local_t * local = add_local(g, node->name, type, node->pos);
     if (owns) local->auto_free = 'o';
-    if (alias) local->auto_free = 'a'; // let p = s: same rules, but it may move
+    if (root) local->auto_free = root->auto_free == 'c' ? 'c' : 'a'; // let p = s: same rules, but it may move
 
     addr_t target = { IR_LOCAL_ADDR, local->offset, false, 0 };
     bool done = false;
     if (init && type->kind == TYPE_STRUCT && !is_bytes(type) && (init->kind == AST_CALL || init->kind == AST_BINOP))
     {
+        expect(g, init, type);
         type_t * vt = gen_into(g, init, target, &done); // T x = f(): f builds it in x
         if (!type_equal(vt, type))
             error_at(node->pos, "cannot initialize '%s' from '%s'", type_to_string(type), type_to_string(vt));
@@ -271,6 +280,7 @@ static void gen_var_stmt(genfn_t & g, ast_node_t * node)
         emit(g, IR_POP);
     }
 
+    own_value(g, node->name, node->pos);
     if (owns) // freed when the block ends, on every way out: an implicit defer
     {
         ast_node_t * call = synth_call("free", node->pos, synth_ident(node->name, node->pos));
@@ -444,6 +454,18 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
 
         case AST_VAR: gen_var_stmt(g, node); return;
 
+        case AST_DESTROY: // a value with _on_destroy leaves its scope: destroyed, unless moved away
+        {
+            local_t * l = find_local(g, node->name);
+            int skip = new_label(g);
+            bool ref = l->type->kind == TYPE_REF;
+            emit_get_local(g, l->alive);
+            emit(g, IR_JZ, skip);
+            emit_destroy(g, ref ? l->type->inner : l->type, addr_t{ IR_LOCAL_ADDR, l->offset, ref, 0 });
+            emit(g, IR_LABEL, skip);
+            return;
+        }
+
         case AST_LET_TUPLE: // let x, y = get_pos()
         {
             type_t * t = gen_expr(g, node->children[0]); // tuple address
@@ -467,6 +489,7 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
                 emit(g, IR_LOCAL_ADDR, local->offset);
                 emit_store(g, f.type);
                 emit(g, IR_POP);
+                own_value(g, node->template_params[i], node->pos);
             }
             return;
         }
@@ -622,9 +645,9 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             if (g.in_defer) error_at(node->pos, "'return' is not allowed inside defer");
             for (int i = 0; i < node->children.count; i++)
                 if (local_t * own = auto_freed_root(g, node->children[i]))
-                    error_at(node->children[i]->pos, "returning '%s' leaves a dangling pointer: it %s "
-                             "(return the f-string or T[n] itself to hand it to the caller)",
-                             own->name, auto_free_why(own));
+                    error_at(node->children[i]->pos, "returning '%s' leaves a dangling pointer: it %s%s",
+                             own->name, auto_free_why(own), own->auto_free == 'c' ? ""
+                             : " (return the f-string or T[n] itself to hand it to the caller)");
 
             // return x, y  ->  build the anonymous tuple, then return it
             if (node->children.count > 1)
@@ -649,8 +672,13 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
 
             ast_node_t * expr = node->children.count ? node->children[0] : 0;
 
-            if (!g.ret && g.is_lambda) // infer the lambda's return type
+            if (!g.ret && (g.is_lambda || g.infer_ret)) // the first return decides the result type
+            {
+                if (expr && expr->kind == AST_INIT_LIST)
+                    error_at(expr->pos, "a result type can't be inferred from {...}: write it, or use T{...}");
                 g.ret = expr ? infer_type(g, expr) : type_prim(TYPE_VOID);
+                if (g.ret->kind == TYPE_REF) g.ret = g.ret->inner;
+            }
 
             if (!g.ret || g.ret->kind == TYPE_VOID)
             {
@@ -670,12 +698,14 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             {
                 if (g.is_lambda) error_at(node->pos, "lambdas cannot return structs");
                 addr_t sret = { IR_LOCAL_ADDR, 16, true, 0 }; // the hidden pointer: last pushed arg
-                bool done;
-                type_t * t = gen_into(g, expr, sret, &done); // `return f()`: f builds it there
+                bool done = expr->kind == AST_INIT_LIST;     // `return {a, b}`: built right there
+                type_t * t = g.ret;
+                if (done) { gen_init_target(g, g.ret, expr, node->pos, sret); emit_addr(g, sret); }
+                else { expect(g, expr, g.ret); t = gen_into(g, expr, sret, &done); } // `return f()`: built there
                 if (!type_equal(t, g.ret))
                     error_at(node->pos, "returning '%s' from a function returning '%s'",
                              type_to_string(t), type_to_string(g.ret));
-                if (!done) { emit_addr(g, sret); emit(g, IR_COPY, type_size(g.ret)); }
+                if (!done) { emit_addr(g, sret); emit(g, IR_COPY, type_size(g.ret)); note_move(g, expr, g.ret); }
                 gen_defers(g, 0);
                 emit(g, IR_RET); // returns the sret pointer in rax
                 return;
@@ -726,14 +756,11 @@ static void finish_function(genfn_t & g)
     free_infer_cache(g);
 }
 
-static void gen_function(sema_t & sema, func_inst_t * inst)
+// set up g for inst's body (params as locals) and generate it into out
+static void gen_body(genfn_t & g, sema_t & sema, func_inst_t * inst, ir_func_t * out)
 {
-    if (inst->generated) return;
-    inst->generated = true;
-
-    genfn_t g = {};
     g.sema      = &sema;
-    g.out       = sema.ir->funcs[inst->index];
+    g.out       = out;
     g.inst      = inst;
     g.bindings  = inst->bindings;
     g.ret       = inst->ret;
@@ -757,12 +784,52 @@ static void gen_function(sema_t & sema, func_inst_t * inst)
         push(g.scope->locals, local);
     }
 
+    if (inst->cap_names.count) // a closure: its record arrives in r11; each capture is a reference
+    {
+        local_t * env = add_local(g, "#env", type_ptr(type_prim(TYPE_VOID)), inst->node->pos, true);
+        emit(g, IR_PUSH_RT, 3);
+        emit_set_local(g, env->offset);
+        for (int k = 0; k < inst->cap_names.count; k++)
+        {
+            int at = add_local(g, inst->cap_names[k], inst->cap_types[k], inst->node->pos)->offset;
+            emit_get_local(g, env->offset);
+            emit(g, IR_PUSH_INT, 8 * (1 + k));
+            emit(g, IR_ADD);
+            emit(g, IR_LOAD, 8);
+            emit_set_local(g, at);
+        }
+    }
+    for (int i = 0; i < inst->param_types.count; i++) // a by-value parameter is the callee's to destroy
+        if (inst->param_types[i]->kind == TYPE_STRUCT) own_value(g, inst->param_names[i], inst->node->pos);
     gen_stmt(g, func_body_node(inst->node));
+}
+
+// `square(int x) => x * x`: the body generated once into a scratch function
+// and thrown away, to learn the result type (the first return's; none: void)
+static type_t * infer_return(sema_t & sema, func_inst_t * inst)
+{
+    ir_func_t scratch = {};
+    genfn_t g = {};
+    g.infer_ret = true;
+    gen_body(g, sema, inst, &scratch);
+    type_t * t = g.ret ? g.ret : type_prim(TYPE_VOID);
+    finish_function(g);
+    free(scratch.code.items); free(scratch.slots.items); free(scratch.param_float.items);
+    return t;
+}
+
+static void gen_function(sema_t & sema, func_inst_t * inst)
+{
+    if (inst->generated) return;
+    inst->generated = true;
+    genfn_t g = {};
+    gen_body(g, sema, inst, sema.ir->funcs[inst->index]);
 
     if (g.is_lambda && !g.ret) g.ret = type_prim(TYPE_VOID);
     if (g.is_lambda) inst->ret = g.ret;
 
-    // falling off the end
+    // falling off the end (the parameters' destruction first)
+    gen_defers(g, 0);
     if (!g.ret || g.ret->kind == TYPE_VOID) emit(g, IR_RET_VOID);
     else { emit(g, IR_PUSH_INT, 0); emit(g, IR_RET); }
     finish_function(g);
@@ -806,6 +873,15 @@ static ir_t * generate_ir(ast_node_t * program)
                 error_at(decl->pos, "duplicate struct '%s'", decl->name);
             strmap_put(sema.struct_src_by_name, decl->name, sema.struct_srcs.count);
             push(sema.struct_srcs, decl);
+            for (int v = 0; decl->op && str_eq(decl->op, "union") && v < decl->children.count; v++)
+            {
+                ast_node_t * var = decl->children[v];
+                if (strmap_find(sema.variant_by_name, var->name))
+                    error_at(var->pos, "'%s' is already a variant (variant names are global)", var->name);
+                strmap_put(sema.variant_by_name, var->name, sema.variant_src.count);
+                push(sema.variant_src, decl);
+                push(sema.variant_k, v);
+            }
         }
         else if (decl->kind == AST_FUNC)
         {
@@ -855,6 +931,12 @@ static ir_t * generate_ir(ast_node_t * program)
         int * head = strmap_find(sema.func_by_name, sema.func_srcs[i]->name);
         sema.func_next[i] = head ? *head : -1;
         strmap_put(sema.func_by_name, sema.func_srcs[i]->name, i);
+    }
+    for (int i = 0; i < sema.variant_src.count; i++) // a variant is built by its bare name
+    {
+        ast_node_t * var = sema.variant_src[i]->children[sema.variant_k[i]];
+        if (strmap_find(sema.func_by_name, var->name) || find_constant(sema, var->name))
+            error_at(var->pos, "variant '%s' has the name of a function or enum member", var->name);
     }
 
     // ---- pass 2: globals (typed ones now, `let` ones as their init runs) ----

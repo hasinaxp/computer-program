@@ -1,0 +1,13 @@
+3.000000
+6.000000
+10.000000
+0.000000
+27.000000 4.000000
+  (two_digits done)
+  (two_digits done)
+42 -1
+  (two_digits done)
+ratio 2.500000
+  (two_digits done)
+error: not a digit
+2 -1

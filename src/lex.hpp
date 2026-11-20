@@ -27,7 +27,7 @@ static list_t<token_t> lex_source(source_file_t * file,           // substring,
 
 static const char * g_keywords[] = {
     "if", "else", "while", "for", "return", "break", "continue",
-    "struct", "let", "switch", "case", "default", "sizeof",
+    "struct", "let", "switch", "case", "default", "sizeof", "match",
     "true", "false", "null", "template", "operator", "fn",
     "include", "define", "defer", "enum", "const", "typedef",
     "int", "uint", "float", "char", "bool", "void", "byte", "bytes",

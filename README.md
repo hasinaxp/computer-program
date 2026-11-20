@@ -118,6 +118,10 @@ int square(int x) => x * x                 // arrow functions
 void bump(int & x, int by) { x += by }     // & references, like c++
 
 int fib(int n) => n < 2 ? n : fib(n - 1) + fib(n - 2)
+
+half(float f) => f / 2.0                   // the result type can be left out
+mid(pt a, pt b) => pt{(a.x + b.x) / 2, (a.y + b.y) / 2}   // T{...}: a value anywhere
+dot({1, 2}, {3, 4})                        // {...} where the type is known
 ```
 
 Declaration order **never matters** — everything at file scope is hoisted, so
@@ -173,6 +177,26 @@ describe(friday, "!!!")
 describe(suffix = "?", day = monday)   // named arguments, any order, python style
 ```
 
+### Tagged unions, match and `?`
+
+```c
+enum shape { circle(float r), rect(float w, float h), empty }
+template<T> enum result { ok(T value), err(char * msg) }
+
+area(shape s) => match (s)
+{
+    circle(r)  => 3.14 * r * r      // every member covered, or `else =>`
+    rect(w, h) => w * h
+    empty      => 0.0
+}
+
+result<int> sum2(char * a, char * b)
+{
+    int x = parse(a)?               // ok: the value; err: returned to the caller
+    return ok(x + parse(b)?)
+}
+```
+
 ### Structs, initializer lists, methods (UFCS)
 
 ```c
@@ -191,6 +215,22 @@ p->length()     // and through pointers with ->
 There are no classes — a "method" is a plain function whose first parameter is
 the struct (by reference, pointer, or value). `v.f(x)` rewrites to `f(&v, x)`,
 `p->f(x)` to `f(p, x)`.
+
+### Destructors: `_on_destroy`
+
+```c
+struct file_t { int fd }
+void _on_destroy(file_t & f) { if (f.fd > 0) close(f.fd) }
+
+void run()
+{
+    file_t a = open_log()
+    archive(a)          // by value: moved, archive closes it
+    file_t b = open_log()
+}                       // b is closed here - on every way out, exactly once
+```
+
+Copies out of a local move it; types without `_on_destroy` pay nothing.
 
 ### Operator overloading
 
@@ -247,9 +287,13 @@ Instantiation happens on demand from call sites; type errors point at the use.
 ### Lambdas and function values
 
 ```c
-let asc = (int a, int b) => a < b       // parameters are typed; no captures
+let asc = (int a, int b) => a < b       // parameters are typed
 sort(nums, 8, asc)
 sort(nums, 8, (int a, int b) => a > b)  // or inline
+
+int total = 0
+each(nums, 8, (int v) => total += v)    // captures locals by reference
+                                        // (and can't outlive them: checked)
 
 struct calc_t { char * name; fn(int) -> int apply }   // fn types as fields
 ```
