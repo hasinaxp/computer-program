@@ -1962,7 +1962,25 @@ grows linearly with the size of an expression.
      address, is replaced by that value. This relies on the
      initialization-first fact in 12. A 1-byte load (a `bool` or `char`
      parameter) gets the low byte.
-   - `fold` and `forward` run in a loop until neither changes anything.
+   - `propagate`: flow-sensitive constant propagation over locals whose
+     address is never taken. What each local holds is followed along every
+     path; paths merging with different values, or a loop changing it, make
+     it unknown. A branch on a known value only follows the side that runs.
+     A read of a local that holds one constant on every path becomes that
+     constant: `int x = 3; x = x * 4` reads as 12 afterwards.
+   - `evaluate`: a call whose arguments are all constants runs at compile
+     time, in an interpreter of the IR, and becomes its result. Memory is the
+     interpreted frames only. Globals, strings, syscalls and calls through
+     pointers give up, and so does a run past its step budget (2M steps per
+     call, 50M per program); results are memoized.
+
+     ```c
+     int fib(int n) => n < 2 ? n : fib(n - 1) + fib(n - 2)
+     print(fib(20))     // compiles to print(6765)
+     print(fib(38))     // too long: runs at run time
+     ```
+   - `fold`, `forward`, `propagate` and `evaluate` run in a loop until none
+     changes anything.
      So constants flow through chains of variables and into the parameters
      of inlined calls, and the branches they decide are removed:
 

@@ -30,6 +30,12 @@
 //              variables and through the parameters of inlined calls, and
 //              the branches they decide take their dead code with them.
 //
+//    propagate flow-sensitive constants: a local holding one constant on
+//              every path to a read becomes that constant
+//
+//    evaluate  a call with constant arguments runs now, in an interpreter
+//              of the ir, and becomes its result (pure code only)
+//
 //    reuse     a repeated memory load / division is read back from a
 //              temporary; a loop invariant one is computed before the loop
 //
@@ -106,6 +112,23 @@ static bool cleanup_pass(ir_t * ir, ir_func_t * fn)
             ins.op = IR_POP; // both ways go to the same place: just drop the condition
             ins.a = 0;
             changed = true;
+        }
+        if (ins.op == IR_POP && out.count) // a value computed only to be dropped: drop its operands
+        {
+            ir_ins_t & pv = out[out.count - 1];
+            bool div = pv.op == IR_DIV || pv.op == IR_MOD || pv.op == IR_UDIV || pv.op == IR_UMOD;
+            bool safe = (pv.op >= IR_ADD && pv.op <= IR_U2F && !div) // can't trap, no effects
+                     || (pv.op == IR_LOAD && out.count > 1 && (out[out.count - 2].op == IR_LOCAL_ADDR
+                                                             || out[out.count - 2].op == IR_GLOBAL_ADDR));
+            if (safe)
+            {
+                int pops, pushes;
+                stack_effect(pv, &pops, &pushes);
+                out.count--;
+                for (int k = 0; k < pops; k++) push(out, ins);
+                changed = true;
+                continue;
+            }
         }
         if (ins.op == IR_POP && out.count) // a value pushed only to be dropped
         {
@@ -391,6 +414,390 @@ static void fold_addresses(ir_func_t * fn)
     }
     free(fn->code.items);
     fn->code = out;
+}
+
+// ---- constant propagation -------------------------------------------------------
+//
+// flow sensitive: what each local holds, over every path to each label (a
+// merge of different values, or a loop that changes it: unknown). a branch on
+// a known value only follows the side that runs. a read of a local holding
+// one constant on every path becomes that constant; fold then decides the
+// branches it feeds. covers what forward can't: locals assigned more than
+// once (`n = 4; n = n * 2`, `x = 1; if (c) x = 1`), or set before a loop
+// that leaves them alone. only for slots whose address is never taken.
+
+enum { CP_NONE, CP_CONST, CP_ANY, CP_SLOT }; // CP_SLOT: the address of slot v
+struct cp_val_t { int kind; int64_t v; };
+
+static bool cp_merge(cp_val_t & into, cp_val_t v)
+{
+    if (v.kind == CP_NONE || into.kind == CP_ANY || (into.kind == v.kind && into.v == v.v)) return false;
+    if (into.kind == CP_NONE) into = v;
+    else into.kind = CP_ANY;
+    return true;
+}
+
+// one block (from `at`, the entry or a label, to the next label) with the
+// locals `st`: what flows on to every successor (merged into in[], todo[]
+// for those that changed), and - with rewrite - constant reads replaced
+static bool cp_block(ir_func_t * fn, int at, cp_val_t * st, bool * ok, int * depth_at,
+                     cp_val_t * in, bool * todo, bool rewrite)
+{
+    int ns = fn->slots.count;
+    list_t<cp_val_t> stack = {};
+    cp_val_t any = { CP_ANY, 0 };
+    bool changed = false;
+    #define CP_FLOW(label) do { int l_ = (int)(label);                                         \
+        for (int s_ = 0; s_ < ns; s_++) if (cp_merge(in[l_ * ns + s_], st[s_])) todo[l_] = true; } while (0)
+    if (fn->code[at].op == IR_LABEL) for (int k = 0; k < depth_at[fn->code[at].a]; k++) push(stack, any);
+    for (int i = fn->code[at].op == IR_LABEL ? at + 1 : at; i < fn->code.count; i++)
+    {
+        ir_ins_t & ins = fn->code[i];
+        if (ins.op == IR_LABEL) { CP_FLOW(ins.a); break; } // falls into the next block
+        cp_val_t a, b, r = any;
+        switch (ins.op)
+        {
+            case IR_PUSH_INT: r.kind = CP_CONST; r.v = ins.a; push(stack, r); continue;
+            case IR_LOCAL_ADDR:
+            {
+                int s = ins.a < 0 ? slot_index(fn, ins.a) : -1;
+                if (s >= 0 && ok[s]) { r.kind = CP_SLOT; r.v = s; }
+                push(stack, r);
+                continue;
+            }
+            case IR_LOAD:
+                a = pop(stack);
+                if (a.kind == CP_SLOT)
+                {
+                    r = st[a.v];
+                    if (r.kind == CP_CONST && ins.a == 1) r.v &= 0xff;
+                    if (r.kind == CP_CONST && rewrite)
+                    {
+                        fn->code[i - 1] = ir_ins_t{ IR_PUSH_INT, r.v, 0 };
+                        fn->code[i] = ir_ins_t{ IR_NOP, 0, 0 };
+                        changed = true;
+                    }
+                }
+                push(stack, r);
+                continue;
+            case IR_STORE:
+                a = pop(stack); b = pop(stack);
+                if (a.kind == CP_SLOT)
+                {
+                    cp_val_t & cur = st[a.v];
+                    if (ins.a == 8) cur = b.kind == CP_CONST ? b : any;
+                    else if (b.kind == CP_CONST && cur.kind == CP_CONST) cur.v = (cur.v & ~0xffll) | (b.v & 0xff);
+                    else cur = any;
+                }
+                push(stack, b);
+                continue;
+            case IR_ZERO:
+                if (stack[stack.count - 1].kind == CP_SLOT) { r.kind = CP_CONST; r.v = 0; st[stack[stack.count - 1].v] = r; }
+                continue;
+            case IR_DUP: push(stack, stack[stack.count - 1]); continue;
+            case IR_JMP: CP_FLOW(ins.a); break;
+            case IR_JZ: case IR_JNZ:
+                a = pop(stack);
+                if (a.kind != CP_CONST || (ins.op == IR_JZ) == (a.v == 0)) CP_FLOW(ins.a);
+                if (a.kind == CP_CONST && (ins.op == IR_JZ) == (a.v == 0)) break; // always taken
+                continue;
+            case IR_JTABLE:
+                a = pop(stack);
+                for (int k = 0; k < ins.a; k++)
+                    if (a.kind != CP_CONST || a.v == k) CP_FLOW(fn->code[i + 1 + k].a);
+                break;
+            case IR_RET: case IR_RET_VOID: break;
+            default:
+            {
+                int pops, pushes;
+                stack_effect(ins, &pops, &pushes);
+                int64_t v;
+                cp_val_t x = pops >= 1 ? stack[stack.count - 1] : any, y = pops >= 2 ? stack[stack.count - 2] : any;
+                if (pops == 2 && x.kind == CP_CONST && y.kind == CP_CONST && eval_binary(ins.op, y.v, x.v, &v)) { r.kind = CP_CONST; r.v = v; }
+                if (pops == 1 && x.kind == CP_CONST && eval_unary(ins.op, x.v, &v)) { r.kind = CP_CONST; r.v = v; }
+                stack.count -= pops;
+                for (int k = 0; k < pushes; k++) push(stack, r);
+                continue;
+            }
+        }
+        break; // the path ends here
+    }
+    #undef CP_FLOW
+    free(stack.items);
+    return changed;
+}
+
+static bool propagate_constants(ir_t * ir, ir_func_t * fn)
+{
+    int n = fn->code.count, ns = fn->slots.count, nl = fn->label_count;
+    if (!ns) return false;
+    bool * ok = (bool *)malloc((size_t)ns); // 8 byte slots, every access direct
+    for (int s = 0; s < ns; s++) ok[s] = fn->slots[s].size == 8;
+    for (int i = 0; i + 1 < n; i++)
+    {
+        ir_ins_t & ins = fn->code[i], & nx = fn->code[i + 1];
+        int s = ins.op == IR_LOCAL_ADDR && ins.a < 0 ? slot_index(fn, ins.a) : -1;
+        if (s < 0) continue;
+        bool direct = ins.a == fn->slots[s].offset
+                   && (((nx.op == IR_LOAD || nx.op == IR_STORE) && (nx.a == 8 || nx.a == 1)) || (nx.op == IR_ZERO && nx.a == 8));
+        if (!direct) ok[s] = false;
+    }
+    int * depth_at = (int *)malloc(((size_t)nl + 1) * sizeof(int));
+    int * pos = (int *)malloc(((size_t)nl + 1) * sizeof(int));
+    ir_label_depths(ir, fn, depth_at);
+    for (int i = 0; i < n; i++) if (fn->code[i].op == IR_LABEL) pos[fn->code[i].a] = i;
+    // block nl is the entry (every local unknown), block l starts at label l
+    cp_val_t * in = (cp_val_t *)calloc(((size_t)nl + 1) * ns, sizeof(cp_val_t));
+    bool * todo = (bool *)calloc((size_t)nl + 1, sizeof(bool));
+    cp_val_t * st = (cp_val_t *)malloc(sizeof(cp_val_t) * (size_t)ns);
+    for (int s = 0; s < ns; s++) in[nl * ns + s].kind = CP_ANY;
+    todo[nl] = true;
+    for (bool again = true; again; )
+    {
+        again = false;
+        for (int b = 0; b <= nl; b++)
+        {
+            if (!todo[b]) continue;
+            todo[b] = false;
+            again = true;
+            memcpy(st, &in[b * ns], sizeof(cp_val_t) * (size_t)ns);
+            cp_block(fn, b == nl ? 0 : pos[b], st, ok, depth_at, in, todo, false);
+        }
+    }
+    bool changed = false; // rewrite with the final states (blocks never reached: left alone)
+    for (int b = 0; b <= nl; b++)
+    {
+        bool reached = b == nl;
+        for (int s = 0; s < ns && !reached; s++) reached = in[b * ns + s].kind != CP_NONE;
+        if (!reached) continue;
+        memcpy(st, &in[b * ns], sizeof(cp_val_t) * (size_t)ns);
+        changed |= cp_block(fn, b == nl ? 0 : pos[b], st, ok, depth_at, in, todo, true);
+    }
+    free(ok); free(depth_at); free(pos); free(in); free(todo); free(st);
+    return changed;
+}
+
+// ---- compile-time evaluation ------------------------------------------------------
+//
+// a call whose arguments are all constants runs now, in a small interpreter
+// of the ir, and becomes its result: fib(20), pow(2, 10), a loop over a local
+// table. its memory is the interpreted frames only (an address carries its
+// frame); anything that could reach outside them - globals, strings,
+// syscalls, calls through pointers - gives up, and so does a run past its
+// step budget. -O0 evaluates nothing: the same result, at run time.
+
+struct ev_word_t { int64_t v; int frame; }; // frame >= 0: an address in that frame
+struct ev_frame_t { uint8_t * mem; int * tag; int bias, size; }; // tag: per 8 bytes, the frame stored there
+struct ev_memo_t { int f, n; int64_t args[8]; bool ok; int64_t result; };
+struct ev_t { ir_t * ir; list_t<ev_frame_t> frames; int64_t steps; int ** labels; };
+
+static int64_t g_ev_budget = 50000000; // interpreted steps for the whole program
+static list_t<ev_memo_t> g_ev_memo;
+
+static uint8_t * ev_mem(ev_t & E, ev_word_t a, int64_t n)
+{
+    if (a.frame < 0 || a.frame >= E.frames.count) return 0;
+    ev_frame_t & f = E.frames[a.frame];
+    int64_t o = a.v + f.bias;
+    return o >= 0 && o + n <= f.size ? f.mem + o : 0;
+}
+
+// the tag cells an access of n bytes at a touches: [*c0, *c1]; true when aligned to one cell
+static bool ev_cells(ev_t & E, ev_word_t a, int64_t n, int64_t * c0, int64_t * c1)
+{
+    int64_t o = a.v + E.frames[a.frame].bias;
+    *c0 = o / 8;
+    *c1 = (o + (n ? n : 1) - 1) / 8;
+    return o % 8 == 0 && n == 8;
+}
+
+static bool ev_tagged(ev_t & E, ev_word_t a, int64_t n)
+{
+    int64_t c0, c1;
+    ev_cells(E, a, n, &c0, &c1);
+    for (int64_t c = c0; c <= c1; c++) if (E.frames[a.frame].tag[c] >= 0) return true;
+    return false;
+}
+
+static void ev_untag(ev_t & E, ev_word_t a, int64_t n)
+{
+    int64_t c0, c1;
+    ev_cells(E, a, n, &c0, &c1);
+    for (int64_t c = c0; c <= c1; c++) E.frames[a.frame].tag[c] = -1;
+}
+
+static bool ev_call(ev_t & E, int fi, ev_word_t * args, int nargs, ev_word_t * out)
+{
+    ir_func_t * fn = E.ir->funcs[fi];
+    if (!fn->is_defined || fn->arg_words != nargs || E.frames.count >= 200) return false;
+    if (!E.labels[fi])
+    {
+        E.labels[fi] = (int *)malloc(((size_t)fn->label_count + 1) * sizeof(int));
+        for (int i = 0; i < fn->code.count; i++) if (fn->code[i].op == IR_LABEL) E.labels[fi][fn->code[i].a] = i;
+    }
+    int * lab = E.labels[fi];
+    ev_frame_t fr = { 0, 0, fn->frame_size, fn->frame_size + 16 + 8 * nargs };
+    fr.mem = (uint8_t *)calloc((size_t)fr.size, 1);
+    fr.tag = (int *)malloc(sizeof(int) * (size_t)(fr.size / 8 + 1));
+    for (int c = 0; c <= fr.size / 8; c++) fr.tag[c] = -1;
+    int me = E.frames.count;
+    push(E.frames, fr);
+    for (int w = 0; w < nargs; w++) // the last argument at [rbp+16]
+    {
+        ev_word_t at = { 16 + 8 * w, me };
+        memcpy(ev_mem(E, at, 8), &args[nargs - 1 - w].v, 8);
+        fr.tag[(16 + 8 * w + fr.bias) / 8] = args[nargs - 1 - w].frame;
+    }
+    list_t<ev_word_t> st = {};
+    bool ok = false;
+    for (int pc = 0; pc < fn->code.count && --E.steps >= 0; pc++)
+    {
+        ir_ins_t & ins = fn->code[pc];
+        ev_word_t a, b, r = { 0, -1 };
+        uint8_t * p, * q;
+        int64_t v, c0, c1, d0, d1;
+        switch (ins.op)
+        {
+            case IR_NOP: case IR_LABEL: case IR_INLINE_BEGIN: case IR_INLINE_END: continue;
+            case IR_PUSH_INT: r.v = ins.a; push(st, r); continue;
+            case IR_LOCAL_ADDR: r.v = ins.a; r.frame = me; push(st, r); continue;
+            case IR_POP: st.count--; continue;
+            case IR_DUP: push(st, st[st.count - 1]); continue;
+            case IR_LOAD:
+                a = pop(st);
+                if (!(p = ev_mem(E, a, ins.a))) goto done;
+                if (ev_cells(E, a, ins.a, &c0, &c1)) r.frame = E.frames[a.frame].tag[c0];
+                else if (ev_tagged(E, a, ins.a)) goto done; // part of an address
+                if (ins.a == 8) memcpy(&r.v, p, 8); else r.v = *p;
+                push(st, r);
+                continue;
+            case IR_STORE:
+                a = pop(st); b = pop(st);
+                if (!(p = ev_mem(E, a, ins.a)) || b.frame > a.frame) goto done; // (an address into a deeper frame would dangle)
+                if (ev_cells(E, a, ins.a, &c0, &c1)) E.frames[a.frame].tag[c0] = b.frame;
+                else if (b.frame >= 0) goto done;
+                else ev_untag(E, a, ins.a);
+                if (ins.a == 8) memcpy(p, &b.v, 8); else *p = (uint8_t)b.v;
+                push(st, b);
+                continue;
+            case IR_ZERO:
+                a = st[st.count - 1];
+                if (!(p = ev_mem(E, a, ins.a))) goto done;
+                memset(p, 0, (size_t)ins.a);
+                ev_untag(E, a, ins.a);
+                continue;
+            case IR_COPY:
+                a = pop(st); b = pop(st);
+                if (!(p = ev_mem(E, a, ins.a)) || !(q = ev_mem(E, b, ins.a))) goto done;
+                ev_cells(E, a, ins.a, &c0, &c1);
+                ev_cells(E, b, ins.a, &d0, &d1);
+                if (((a.v ^ b.v) & 7) && ev_tagged(E, b, ins.a)) goto done;
+                memmove(p, q, (size_t)ins.a);
+                for (int64_t c = 0; c <= c1 - c0; c++) E.frames[a.frame].tag[c0 + c] = E.frames[b.frame].tag[d0 + c];
+                push(st, a);
+                continue;
+            case IR_JMP: pc = lab[ins.a]; continue;
+            case IR_JZ: case IR_JNZ:
+                a = pop(st);
+                if ((ins.op == IR_JZ) == (a.frame < 0 && a.v == 0)) pc = lab[ins.a];
+                continue;
+            case IR_JTABLE:
+                a = pop(st);
+                if (a.frame >= 0 || a.v < 0 || a.v >= ins.a) goto done;
+                pc = lab[fn->code[pc + 1 + a.v].a];
+                continue;
+            case IR_CALL:
+            {
+                ev_word_t cargs[16];
+                if (ins.b > 16) goto done;
+                st.count -= (int)ins.b;
+                memcpy(cargs, &st.items[st.count], sizeof(ev_word_t) * (size_t)ins.b);
+                if (!ev_call(E, (int)ins.a, cargs, (int)ins.b, &r)) goto done;
+                push(st, r);
+                continue;
+            }
+            case IR_RET: *out = pop(st); ok = out->frame < me; goto done; // not into the frame that ends
+            case IR_RET_VOID: *out = r; ok = true; goto done;
+            default:
+            {
+                int pops, pushes;
+                stack_effect(ins, &pops, &pushes);
+                bool arith = (ins.op >= IR_ADD && ins.op <= IR_U2F) || ins.op == IR_FSQRT;
+                if (!arith) goto done; // globals, strings, calls through pointers, syscalls ...
+                b = pop(st);
+                if (pops == 1)
+                {
+                    if (b.frame >= 0 || !eval_unary(ins.op, b.v, &r.v)) goto done;
+                    push(st, r);
+                    continue;
+                }
+                a = pop(st);
+                if (a.frame >= 0 && b.frame >= 0 && a.frame != b.frame) goto done;
+                if (!eval_binary(ins.op, a.v, b.v, &v)) goto done;
+                r.v = v;
+                if (a.frame >= 0 && b.frame >= 0) { if (ins.op == IR_ADD) goto done; } // offsets compare / subtract like addresses
+                else if (a.frame >= 0 || b.frame >= 0) // address +- int stays an address
+                {
+                    if (ins.op != IR_ADD && !(ins.op == IR_SUB && a.frame >= 0)) goto done;
+                    r.frame = a.frame >= 0 ? a.frame : b.frame;
+                }
+                push(st, r);
+                continue;
+            }
+        }
+    }
+done:
+    free(fr.mem);
+    free(fr.tag);
+    E.frames.count--;
+    free(st.items);
+    return ok;
+}
+
+// replace `push c1 .. push cn; call f` by f's result when it can run now
+static bool evaluate_calls(ir_t * ir, ir_func_t * fn)
+{
+    bool changed = false;
+    for (int i = 0; i < fn->code.count && g_ev_budget > 0; i++)
+    {
+        ir_ins_t & call = fn->code[i];
+        if (call.op != IR_CALL || call.b > 8) continue;
+        int n = (int)call.b, at[8], got = 0;
+        for (int k = i - 1; k >= 0 && got < n; k--)
+            if (fn->code[k].op == IR_PUSH_INT) at[n - 1 - got++] = k;
+            else if (!is_marker(fn->code[k].op)) break;
+        if (got < n) continue;
+        ev_memo_t * m = 0;
+        for (int j = 0; j < g_ev_memo.count && !m; j++)
+        {
+            ev_memo_t & e = g_ev_memo[j];
+            bool same = e.f == call.a && e.n == n;
+            for (int k = 0; k < n && same; k++) same = e.args[k] == fn->code[at[k]].a;
+            if (same) m = &e;
+        }
+        if (!m)
+        {
+            ev_memo_t e = { (int)call.a, n, {}, false, 0 };
+            ev_word_t args[8], out;
+            for (int k = 0; k < n; k++) { e.args[k] = fn->code[at[k]].a; args[k].v = e.args[k]; args[k].frame = -1; }
+            ev_t E = { ir, {}, g_ev_budget < 2000000 ? g_ev_budget : 2000000, 0 };
+            E.labels = (int **)calloc((size_t)ir->funcs.count, sizeof(int *));
+            int64_t start = E.steps;
+            e.ok = ev_call(E, (int)call.a, args, n, &out) && out.frame < 0;
+            e.result = out.v;
+            g_ev_budget -= start - E.steps;
+            for (int f = 0; f < ir->funcs.count; f++) free(E.labels[f]);
+            free(E.labels);
+            free(E.frames.items);
+            push(g_ev_memo, e);
+            m = &g_ev_memo[g_ev_memo.count - 1];
+        }
+        if (!m->ok) continue;
+        for (int k = 0; k < n; k++) fn->code[at[k]] = ir_ins_t{ IR_NOP, 0, 0 };
+        call = ir_ins_t{ IR_PUSH_INT, m->result, 0 };
+        changed = true;
+    }
+    return changed;
 }
 
 // ---- copy propagation ---------------------------------------------------------
@@ -922,8 +1329,9 @@ static void optimize_program(ir_t * ir)
         {
             bool folded = fold_constants(fn);
             bool forwarded = forward_function(ir, fn);
-            if (folded) cleanup_function(ir, fn);
-            if (!folded && !forwarded) break;
+            bool known = propagate_constants(ir, fn) | evaluate_calls(ir, fn);
+            if (folded || known) cleanup_function(ir, fn);
+            if (!folded && !forwarded && !known) break;
         }
         fold_addresses(fn);
         cleanup_function(ir, fn);

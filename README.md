@@ -481,7 +481,8 @@ src/
     expr.hpp             expressions -> ir: calls, ufcs, operators, lambdas, f-strings
     ir.hpp               statements, functions and the program -> a tiny stack-machine ir
     inline.hpp           optimizer: inlining of small functions (ir -> ir)
-    optimize.hpp         optimizer: constant folding, cleanup, forwarding, copy propagation,
+    optimize.hpp         optimizer: constant folding + propagation, compile-time evaluation,
+                         cleanup, forwarding, copy propagation,
                          reuse (cse + loop invariants), dead stores (ir -> ir)
     ir_util.hpp          ir facts + constant evaluation shared by the optimizer and codegen
     x64.hpp              named x86-64 encoding bytes (registers, opcodes, ModRM)
