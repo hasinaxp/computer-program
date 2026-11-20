@@ -13,7 +13,7 @@
 //                          by the recorded tokens. (one line, like C)
 //
 //  Templates are NOT handled here - they are real language constructs and
-//  live in ast.hpp / ir.hpp where they can be type checked.
+//  live in ast.hpp / sema.hpp where they can be type checked.
 //
 //  The output is a single flat token stream with correct source positions,
 //  which is all the parser ever sees.

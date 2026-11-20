@@ -9,11 +9,11 @@
 //    - optional semicolons: a statement ends at ';', or at a newline, or
 //      before '}'. inside any (...) or [...] newlines are ignored, so long
 //      expressions can be wrapped in parens (same rules as javascript-ish ASI).
-//    - types are parsed into ast "type nodes" and resolved later (ir.hpp),
+//    - types are parsed into ast "type nodes" and resolved later (sema.hpp),
 //      which is what lets templates substitute types at instantiation time.
 //    - f-strings are split here: the {expr} holes are re-lexed and parsed
 //      into ordinary expression subtrees.
-//    - lambdas `(int a, int b) => a + b` become AST_LAMBDA; ir.hpp hoists
+//    - lambdas `(int a, int b) => a + b` become AST_LAMBDA; expr.hpp hoists
 //      them into anonymous top level functions.
 // ============================================================================
 
@@ -361,7 +361,7 @@ static ast_node_t * parse_fstring(parser_t & p)
                 ast_node_t * call = make_node(AST_CALL, at);
                 ast_node_t * callee = make_node(AST_IDENT, at);
                 callee->name = "format";
-                call->op = "fspec"; // lets ir.hpp format straight into the f-string
+                call->op = "fspec"; // lets expr.hpp format straight into the f-string
                 add_child(call, callee);
                 add_child(call, expr);
                 add_child(call, make_str_lit(at, spec, (int)strlen(spec)));

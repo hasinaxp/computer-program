@@ -476,11 +476,13 @@ src/
     preprocess.hpp       include splicing + define macros (token level)
     lex.hpp              tokenizer: multiline f-strings, the newline flags ASI needs
     ast.hpp              recursive descent parser -> ast
-    ir.hpp               the semantic heart: hoisting, type inference, overloads,
-                         templates, ufcs, lowering to a tiny stack-machine ir
+    sema.hpp             types, hoisting, overloads, templates, escape analysis,
+                         type inference: what expr.hpp and ir.hpp share
+    expr.hpp             expressions -> ir: calls, ufcs, operators, lambdas, f-strings
+    ir.hpp               statements, functions and the program -> a tiny stack-machine ir
     inline.hpp           optimizer: inlining of small functions (ir -> ir)
-    optimize.hpp         optimizer: cleanup, forwarding, copy propagation (ir -> ir)
-    ir_util.hpp          facts about the ir shared by the optimizer stages
+    optimize.hpp         optimizer: constant folding, cleanup, forwarding, copy propagation (ir -> ir)
+    ir_util.hpp          ir facts + constant evaluation shared by the optimizer and codegen
     x64.hpp              named x86-64 encoding bytes (registers, opcodes, ModRM)
     codegen_opt.hpp      optimizing code generator: registers, folding, scalar replacement
     compile_linux.hpp    x86-64 encoder (-O0 code) + static ELF64 writer + _start runtime
@@ -511,7 +513,10 @@ with copy semantics enforced by the IR generator.
   is tested against.
 - The optimized build:
   - inlines small functions;
-  - cleans up and forwards values at the IR level;
+  - folds constants at the IR level, in a loop with forwarding, so they flow
+    through variables and inlined calls and decide branches at compile time
+    (`if (DEBUG)` with `define DEBUG 0` leaves no code);
+  - cleans up and removes struct copies at the IR level;
   - then simulates the IR stack at compile time, so values live in
     registers, constants fold and address arithmetic becomes x86 addressing
     modes;

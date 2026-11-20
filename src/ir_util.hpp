@@ -3,8 +3,8 @@
 // ============================================================================
 //  ir_util.hpp
 //
-//  Small facts about the IR shared by the optimizing passes (optimize.hpp)
-//  and the optimizing backend (codegen_opt.hpp).
+//  Small facts about the IR, and constant evaluation, shared by the
+//  optimizing passes (optimize.hpp) and the optimizing backend (codegen_opt.hpp).
 // ============================================================================
 
 // stack effect of an instruction: values popped / pushed. -1 pushed = the
@@ -240,3 +240,100 @@ static void ir_splittable(ir_func_t * fn, int * depth_at, bool * sra, int min_si
     free(st.items);
 }
 
+// ---- evaluating ops on constants (the optimizer and the backend fold with these)
+//
+// results must be bit for bit what the machine would compute: integer
+// arithmetic wraps, shift counts are masked to 6 bits, cvttsd2si gives
+// INT64_MIN when out of range. operations that trap (division by zero,
+// INT64_MIN / -1) and float results that are NaN stay at runtime.
+
+static bool bits_is_nan(int64_t bits) { double d; memcpy(&d, &bits, 8); return d != d; }
+static double bits_f(int64_t bits) { double d; memcpy(&d, &bits, 8); return d; }
+static int64_t f_bits(double d) { int64_t b; memcpy(&b, &d, 8); return b; }
+
+static bool eval_binary(ir_op_t op, int64_t a, int64_t b, int64_t * out)
+{
+    uint64_t ua = (uint64_t)a, ub = (uint64_t)b;
+    switch (op)
+    {
+        case IR_ADD: *out = (int64_t)(ua + ub); return true;
+        case IR_SUB: *out = (int64_t)(ua - ub); return true;
+        case IR_MUL: *out = (int64_t)(ua * ub); return true;
+        case IR_AND: *out = a & b; return true;
+        case IR_OR:  *out = a | b; return true;
+        case IR_XOR: *out = a ^ b; return true;
+        case IR_SHL: *out = (int64_t)(ua << (b & 63)); return true;
+        case IR_SHR: *out = (int64_t)(ua >> (b & 63)); return true;
+        case IR_SAR: *out = a >> (b & 63); return true;
+        case IR_DIV: case IR_MOD:
+            if (b == 0 || (a == INT64_MIN && b == -1)) return false;
+            *out = op == IR_DIV ? a / b : a % b;
+            return true;
+        case IR_UDIV: case IR_UMOD:
+            if (b == 0) return false;
+            *out = (int64_t)(op == IR_UDIV ? ua / ub : ua % ub);
+            return true;
+        case IR_EQ:  *out = a == b; return true;
+        case IR_NE:  *out = a != b; return true;
+        case IR_LT:  *out = a < b;  return true;
+        case IR_LE:  *out = a <= b; return true;
+        case IR_GT:  *out = a > b;  return true;
+        case IR_GE:  *out = a >= b; return true;
+        case IR_ULT: *out = ua < ub;  return true;
+        case IR_ULE: *out = ua <= ub; return true;
+        case IR_UGT: *out = ua > ub;  return true;
+        case IR_UGE: *out = ua >= ub; return true;
+        case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV:
+        {
+            double x = bits_f(a), y = bits_f(b);
+            double r = op == IR_FADD ? x + y : op == IR_FSUB ? x - y : op == IR_FMUL ? x * y : x / y;
+            if (r != r) return false;
+            *out = f_bits(r);
+            return true;
+        }
+        case IR_FEQ: case IR_FNE: case IR_FLT: case IR_FLE: case IR_FGT: case IR_FGE:
+        {
+            if (bits_is_nan(a) || bits_is_nan(b)) return false;
+            double x = bits_f(a), y = bits_f(b);
+            switch (op)
+            {
+                case IR_FEQ: *out = x == y; break;
+                case IR_FNE: *out = x != y; break;
+                case IR_FLT: *out = x < y;  break;
+                case IR_FLE: *out = x <= y; break;
+                case IR_FGT: *out = x > y;  break;
+                default:     *out = x >= y; break;
+            }
+            return true;
+        }
+        default: return false;
+    }
+}
+
+static bool eval_unary(ir_op_t op, int64_t a, int64_t * out)
+{
+    switch (op)
+    {
+        case IR_NEG:  *out = (int64_t)(0 - (uint64_t)a); return true;
+        case IR_BNOT: *out = ~a; return true;
+        case IR_LNOT: *out = a == 0; return true;
+        case IR_FNEG: *out = a ^ INT64_MIN; return true;
+        case IR_I2F:  *out = f_bits((double)a); return true;
+        case IR_U2F:  *out = f_bits((double)(uint64_t)a); return true;
+        case IR_F2I:
+        {
+            double d = bits_f(a);
+            bool fits = d == d && d >= -9223372036854775808.0 && d < 9223372036854775808.0;
+            *out = fits ? (int64_t)d : INT64_MIN;
+            return true;
+        }
+        case IR_FSQRT:
+        {
+            double d = bits_f(a);
+            if (!(d >= 0.0)) return false; // NaN result
+            *out = f_bits(sqrt(d));
+            return true;
+        }
+        default: return false;
+    }
+}

@@ -22,6 +22,13 @@
 //              which comes before every use (a declaration, or the argument
 //              stores at the top of an inlined body), and the value it
 //              stores is the same every time it runs.
+//
+//    fold      constant folding: an operation on constants becomes its
+//              result, `x + 0`, `x * 1` and friends disappear, and a
+//              branch on a constant becomes a jump (or nothing). it runs
+//              in a loop with forward, so constants flow through chains of
+//              variables and through the parameters of inlined calls, and
+//              the branches they decide take their dead code with them.
 // ============================================================================
 
 #include "ir_util.hpp"
@@ -110,23 +117,100 @@ static void cleanup_function(ir_t * ir, ir_func_t * fn)
     for (int k = 0; k < 8 && cleanup_pass(ir, fn); k++) {}
 }
 
+// ---- constant folding (eval_binary / eval_unary: ir_util.hpp) -----------------
+
+// `push k; op` that leaves the value below unchanged: x+0, x-0, x|0, x^0,
+// shifts by 0, x*1, x/1
+static bool is_identity(ir_op_t op, int64_t k)
+{
+    switch (op)
+    {
+        case IR_ADD: case IR_SUB: case IR_OR: case IR_XOR:
+        case IR_SHL: case IR_SHR: case IR_SAR: return k == 0;
+        case IR_MUL: case IR_DIV: case IR_UDIV: return k == 1;
+        default: return false;
+    }
+}
+
+static bool fold_constants(ir_func_t * fn)
+{
+    list_t<ir_ins_t> out = {};
+    bool changed = false;
+    for (int i = 0; i < fn->code.count; i++)
+    {
+        ir_ins_t ins = fn->code[i];
+        if (is_marker(ins.op)) { push(out, ins); continue; }
+        // the last two values pushed, looking past inline markers (a
+        // constant cannot crash, so where it sits between them is free)
+        int p1 = out.count - 1;
+        while (p1 >= 0 && is_marker(out[p1].op)) p1--;
+        int p2 = p1 - 1;
+        while (p2 >= 0 && is_marker(out[p2].op)) p2--;
+        bool k1 = p1 >= 0 && out[p1].op == IR_PUSH_INT;
+        bool k2 = k1 && p2 >= 0 && out[p2].op == IR_PUSH_INT;
+        #define DROP_P1() do { for (int m_ = p1; m_ + 1 < out.count; m_++) out[m_] = out[m_ + 1]; out.count--; } while (0)
+        int64_t r;
+        if (k2 && eval_binary(ins.op, out[p2].a, out[p1].a, &r))
+        {
+            out[p2].a = r;
+            DROP_P1();
+            changed = true;
+            continue;
+        }
+        if (k1 && eval_unary(ins.op, out[p1].a, &r))
+        {
+            out[p1].a = r;
+            changed = true;
+            continue;
+        }
+        if (k1 && is_identity(ins.op, out[p1].a))
+        {
+            DROP_P1();
+            changed = true;
+            continue;
+        }
+        if (k1 && ins.op == IR_DUP)
+        {
+            ir_ins_t k = out[p1];
+            push(out, k);
+            changed = true;
+            continue;
+        }
+        if (k1 && (ins.op == IR_JZ || ins.op == IR_JNZ))
+        {
+            bool taken = (ins.op == IR_JZ) == (out[p1].a == 0);
+            DROP_P1();
+            if (taken) { ins.op = IR_JMP; push(out, ins); }
+            changed = true;
+            continue;
+        }
+        #undef DROP_P1
+        push(out, ins);
+    }
+    free(fn->code.items);
+    fn->code = out;
+    return changed;
+}
+
 // ---- forwarding ---------------------------------------------------------------
 
 enum sym_kind_t { S_UNK, S_ADDR, S_CONST };
 struct sym_t { sym_kind_t kind; int64_t v; };
 
-static void forward_function(ir_t * ir, ir_func_t * fn)
+static bool forward_function(ir_t * ir, ir_func_t * fn)
 {
     int n = fn->code.count;
     int ns = fn->slots.count;
-    if (!ns) return;
+    if (!ns) return false;
 
-    // eligible: an 8 byte slot only ever loaded / stored directly
+    // eligible: a 1 or 8 byte slot only ever loaded / stored directly, as
+    // 1 or 8 bytes (a bool parameter is stored as 8 bytes, read as 1)
     bool * ok      = (bool *)malloc((size_t)ns + 1);
     int *  stores  = (int *)calloc((size_t)ns + 1, sizeof(int));
     sym_t * value  = (sym_t *)calloc((size_t)ns + 1, sizeof(sym_t));
     int *  store_at = (int *)calloc((size_t)ns + 1, sizeof(int));
-    for (int s = 0; s < ns; s++) ok[s] = fn->slots[s].size == 8;
+    int *  store_size = (int *)calloc((size_t)ns + 1, sizeof(int));
+    for (int s = 0; s < ns; s++) ok[s] = fn->slots[s].size == 8 || fn->slots[s].size == 1;
     for (int i = 0; i < n; i++)
     {
         ir_ins_t & ins = fn->code[i];
@@ -135,7 +219,7 @@ static void forward_function(ir_t * ir, ir_func_t * fn)
         if (s < 0) continue;
         bool direct = ins.a == fn->slots[s].offset && i + 1 < n
                    && (fn->code[i + 1].op == IR_LOAD || fn->code[i + 1].op == IR_STORE)
-                   && fn->code[i + 1].a == 8;
+                   && (fn->code[i + 1].a == 8 || fn->code[i + 1].a == 1);
         if (!direct) ok[s] = false;
     }
 
@@ -179,7 +263,7 @@ static void forward_function(ir_t * ir, ir_func_t * fn)
             case IR_STORE:
             {
                 sym_t addr = pop(st), val = pop(st);
-                if (addr.kind == S_ADDR && addr.v < 0 && ins.a == 8)
+                if (addr.kind == S_ADDR && addr.v < 0)
                 {
                     int s = slot_index(fn, addr.v);
                     if (s >= 0 && fn->slots[s].offset == addr.v)
@@ -187,6 +271,7 @@ static void forward_function(ir_t * ir, ir_func_t * fn)
                         stores[s]++;
                         value[s] = val;
                         store_at[s] = i;
+                        store_size[s] = (int)ins.a;
                     }
                 }
                 push(st, val);
@@ -210,8 +295,20 @@ static void forward_function(ir_t * ir, ir_func_t * fn)
     for (int s = 0; s < ns; s++)
     {
         if (!ok[s] || stores[s] != 1 || value[s].kind == S_UNK) { ok[s] = false; continue; }
-        any = true;
+        if (store_size[s] == 1 && value[s].kind == S_CONST) value[s].v &= 0xff; // what memory holds
+        if (store_size[s] == 1 && value[s].kind == S_ADDR) ok[s] = false;
     }
+    // a load may not read more than the store wrote; an address only whole
+    for (int i = 0; i + 1 < n; i++)
+    {
+        ir_ins_t & ins = fn->code[i];
+        if (ins.op != IR_LOCAL_ADDR || ins.a >= 0 || fn->code[i + 1].op != IR_LOAD) continue;
+        int s = slot_index(fn, ins.a);
+        if (s < 0 || !ok[s]) continue;
+        int size = (int)fn->code[i + 1].a;
+        if (size > store_size[s] || (size != 8 && value[s].kind == S_ADDR)) ok[s] = false;
+    }
+    for (int s = 0; s < ns; s++) any = any || ok[s];
     if (any)
     {
         list_t<ir_ins_t> out = {};
@@ -224,7 +321,9 @@ static void forward_function(ir_t * ir, ir_func_t * fn)
                 if (s >= 0 && ok[s])
                 {
                     if (fn->code[i + 1].op == IR_STORE) { i++; continue; } // store leaves its value: same effect
-                    ir_ins_t v = { value[s].kind == S_ADDR ? IR_LOCAL_ADDR : IR_PUSH_INT, value[s].v, 0 };
+                    int64_t vv = value[s].v;
+                    if (fn->code[i + 1].a == 1) vv &= 0xff; // a 1 byte load zero extends
+                    ir_ins_t v = { value[s].kind == S_ADDR ? IR_LOCAL_ADDR : IR_PUSH_INT, vv, 0 };
                     push(out, v);
                     i++; // the load
                     continue;
@@ -235,7 +334,8 @@ static void forward_function(ir_t * ir, ir_func_t * fn)
         free(fn->code.items);
         fn->code = out;
     }
-    free(ok); free(stores); free(value); free(store_at); free(depth_at); free(st.items);
+    free(ok); free(stores); free(value); free(store_at); free(store_size); free(depth_at); free(st.items);
+    return any;
 }
 
 // `local_addr x; push_int k; add` -> `local_addr x+k`, when it stays inside
@@ -447,7 +547,15 @@ static void optimize_program(ir_t * ir)
     {
         ir_func_t * fn = ir->funcs[i];
         cleanup_function(ir, fn);
-        for (int k = 0; k < 3; k++) forward_function(ir, fn); // chains: p -> q -> &x
+        // fold and forward feed each other: a folded initializer forwards
+        // into its uses, which fold in turn (chains: p -> q -> &x too)
+        for (int k = 0; k < 16; k++)
+        {
+            bool folded = fold_constants(fn);
+            bool forwarded = forward_function(ir, fn);
+            if (folded) cleanup_function(ir, fn);
+            if (!folded && !forwarded) break;
+        }
         fold_addresses(fn);
         cleanup_function(ir, fn);
         for (int k = 0; k < 4; k++) // each round can expose the next copy

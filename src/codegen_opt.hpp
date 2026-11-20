@@ -282,6 +282,7 @@ static vval_t v_imm(int64_t v) { vval_t x = {}; x.kind = V_IMM; x.val = v; retur
 static vval_t v_cmp(int cc)    { vval_t x = {}; x.kind = V_CMP; x.cc = cc; return x; }
 static vval_t v_spill()        { vval_t x = {}; x.kind = V_SPILL; return x; }
 static vval_t v_xreg(int x)    { vval_t v = {}; v.kind = V_XREG; v.base = x; return v; }
+static vval_t v_of(vkind_t kind, int base, int64_t val = 0) { vval_t v = {}; v.kind = kind; v.base = base; v.val = val; return v; }
 
 static vval_t v_reg(int r, int64_t disp = 0)
 {
@@ -429,76 +430,46 @@ static void spill_all(opt_t & o)
     for (int i = 0; i < o.stack.count; i++) spill_entry(o, i);
 }
 
+// out of registers: spill the bottom entry that is not spilled yet
+static void spill_lowest(opt_t & o, const char * what)
+{
+    int i = 0;
+    while (i < o.stack.count && o.stack[i].kind == V_SPILL) i++;
+    if (i == o.stack.count) fatal("internal: out of %s registers in %s", what, o.fn->name);
+    spill_entry(o, i);
+}
+
 // a free pool register outside `avoid`, spilling from the bottom if needed
 static int alloc_reg(opt_t & o, uint32_t avoid)
 {
-    for (;;)
-    {
+    for (;; spill_lowest(o, "general"))
         for (int k = 0; k < g_pool_count; k++)
-        {
-            int r = g_pool[k];
-            if (!(avoid & reg_bit(r)) && !reg_in_use(o, r)) return r;
-        }
-        int i = 0;
-        while (i < o.stack.count && o.stack[i].kind == V_SPILL) i++;
-        if (i == o.stack.count) fatal("internal: out of registers in %s", o.fn->name);
-        spill_entry(o, i);
-    }
+            if (!(avoid & reg_bit(g_pool[k])) && !reg_in_use(o, g_pool[k])) return g_pool[k];
 }
 
 // a free temporary xmm register outside `avoid`, spilling if needed
 static int alloc_xreg(opt_t & o, uint32_t avoid)
 {
-    for (;;)
-    {
+    for (;; spill_lowest(o, "xmm"))
         for (int x = 0; x < XMM_TEMPS; x++)
             if (!(avoid & reg_bit(x)) && !xreg_in_use(o, x)) return x;
-        int i = 0;
-        while (i < o.stack.count && o.stack[i].kind == V_SPILL) i++;
-        if (i == o.stack.count) fatal("internal: out of xmm registers in %s", o.fn->name);
-        spill_entry(o, i);
-    }
 }
+
+static void move_to(opt_t & o, vval_t & v, int r);
 
 // materialize v as a plain value in a pool register it owns
 static int to_reg(opt_t & o, vval_t & v, uint32_t avoid)
 {
-    codegen_t & cg = *o.cg;
     int r;
-    switch (v.kind)
+    if (v.kind == V_REG && is_pool(v.base)) { if (is_plain(v)) return v.base; r = v.base; }
+    else if (v.kind == V_REG && is_pool(v.idx)) r = v.idx;
+    else
     {
-        case V_REG:
-            if (is_plain(v) && is_pool(v.base)) return v.base;
-            if (is_pool(v.base)) r = v.base;
-            else if (is_pool(v.idx)) r = v.idx;
-            else
-            {
-                r = alloc_reg(o, avoid | owned(v));
-                if (v.kind == V_SPILL) return r; // a stack entry that got spilled: already a copy
-            }
-            if (v.idx == NO_REG && v.val == 0) o_mov_rr(cg, r, v.base);
-            else o_lea(cg, r, mem_of_reg(v));
-            break;
-        case V_IMM: r = alloc_reg(o, avoid); o_mov_ri(cg, r, v.val, !o.flags_live); break;
-        case V_SYM: r = alloc_reg(o, avoid); o_mov_sym(o, r, v); break;
-        case V_XREG:
-        {
-            int x = v.base;
-            r = alloc_reg(o, avoid);
-            if (v.kind == V_SPILL) return r;
-            o_movq_rx(cg, r, x);
-            break;
-        }
-        case V_CMP:
-            r = alloc_reg(o, avoid);
-            o_setcc(cg, v.cc, r);
-            o_movzx8_rr(cg, r, r);
-            break;
-        default:
-            fatal("internal: cannot materialize value in %s", o.fn->name);
-            return 0;
+        bool copyable = v.kind == V_REG || v.kind == V_XREG;
+        r = alloc_reg(o, avoid | owned(v));
+        if (copyable && v.kind == V_SPILL) return r; // a stack entry that got spilled: already a copy
     }
-    v = v_reg(r);
+    move_to(o, v, r);
     return r;
 }
 
@@ -570,6 +541,15 @@ static int xreg_of(opt_t & o, vval_t & v, uint32_t xavoid)
 {
     if (v.kind == V_XREG) return v.base;
     return to_xreg(o, v, xavoid);
+}
+
+// put v's value (an xmm, a constant, or integer bits) into xmm x
+static void o_xset(opt_t & o, int x, vval_t & v)
+{
+    if (v.kind == V_XREG) o_movaps(*o.cg, x, v.base);
+    else if (v.kind == V_IMM && v.val == 0) o_xzero(*o.cg, x);
+    else if (v.kind == V_IMM) o_sse_rip(*o.cg, PFX_F2, OP2_MOVSD_LOAD, x, const_pool(*o.cg, v.val));
+    else o_movq_xr(*o.cg, x, reg_of(o, v, 0));
 }
 
 // sse op x, v  with v from a register, or straight from the constant pool
@@ -685,11 +665,6 @@ static void emit_epilogue(opt_t & o)
 // frame analysis: which slots live in registers, where the rest go
 // ============================================================================
 
-static int find_slot(ir_func_t * fn, int64_t off) { return slot_index(fn, off); }
-
-// scalar replacement candidates: struct slots of 16..64 bytes
-static void sra_analysis(opt_t & o, bool * sra) { ir_splittable(o.fn, o.label_depth_pre, sra, 16, 64); }
-
 static frame_plan_t plan_frame(opt_t & o)
 {
     ir_func_t * fn = o.fn;
@@ -703,7 +678,7 @@ static frame_plan_t plan_frame(opt_t & o)
     p.nparams    = fn->arg_words;
     p.param_reg  = allocate<int>(g_arena, p.nparams + 1);
 
-    sra_analysis(o, p.sra);
+    ir_splittable(o.fn, o.label_depth_pre, p.sra, 16, 64);
 
     // candidates ("cells"): one per 8 byte slot, one per field of a split
     // slot, then one per parameter word
@@ -773,7 +748,7 @@ static frame_plan_t plan_frame(opt_t & o)
         bool direct = false;
         if (ins.a < 0)
         {
-            int sl = find_slot(fn, ins.a);
+            int sl = slot_index(fn, ins.a);
             if (sl < 0) fatal("internal: local offset %lld outside every slot in %s", (long long)ins.a, fn->name);
             int off = (int)(ins.a - fn->slots[sl].offset);
             if (p.sra[sl])
@@ -781,7 +756,7 @@ static frame_plan_t plan_frame(opt_t & o)
                 c0 = p.cell_base[sl];
                 c1 = c0 + fn->slots[sl].size / 8;
                 if ((next == IR_LOAD || next == IR_STORE) && off % 8 == 0) { c0 += off / 8; c1 = c0 + 1; }
-                direct = true; // split fields never escape (sra_analysis)
+                direct = true; // split fields never escape (ir_splittable)
             }
             else
             {
@@ -913,7 +888,7 @@ static int promoted_reg(opt_t & o, ir_ins_t & ins)
     if (ins.op != IR_LOCAL_ADDR) return -1;
     if (ins.a < 0)
     {
-        int sl = find_slot(o.fn, ins.a);
+        int sl = slot_index(o.fn, ins.a);
         ir_slot_t & slot = o.fn->slots[sl];
         if (o.plan->sra[sl]) // a field of a split struct
         {
@@ -955,53 +930,12 @@ static int cmp_cc(ir_op_t op)
     }
 }
 
-static bool eval_cc(int cc, int64_t a, int64_t b)
-{
-    uint64_t ua = (uint64_t)a, ub = (uint64_t)b;
-    switch (cc)
-    {
-        case CC_E: return a == b;  case CC_NE: return a != b;
-        case CC_L: return a < b;   case CC_LE: return a <= b;
-        case CC_G: return a > b;   case CC_GE: return a >= b;
-        case CC_B: return ua < ub; case CC_BE: return ua <= ub;
-        case CC_A: return ua > ub; default:    return ua >= ub;
-    }
-}
-
 static int log2_exact(int64_t v) // k if v == 2^k (k >= 1), else -1
 {
     if (v < 2 || (v & (v - 1))) return -1;
     int k = 0;
     while (((int64_t)1 << k) != v) k++;
     return k;
-}
-
-// fold a op b when both are constants; false if it must happen at runtime
-// (division by zero and INT_MIN / -1 trap, which is observable)
-static bool fold_int(ir_op_t op, int64_t a, int64_t b, int64_t * out)
-{
-    uint64_t ua = (uint64_t)a, ub = (uint64_t)b;
-    switch (op)
-    {
-        case IR_ADD: *out = (int64_t)(ua + ub); return true;
-        case IR_SUB: *out = (int64_t)(ua - ub); return true;
-        case IR_MUL: *out = (int64_t)(ua * ub); return true;
-        case IR_AND: *out = a & b; return true;
-        case IR_OR:  *out = a | b; return true;
-        case IR_XOR: *out = a ^ b; return true;
-        case IR_SHL: *out = (int64_t)(ua << (b & 63)); return true;
-        case IR_SHR: *out = (int64_t)(ua >> (b & 63)); return true;
-        case IR_SAR: *out = a >> (b & 63); return true;
-        case IR_DIV: case IR_MOD:
-            if (b == 0 || (a == INT64_MIN && b == -1)) return false;
-            *out = op == IR_DIV ? a / b : a % b;
-            return true;
-        case IR_UDIV: case IR_UMOD:
-            if (b == 0) return false;
-            *out = (int64_t)(op == IR_UDIV ? ua / ub : ua % ub);
-            return true;
-        default: return false;
-    }
 }
 
 static int alu_op(ir_op_t op) // register form opcode
@@ -1160,7 +1094,7 @@ static void gen_int_op(opt_t & o, ir_op_t op)
     vval_t a = vpop(o, owned(b));
 
     int64_t folded;
-    if (a.kind == V_IMM && b.kind == V_IMM && fold_int(op, a.val, b.val, &folded))
+    if (a.kind == V_IMM && b.kind == V_IMM && eval_binary(op, a.val, b.val, &folded))
     {
         vpush(o, v_imm(folded));
         return;
@@ -1200,7 +1134,7 @@ static void gen_int_op(opt_t & o, ir_op_t op)
         vval_t t = a; a = b; b = t;
     }
 
-    if (b.kind == V_IMM)
+    if (b.kind == V_IMM && !(op == IR_DIV || op == IR_MOD || op == IR_UDIV || op == IR_UMOD))
     {
         int64_t k = b.val;
         // identities
@@ -1216,8 +1150,6 @@ static void gen_int_op(opt_t & o, ir_op_t op)
             vpush(o, v_imm(0));
             return;
         }
-        if (op == IR_DIV || op == IR_MOD || op == IR_UDIV || op == IR_UMOD) { gen_divmod(o, op, a, b); return; }
-
         int r = own_left(o, a, inplace, 0);
         if (op == IR_MUL)
         {
@@ -1269,7 +1201,8 @@ static void gen_compare(opt_t & o, ir_op_t op)
     vval_t b = vpop(o);
     vval_t a = vpop(o, owned(b));
     int cc = cmp_cc(op);
-    if (a.kind == V_IMM && b.kind == V_IMM) { vpush(o, v_imm(eval_cc(cc, a.val, b.val))); return; }
+    int64_t folded;
+    if (a.kind == V_IMM && b.kind == V_IMM && eval_binary(op, a.val, b.val, &folded)) { vpush(o, v_imm(folded)); return; }
     if (a.kind == V_IMM) { vval_t t = a; a = b; b = t; cc = swap_cc(cc); }
 
     int ra = reg_of(o, a, owned(b));
@@ -1286,7 +1219,6 @@ static void gen_compare(opt_t & o, ir_op_t op)
     vpush(o, v_cmp(cc));
 }
 
-static bool is_float_nan_bits(int64_t bits) { double d; memcpy(&d, &bits, 8); return d != d; }
 
 // `x = x op y` on a float local: the op can write its xmm register directly
 static int inplace_target_x(opt_t & o, vval_t & a)
@@ -1320,10 +1252,7 @@ static int own_left_x(opt_t & o, vval_t & a, int inplace, uint32_t xavoid, vval_
     if (t >= 0)
     {
         unshare_x(o, t, xavoid);
-        if (a.kind == V_XREG) o_movaps(*o.cg, t, a.base);
-        else if (a.kind == V_IMM && a.val == 0) o_xzero(*o.cg, t);
-        else if (a.kind == V_IMM) o_sse_rip(*o.cg, PFX_F2, OP2_MOVSD_LOAD, t, const_pool(*o.cg, a.val));
-        else o_movq_xr(*o.cg, t, reg_of(o, a, 0));
+        o_xset(o, t, a);
         a = v_xreg(t);
         return t;
     }
@@ -1336,16 +1265,8 @@ static void gen_float_op(opt_t & o, ir_op_t op)
     vval_t b = vpop(o);
     vval_t a = vpop(o, owned(b));
 
-    if (a.kind == V_IMM && b.kind == V_IMM && (op == IR_FADD || op == IR_FSUB || op == IR_FMUL || op == IR_FDIV))
-    {
-        double x, y, r;
-        memcpy(&x, &a.val, 8);
-        memcpy(&y, &b.val, 8);
-        r = op == IR_FADD ? x + y : op == IR_FSUB ? x - y : op == IR_FMUL ? x * y : x / y;
-        int64_t bits;
-        memcpy(&bits, &r, 8);
-        if (!is_float_nan_bits(bits)) { vpush(o, v_imm(bits)); return; }
-    }
+    int64_t folded;
+    if (a.kind == V_IMM && b.kind == V_IMM && eval_binary(op, a.val, b.val, &folded)) { vpush(o, v_imm(folded)); return; }
 
     if (op == IR_FLT || op == IR_FLE || op == IR_FGT || op == IR_FGE)
     {
@@ -1418,20 +1339,13 @@ static void gen_copy_small(opt_t & o, int n)
     vval_t src = vpop(o, owned(dst));
     mem_t md = mem_of(o, dst, owned(src));
     mem_t ms = mem_of(o, src, owned(dst));
-    int k = 0;
-    for (; k + 8 <= n; k += 8)
+    for (int k = 0, w; k < n; k += w)
     {
+        w = n - k >= 8 ? 8 : 1;
         mem_t s = ms, d = md;
         s.disp += k; d.disp += k;
-        o_load(cg, 8, R11, s);
-        o_store(cg, 8, R11, d);
-    }
-    for (; k < n; k++)
-    {
-        mem_t s = ms, d = md;
-        s.disp += k; d.disp += k;
-        o_load(cg, 1, R11, s);
-        o_store(cg, 1, R11, d);
+        o_load(cg, w, R11, s);
+        o_store(cg, w, R11, d);
     }
     vpush(o, dst);
 }
@@ -1441,9 +1355,13 @@ static void gen_zero_small(opt_t & o, int n)
     codegen_t & cg = *o.cg;
     vval_t dst = vpop(o);
     mem_t md = mem_of(o, dst, 0);
-    int k = 0;
-    for (; k + 8 <= n; k += 8) { mem_t d = md; d.disp += k; o_store_imm(cg, 8, d, 0); }
-    for (; k < n; k++)         { mem_t d = md; d.disp += k; o_store_imm(cg, 1, d, 0); }
+    for (int k = 0, w; k < n; k += w)
+    {
+        w = n - k >= 8 ? 8 : 1;
+        mem_t d = md;
+        d.disp += k;
+        o_store_imm(cg, w, d, 0);
+    }
     vpush(o, dst);
 }
 
@@ -1472,7 +1390,7 @@ static vval_t sra_resolve(opt_t & o, vval_t & v)
 {
     mem_t m;
     int r = sra_field(o, v, 0, &m);
-    if (r >= 0) { vval_t x = {}; x.kind = V_PLOCAL; x.base = r; return x; }
+    if (r >= 0) return v_of(V_PLOCAL, r);
     return v_reg(RBP, m.disp);
 }
 
@@ -1538,7 +1456,6 @@ static void gen_zero_sra(opt_t & o, int n)
     }
 }
 
-static void compute_label_depths(opt_t & o, int * depth_of) { ir_label_depths(o.cg->ir, o.fn, depth_of); }
 
 // a call to a function taking its arguments in registers. the top ins.b
 // stack entries are the arguments, left to right.
@@ -1655,6 +1572,13 @@ static void gen_ins_opt(opt_t & o, int i)
     ir_op_t next = i + 1 < fn->code.count ? fn->code[i + 1].op : IR_NOP;
     o.at = i;
 
+    int64_t k;
+    if (o.stack.count && top(o).kind == V_IMM && eval_unary(ins.op, top(o).val, &k))
+    {
+        top(o) = v_imm(k); // a unary op on a constant: folded (same bits as the machine)
+        return;
+    }
+
     switch (ins.op)
     {
         case IR_NOP: break;
@@ -1681,29 +1605,14 @@ static void gen_ins_opt(opt_t & o, int i)
 
         case IR_LOCAL_ADDR:
         {
-            int sl = ins.a < 0 ? find_slot(fn, ins.a) : -1;
-            if (sl >= 0 && plan.sra[sl])
-            {
-                vval_t v = {};
-                v.kind = V_SRA;
-                v.base = sl;
-                v.val  = ins.a - fn->slots[sl].offset;
-                vpush(o, v);
-                break;
-            }
+            int sl = ins.a < 0 ? slot_index(fn, ins.a) : -1;
+            if (sl >= 0 && plan.sra[sl]) { vpush(o, v_of(V_SRA, sl, ins.a - fn->slots[sl].offset)); break; }
             int pr = promoted_reg(o, ins);
-            if (pr >= 0)
-            {
-                vval_t v = {};
-                v.kind = V_PLOCAL;
-                v.base = pr;
-                vpush(o, v);
-                break;
-            }
+            if (pr >= 0) { vpush(o, v_of(V_PLOCAL, pr)); break; }
             int64_t off = ins.a;
             if (off < 0)
             {
-                int s = find_slot(fn, off);
+                int s = slot_index(fn, off);
                 off = plan.new_offset[s] + (off - fn->slots[s].offset);
             }
             else if (o.regcall)
@@ -1748,10 +1657,7 @@ static void gen_ins_opt(opt_t & o, int i)
             {
                 int x = addr.base - 16;
                 unshare_x(o, x);
-                if (val.kind == V_XREG) o_movaps(cg, x, val.base);
-                else if (val.kind == V_IMM && val.val == 0) o_xzero(cg, x);
-                else if (val.kind == V_IMM) o_sse_rip(cg, PFX_F2, OP2_MOVSD_LOAD, x, const_pool(cg, val.val));
-                else o_movq_xr(cg, x, reg_of(o, val, 0));
+                o_xset(o, x, val);
                 vpush(o, next == IR_POP ? v_imm(0) : v_xreg(x));
                 break;
             }
@@ -1838,11 +1744,6 @@ static void gen_ins_opt(opt_t & o, int i)
         case IR_NEG: case IR_BNOT:
         {
             vval_t v = vpop(o);
-            if (v.kind == V_IMM)
-            {
-                vpush(o, v_imm(ins.op == IR_NEG ? (int64_t)(0 - (uint64_t)v.val) : ~v.val));
-                break;
-            }
             int r = own_left(o, v, inplace_target(o, v), 0);
             e_rr(cg, OP_GRP3, true, ins.op == IR_NEG ? EXT_NEG : EXT_NOT, r);
             vpush(o, v_reg(r));
@@ -1853,7 +1754,6 @@ static void gen_ins_opt(opt_t & o, int i)
         {
             vval_t v = vpop(o);
             if (v.kind == V_CMP) { vpush(o, v_cmp(invert_cc(v.cc))); break; }
-            if (v.kind == V_IMM) { vpush(o, v_imm(v.val == 0)); break; }
             int r = reg_of(o, v, 0);
             e_rr(cg, OP_TEST, true, r, r);
             vpush(o, v_cmp(CC_E));
@@ -1873,7 +1773,6 @@ static void gen_ins_opt(opt_t & o, int i)
         case IR_FNEG:
         {
             vval_t v = vpop(o);
-            if (v.kind == V_IMM) { vpush(o, v_imm(v.val ^ INT64_MIN)); break; }
             int x = own_left_x(o, v, inplace_target_x(o, v), 0);
             o_sse_rip(cg, PFX_66, OP2_XORPS, x, const_pool(cg, INT64_MIN)); // xorpd: flip the sign
             vpush(o, v_xreg(x));
@@ -1883,14 +1782,6 @@ static void gen_ins_opt(opt_t & o, int i)
         case IR_I2F:
         {
             vval_t v = vpop(o);
-            if (v.kind == V_IMM)
-            {
-                double d = (double)v.val;
-                int64_t bits;
-                memcpy(&bits, &d, 8);
-                vpush(o, v_imm(bits));
-                break;
-            }
             int src = reg_of(o, v, 0);
             int x = alloc_xreg(o, 0);
             o_xzero(cg, x);                 // break the false dependency on x
@@ -1903,14 +1794,6 @@ static void gen_ins_opt(opt_t & o, int i)
         case IR_F2I:
         {
             vval_t v = vpop(o);
-            if (v.kind == V_IMM)
-            {
-                double d;
-                memcpy(&d, &v.val, 8);
-                bool fits = d == d && d >= -9223372036854775808.0 && d < 9223372036854775808.0;
-                vpush(o, v_imm(fits ? (int64_t)d : INT64_MIN)); // cvttsd2si semantics
-                break;
-            }
             int x = xreg_of(o, v, 0);
             int r = alloc_reg(o, 0);
             b1(cg, PFX_F2);
@@ -1924,19 +1807,6 @@ static void gen_ins_opt(opt_t & o, int i)
         case IR_FSQRT:
         {
             vval_t v = vpop(o);
-            if (v.kind == V_IMM)
-            {
-                double d;
-                memcpy(&d, &v.val, 8);
-                if (d >= 0.0) // sqrt is correctly rounded: folding gives the same bits
-                {
-                    d = sqrt(d);
-                    int64_t bits;
-                    memcpy(&bits, &d, 8);
-                    vpush(o, v_imm(bits));
-                    break;
-                }
-            }
             int x = to_xreg(o, v, 0);
             o_sse_rr(cg, PFX_F2, OP2_SQRTSD, x, x);
             vpush(o, v_xreg(x));
@@ -2002,26 +1872,24 @@ static void gen_ins_opt(opt_t & o, int i)
             break;
         }
 
-        case IR_CALL:
+        case IR_CALL: case IR_CALL_PTR:
         {
-            if (cg.regcall[ins.a]) { gen_regcall(o, ins); break; }
-            spill_all(o);
-            b1(cg, OP_CALL_REL32);
-            add_fixup(cg, fixup_t::FUNC_REL32, ins.a);
-            b4(cg, 0);
-            if (ins.b) o_alu_ri(cg, EXT_ADD, RSP, (int32_t)(ins.b * 8));
-            o.stack.count -= (int)ins.b;
-            vpush(o, v_reg(RAX));
-            break;
-        }
-
-        case IR_CALL_PTR:
-        {
-            vval_t f = vpop(o);
-            spill_all(o);
-            int r = is_plain(f) ? f.base : R11;
-            if (r == R11) move_to(o, f, R11);
-            e_rr(cg, OP_GRP5, false, EXT_CALL, r);
+            if (ins.op == IR_CALL && cg.regcall[ins.a]) { gen_regcall(o, ins); break; }
+            if (ins.op == IR_CALL)
+            {
+                spill_all(o);
+                b1(cg, OP_CALL_REL32);
+                add_fixup(cg, fixup_t::FUNC_REL32, ins.a);
+                b4(cg, 0);
+            }
+            else
+            {
+                vval_t f = vpop(o);
+                spill_all(o);
+                int r = is_plain(f) ? f.base : R11;
+                if (r == R11) move_to(o, f, R11);
+                e_rr(cg, OP_GRP5, false, EXT_CALL, r);
+            }
             if (ins.b) o_alu_ri(cg, EXT_ADD, RSP, (int32_t)(ins.b * 8));
             o.stack.count -= (int)ins.b;
             vpush(o, v_reg(RAX));
@@ -2070,7 +1938,7 @@ static void gen_func_code_opt(codegen_t & cg, int index)
     o.label_depth = (int *)malloc(((size_t)fn->label_count + 1) * sizeof(int));
     for (int i = 0; i < fn->label_count; i++) o.label_depth[i] = -1;
     o.label_depth_pre = (int *)malloc(((size_t)fn->label_count + 1) * sizeof(int));
-    compute_label_depths(o, o.label_depth_pre);
+    ir_label_depths(o.cg->ir, o.fn, o.label_depth_pre);
 
     frame_plan_t plan = plan_frame(o);
     o.plan = &plan;

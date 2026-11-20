@@ -1930,9 +1930,35 @@ grows linearly with the size of an expression.
 3. **IR passes** (`src/optimize.hpp`):
    - `cleanup`: unreachable code, jumps to the next instruction, unused
      labels, and values pushed only to be popped.
+   - `fold`: constant folding. An operation on constants becomes its
+     result, bit for bit what the machine computes (integers wrap, shift
+     counts are masked to 6 bits, an out of range float to int conversion
+     gives `INT64_MIN`). Division by zero, `INT64_MIN / -1` and float
+     results that are NaN stay at run time. `x + 0`, `x * 1`, `x / 1` and
+     shifts by 0 disappear. A branch on a constant becomes a jump, or
+     nothing, and `cleanup` then removes the dead side.
    - `forward`: a slot stored exactly once, with a constant or a frame
      address, is replaced by that value. This relies on the
-     initialization-first fact in 12.
+     initialization-first fact in 12. A 1-byte load (a `bool` or `char`
+     parameter) gets the low byte.
+   - `fold` and `forward` run in a loop until neither changes anything.
+     So constants flow through chains of variables and into the parameters
+     of inlined calls, and the branches they decide are removed:
+
+     ```c
+     int pick(bool fast, int a, int b) { if (fast) return a; return b }
+     define DEBUG 0
+
+     int main() {
+         int x = 10 + 20 * 3                    // 70
+         if (DEBUG) { print("debug on") }       // removed entirely
+         return pick(x > 50, x / 7, x * 1000) + 1
+     }
+     // main compiles to:  mov eax, 11; ret
+     ```
+
+     `-O0` folds nothing. Constant `const` globals are folded by the
+     frontend in every build (section 4).
    - `fold`: `local_addr x; push k; add` becomes `local_addr x+k` when it
      stays inside x's slot.
    - `copies`: a struct temporary that is a copy of another non-escaping

@@ -157,7 +157,7 @@ enum ast_kind_t
     AST_INIT_ITEM,   // name ("" for positional); children: [value]
     AST_FSTRING,     // children: alternating AST_STR_LIT / expr parts
 
-    // type nodes (types are parsed as ast, resolved in ir.hpp so that
+    // type nodes (types are parsed as ast, resolved in sema.hpp so that
     // template parameters can be substituted at instantiation time)
     AST_TYPE_NAME,   // name ("int", "vec_t", template param "T"); children: template args
     AST_TYPE_PTR,    // children: [inner]
