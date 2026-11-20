@@ -83,8 +83,8 @@ an expression *after* preprocessing, so macros don't expand inside holes. A
   braces and newlines. An error inside a hole points at its own line and
   column.
 - `\{` and `\}` are literal braces.
-- Every f-string is a fresh allocation (6.9), even one with no holes, so
-  constant multiline text costs an `alloc` each time it is evaluated.
+- Where an f-string lives (stack temporary or heap string) is described in
+  6.9.
 
 **Newline tracking:** every token records whether a newline came before it.
 The statement and expression rules in 3.2 depend on this.
@@ -346,7 +346,7 @@ could be observed.
 | `a = b` (scalar or struct) | **`b` first, then the address of `a`** (verified: `a[bump()] = bump()` writes the first `bump()` result into slot 2) |
 | `a op= b` | address of `a` (once), load `a`, then `b` |
 | `x++`, `++x` | address once; load; add; store |
-| function call `f(x, y)` | arguments left to right, then default arguments left to right, then the call |
+| function call `f(x, y)` | arguments left to right as written (named ones too), then omitted defaults in parameter order, then the call |
 | UFCS `o.f(x)` | `o` (its address) is argument 0, so it is evaluated first |
 | call through a value `fp(x)` / `s.field(x)` | arguments left to right, **then** the callee expression |
 | `__ccall(fn, a, b)` | `a`, `b`, then `fn` |
@@ -539,8 +539,41 @@ a += b                     // error: compound assignment is not rewritten for st
 
 ### 6.9 f-strings
 
-An f-string evaluates its holes left to right and yields a **fresh string**,
-allocated with `alloc`, which the caller may `free`.
+An f-string evaluates its holes left to right. **Where the string lives
+depends on how it is used, and you never have to guess:**
+
+- **Passed straight to a function that only reads it, it is a temporary.**
+  `print(f"...")`, `len(f"...")`, `str_eq(f"...", s)` and `log(f"...")` all
+  qualify. It is built in a stack buffer and released automatically when
+  the call returns. There is nothing to free, and nothing allocated unless
+  the text passes 80 bytes (then a spill buffer is used and freed right
+  after the call).
+- **Bound with `let`, it is a scoped heap string.** `let s = f"..."` is a
+  fresh block from `alloc` at its exact size, freed automatically when the
+  block that declares it ends (9.5). Don't `free` it: that's a compile
+  error.
+- **Returned, or passed to a function that keeps it, it is a heap string
+  the receiver owns.** That covers `return f"..."` (the caller owns the
+  result) and `remember(f"...")`. Whoever keeps it frees it.
+
+Rule of thumb: **hand it to a call and it is gone after the call; name it and
+it is gone at the end of the block; return it and the caller owns it.**
+
+The compiler decides "only reads it" from the called function's body (no
+annotations). A `char *` parameter is *kept* if the function might hold the
+pointer after it returns, which happens when it:
+- stores it in a global, field or array element;
+- returns it;
+- captures it in a lambda;
+- takes its address or casts it to an integer;
+- passes it to `free`/`realloc`, to a function value, or to any function
+  whose parameter is kept.
+
+Local copies (`let p = s; p++`) are followed, and reads (`s[i]`, `*p`,
+comparisons, holes of other f-strings) are fine. When the compiler can't
+tell (recursion back into the same parameter, calls through function
+pointers), it picks the heap. So a temporary can never dangle; the worst
+case is a string you have to free.
 
 How a hole becomes text:
 - A hole of a built-in type (`int uint float bool char char*`) is formatted
@@ -574,8 +607,26 @@ struct pt_t { int x; int y }
 char * to_str(pt_t p) => f"({p.x}, {p.y})"
 pt_t p = {1, 2}
 print(f"p = {p}")          // p = (1, 2): through your to_str
-let s = f"{n} items"       // a fresh string: free it when done
-free(s)
+let s = f"{n} items"       // named: freed when this block ends
+```
+
+Temporaries versus owned strings:
+
+```c
+char * last                              // a global
+void remember(char * s) { last = s }     // keeps s: callers pass heap strings
+int vowels(char * s) {                   // only reads s: callers pass temporaries
+    let n = 0
+    for (let p = s; *p; p++) if (*p == 'a' || *p == 'e') n++
+    return n
+}
+
+for (i in 0..1000000) {
+    print(f"row {i}")                    // temporary: no alloc, nothing to free
+    let v = vowels(f"name {i}")          // temporary too
+}
+remember(f"kept {42}")                   // heap: remember keeps it (and must free it)
+let msg = f"total {n}"                   // named: freed at the end of the block
 ```
 
 ### 6.10 `sizeof(T)`
@@ -665,8 +716,12 @@ innermost switch). Using them outside one is an error.
 - **Names in a defer resolve where the defer is written**, not where it
   runs: a `return` inside an inner block that declares its own `x` does not
   change which `x` an outer defer means.
-- Inside a defer body these are errors: `defer`, `return`, and
-  `break`/`continue` that would leave the defer body.
+- Inside a defer body these are errors: `defer`, `return`, `break` and
+  `continue`.
+- `defer free(p)` makes `p` auto-freed, with the ownership checks of 9.5: a
+  later `free(p)`, `return p`, storing `p` where it outlives the block, or
+  `p++` / `p += n` is a compile error. `p = realloc(p, n)` is fine, because
+  the defer then frees the new block.
 
 Declarations and loops:
 
@@ -764,7 +819,17 @@ defer print(x)          // means this x, wherever the defer runs
 - `R1, R2 name(...)` returns a tuple `(R1, R2)`.
 - Default values must be trailing. They are evaluated **at each call site,
   in the caller**, every time the call runs. A reference parameter cannot have
-  a default.
+  a default. A struct parameter's default may be an initializer list
+  (`pt_t p = {0, 0}`). A lambda parameter cannot have a default, because a
+  function value doesn't carry its defaults.
+- **Named arguments**, Python style: `f(a, name = value)`. Named arguments
+  come after all positional ones, in any order, and may skip defaulted
+  parameters in between. Naming an unknown parameter, giving one twice, or
+  leaving out one with no default is an error. Overload resolution only
+  considers functions that have parameters with those names.
+- Arguments are evaluated in the order they are written, then the omitted
+  defaults in parameter order. Named arguments only work in calls to declared
+  functions, not to builtins or function values.
 - Array parameters decay to pointers.
 - Parameter passing:
   - scalars by value;
@@ -785,6 +850,29 @@ let n = 5
 grow(n)                                // n == 10
 grow(5)                                // error: no matching function (a reference needs an lvalue)
 print(add(1))                          // 11
+```
+
+Defaults and named arguments:
+
+```c
+struct pt_t { int x; int y }
+
+char * greet(char * name, char * greeting = "hello", bool loud = false) =>
+    loud ? f"{greeting}, {name}!" : f"{greeting} {name}"
+int area(pt_t p = {3, 4}, int scale = 1) => p.x * p.y * scale
+
+print(greet("ada"))                                // hello ada
+print(greet("ada", loud = true))                   // hello, ada!  (skips greeting)
+print(greet(loud = true, name = "bob", greeting = "hi"))  // hi, bob!  (any order)
+print(area())                                      // 12: the {3, 4} default
+print(area(scale = 2))                             // 24
+pt_t q = {5, 6}
+print(q.area(scale = 10))                          // 300: works with UFCS too
+
+greet("ada", lod = true)     // error: cannot call 'greet': no parameter named 'lod'
+greet(loud = true, "ada")    // error: a positional argument cannot follow a named one
+greet(loud = true)           // error: cannot call 'greet': missing argument for parameter 'name'
+let f = (int a, int b = 2) => a + b  // error: a lambda parameter cannot have a default
 ```
 
 ### 8.2 Overload resolution
@@ -984,7 +1072,10 @@ int n = {5}                                     // a scalar in braces
   blocks have no header of their own. A freed block goes on its class's free
   list and is zeroed again when reused.
 - Bigger blocks get their own `mmap`, with a header in the first 32 bytes of
-  a 64 KiB-aligned base, and `free` unmaps them. (On Windows the unmap is a
+  a 64 KiB-aligned base. `free` keeps up to 8 freed mappings (each up to 16
+  MiB) in a cache that the next big `alloc` of a similar size reuses,
+  re-zeroing only the part that was used. A loop that allocates and frees a
+  big array costs no system calls. Mappings past the cache are unmapped. (On Windows the unmap is a
   no-op: the shim has no `munmap`.)
 - **Threads:** the heap is thread-safe. `spawn` sets std's `__threaded`, and
   from then on `alloc` and `free` take a spin lock. Single-threaded programs
@@ -996,8 +1087,9 @@ int n = {5}                                     // a scalar in braces
   bytes up, and with an inline loop below that.
 - **Every std function that returns a string returns a fresh block** the
   caller may free: `to_str`, `format`, `hex`, `concat`, `substr`,
-  `read_file`, f-strings. That includes `to_str(char *)`, which returns a
-  copy, and `to_str(bool)`.
+  `read_file`. That includes `to_str(char *)`, which returns a copy, and
+  `to_str(bool)`. An f-string is a fresh block only when you keep it; handed
+  straight to a call that only reads it, it is a stack temporary (6.9).
 - **Standard output is buffered when it is not a terminal** (a file or a
   pipe): `print` and `putstr` collect output in a 4 KiB buffer, written a
   buffer at a time, like C's stdio. On a terminal every line goes out at
@@ -1022,6 +1114,96 @@ print(s)
 free(s)
 
 for (let i = 0; i < 1000000; i++) print(i)   // to a file or pipe: ~250 writes, not a million
+```
+
+### 9.5 Ownership: scoped heap memory and compile-time checks
+
+Memory is managed as in C, by `alloc` / `free` (fast, explicit, no garbage
+collector, no reference counts). The compiler makes the common cases
+automatic and refuses the usual memory bugs at compile time. All checks run
+at compile time, and an automatic free is the same `free` call you would have
+written, so there is no runtime cost.
+
+**Scoped heap values.** A `let` (or typed declaration) initialized with a
+fresh heap value *owns* it. The value is freed when the block that declares
+it ends, on every way out (falling off the end, `return`, `break`,
+`continue`), like an implicit `defer free(x)`:
+- `let s = f"..."`: a string;
+- `let a = int[n]`: `n` zeroed elements on the heap, typed `int *`. It works
+  for any element type: `float[n]`, `char[n]`, `char *[n]`, `pt_t[n]`, and a
+  template's `T[n]`. `n` may be any integer expression.
+
+At top level (a global), these values simply live until the program ends.
+
+**Manual memory.** `alloc(n)` returns a block that is yours to `free`. Write
+`defer free(p)` right after it to get the same scoped behavior and checks.
+`T[n]` or `f"..."` used as a plain expression, not bound by `let` (for
+example `return int[n]` or `make(int[n])`), is a fresh heap block that
+whoever receives it owns.
+
+**What the compiler refuses**, each with an error that names the fix:
+
+| code | error |
+|---|---|
+| `free(s)` where `s` is scoped or `defer free`d | it is already freed automatically |
+| `free(p); free(p)` | double free: 'p' was already freed on line N |
+| `free(p); p[0] = 1` | use of 'p' after free (until `p` is assigned again) |
+| `return s` (or `s + 1`, or an alias `t = s`) | returning it leaves a dangling pointer |
+| `global = s`, `obj->name = s`, `arr[i] = s` | storing it here leaves a dangling pointer |
+| `outer = s` where `outer` is declared outside `s`'s block | 'outer' outlives 's' |
+| `s = ...`, `s++`, `s += 1` on a scoped value | it can't be moved or reassigned; walk a copy (`let p = s`) |
+| `keep(s)` where `keep` stores or frees its parameter | pass a copy (`to_str(s)`) |
+| `free("literal")`, `free(&x)`, `free(buf)` (a fixed array) | not a block from alloc |
+| `alloc(-1)`, `int[-4]` | negative size |
+| defining `alloc`, `free` or `realloc` yourself | part of the language's memory core |
+| `return` / `break` / `continue` / `defer` inside a defer | not allowed inside defer |
+
+Aliases are followed: `let p = s` gives `p` the same restrictions, except
+that `p` may move (`p++`). Whether a function "stores or frees" its
+parameter comes from its body (the same analysis as 6.9). Only a definite
+store or free is an error; when the compiler can't tell (a call through a
+function value, recursion), the call is allowed.
+
+Every function in your program is compiled and checked, even one nothing
+calls. Library functions are compiled only when used.
+
+**Limits.** These are checks, not a proof. Memory can still be misused
+through raw pointers the compiler can't follow: a pointer cast to an
+integer and back, a struct copy holding a scoped pointer that is returned,
+or a pointer kept in a block that outlives it. A double `free` through two
+different manual pointers (`let q = p; free(p); free(q)` on an `alloc`
+block) is not caught, and corrupts the heap as in C. The runtime check
+`free` makes ("not a block from alloc") remains as a backstop.
+
+```c
+struct pt_t { int x; int y }
+
+int total(int * a, int n) { let t = 0; for (i in 0..n) t += a[i]; return t }
+char * label(int i) => f"item {i}"          // returned: the caller owns it
+
+int main() {
+    for (i in 0..1000000) {
+        let name = f"arthur {i}"            // freed at the end of each iteration
+        let data = int[10000]               // zeroed, freed at the end of the iteration
+        let pts  = pt_t[4]
+        data[9999] = i
+        pts[3].y = 7
+        if (i == 5) continue                // still freed: every exit runs it
+        print(f"{name} {total(data, 10000)}")
+    }
+
+    let buf = alloc(64)                     // manual
+    defer free(buf)
+    buf = realloc(buf, 4096)                // fine: the defer frees the new block
+
+    let l = label(3)                        // a heap string the caller owns
+    print(l)
+    free(l)                                 // manual, since label() made it
+
+    let s = f"x"
+    free(s)          // error: free of 's': it is freed automatically when its block ends
+    return 0
+}
 ```
 
 ## 10. Program startup and exit

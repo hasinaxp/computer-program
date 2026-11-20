@@ -106,6 +106,8 @@ struct source_file_t
 
 // where a token came from. every token / ast node keeps one of these so any
 // stage of the compiler can produce a precise error message.
+static const char * g_lib_dir = "lib"; // library includes (std.cp, thread.cp) live here
+
 struct src_pos_t
 {
     source_file_t * file;

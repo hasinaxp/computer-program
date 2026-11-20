@@ -404,8 +404,8 @@ static ast_node_t * parse_params(parser_t & p)
             type = ptr;
         }
         add_child(param, type);
-        if (match_punct(p, "="))                 // default value: int b = 10
-            add_child(param, parse_assign_expr(p));
+        if (match_punct(p, "="))                 // default value: int b = 10, pt_t p = {1, 2}
+            add_child(param, parse_initializer(p));
         add_child(params, param);
         if (!is_punct(p, ")")) expect_punct(p, ",");
     }
@@ -419,6 +419,9 @@ static ast_node_t * parse_lambda(parser_t & p)
     ast_node_t * lambda = make_node(AST_LAMBDA, cur(p).pos);
     lambda->is_lambda = true;
     ast_node_t * params = parse_params(p);
+    for (int i = 0; i < params->children.count; i++) // a function value carries no defaults
+        if (params->children[i]->children.count > 1)
+            error_at(params->children[i]->pos, "a lambda parameter cannot have a default");
     expect_punct(p, "=>");
     add_child(lambda, params);
     if (is_punct(p, "{"))
@@ -479,6 +482,17 @@ static ast_node_t * parse_primary(parser_t & p)
             if (match_kw(p, "true"))  { ast_node_t * n = make_node(AST_BOOL_LIT, pos); n->int_val = 1; return n; }
             if (match_kw(p, "false")) { ast_node_t * n = make_node(AST_BOOL_LIT, pos); n->int_val = 0; return n; }
             if (match_kw(p, "null"))  { return make_node(AST_NULL_LIT, pos); }
+            if (is_type_keyword(tok.text)) // int[n], char*[n]: a zeroed heap array
+            {
+                ast_node_t * n = make_node(AST_NEW_ARRAY, pos);
+                add_child(n, parse_type(p));
+                expect_punct(p, "[");
+                p.paren_depth++;
+                add_child(n, parse_expr(p));
+                p.paren_depth--;
+                expect_punct(p, "]");
+                return n;
+            }
             if (match_kw(p, "sizeof"))
             {
                 expect_punct(p, "(");
@@ -541,7 +555,15 @@ static ast_node_t * parse_postfix(parser_t & p)
             p.paren_depth++;
             while (!is_punct(p, ")"))
             {
-                add_child(call, parse_assign_expr(p));
+                if (cur(p).kind == TOK_IDENT && tok_is_punct(peek(p, 1), "=")) // f(x, name = v)
+                {
+                    ast_node_t * named = make_node(AST_NAMED_ARG, cur(p).pos);
+                    named->name = cur(p).text;
+                    advance(p); advance(p);
+                    add_child(named, parse_assign_expr(p));
+                    add_child(call, named);
+                }
+                else add_child(call, parse_assign_expr(p));
                 if (!is_punct(p, ")")) expect_punct(p, ",");
             }
             p.paren_depth--;
@@ -1153,6 +1175,7 @@ static const char * ast_kind_name(ast_kind_t kind)
         "init_list", "init_item", "fstring",
         "type_name", "type_ptr", "type_ref", "type_array", "type_fn",
         "type_tuple", "let_tuple", "tuple_lit", "defer", "for_in", "enum",
+        "named_arg", "new_array",
     };
     return names[kind];
 }

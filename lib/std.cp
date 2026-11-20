@@ -90,8 +90,32 @@ void __new_span(int c)
     __span_end[c] = span + __SPAN
 }
 
+// big blocks: header words [magic, raw mapping, mapping size, bytes used].
+// "used" is the most the block was ever sized to (alloc / realloc): past it
+// the memory is still zero. freed mappings wait in a small cache, so a loop
+// allocating and freeing big arrays reuses one instead of mmap + munmap each
+// time; reuse zeroes only the used part.
+char * __big_cache[8]
+
 char * __alloc_big(int n)
 {
+    __heap_acquire()
+    for (let i = 0; i < 8; i++)
+    {
+        let b = __big_cache[i]
+        if (b == null) continue
+        let h = (int *)b
+        let cap = h[1] + h[2] - (int)b - 32
+        if (cap >= n && cap <= 4 * n + 2 * __SPAN)
+        {
+            __big_cache[i] = null
+            __heap_release()
+            if (h[3] > 0) memset(b + 32, 0, h[3])
+            h[3] = n
+            return b + 32
+        }
+    }
+    __heap_release()
     let total = (n + 32 + 2 * __SPAN + 4095) & -4096
     let raw = alloc_pages(total)
     let base = (char *)(((int)raw + __SPAN - 1) & -__SPAN)
@@ -99,6 +123,7 @@ char * __alloc_big(int n)
     h[0] = __SPAN_MAGIC
     h[1] = (int)raw
     h[2] = total
+    h[3] = n
     return base + 32
 }
 
@@ -142,6 +167,18 @@ void free(char * p)
     {
         if (p != span + 32) __panic("free: not a block from alloc")
         let h = (int *)span
+        if (h[2] <= 16 << 20)       // keep it for the next big alloc
+        {
+            __heap_acquire()
+            for (let i = 0; i < 8; i++)
+                if (__big_cache[i] == null)
+                {
+                    __big_cache[i] = span
+                    __heap_release()
+                    return
+                }
+            __heap_release()
+        }
         syscall(11, h[1], h[2])     // munmap
         return
     }
@@ -175,7 +212,11 @@ char * realloc(char * p, int n)
     let have = __block_size(p)
     if (n <= have)
     {
-        if (n >= 0 && n < have) memset(p + n, 0, have - n)
+        let h = (int *)((int)p & -__SPAN)
+        let big = (h[0] & 65535) == 0
+        let dirty = big ? h[3] : have   // a big block is zero past its used part
+        if (n >= 0 && n < dirty) memset(p + n, 0, dirty - n)
+        if (big && n > h[3]) h[3] = n
         return p
     }
     let q = alloc(n)
@@ -306,6 +347,16 @@ void __sb_char(__sb_t & b, char c)
 }
 
 void __sb_drop(__sb_t & b) { if (b.cap > 0 && b.buf != b.small) free(b.buf) }
+
+// an f-string handed straight to a function that only reads it: the text
+// stays in the builder (on the stack while it fits in `small`), and the
+// compiler calls __sb_drop once the call returns. nothing to free.
+char * __sb_view(__sb_t & b)
+{
+    if (b.len + 1 > b.cap) __sb_grow(b, b.len + 1)
+    b.buf[b.len] = '\0'
+    return b.buf
+}
 
 char * __sb_finish(__sb_t & b)
 {

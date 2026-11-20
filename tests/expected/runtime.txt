@@ -19,6 +19,18 @@ d 0
 <b>
   ada! {x} 123   15
 </b> one line
+123
+123
+12
+24
+temporary 0 reuses the stack ........................................
+temporary 1 reuses the stack ........................................
+temporary 2 reuses the stack ........................................
+kept 1
+3
+7
+1005445
+z
 to stdout
 to stderr
 putstr

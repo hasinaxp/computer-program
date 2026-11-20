@@ -9,11 +9,12 @@ int main()
     // freed blocks are reused, and come back zeroed
     let a = alloc(40)
     for (let i = 0; i < 40; i++) a[i] = (char)(i + 1)
+    let old = (int)a
     free(a)
     let b = alloc(40)
     let nonzero = 0
     for (let i = 0; i < 40; i++) if (b[i] != '\0') nonzero++
-    print(f"reused: {a == b}  nonzero bytes: {nonzero}")
+    print(f"reused: {old == (int)b}  nonzero bytes: {nonzero}")
 
     // every size class and the big path
     let total = 0
@@ -48,8 +49,7 @@ int main()
     for (let i = 0; i < 100000; i++)
     {
         let s = f"item {i:6} = {i * 2.5:.1} {i % 2 == 0} {(char)('a' + i % 26)}"
-        sum += len(s)
-        free(s)
+        sum += len(s)       // s is freed at the end of each iteration
     }
     print(f"f-strings: {sum}")
 
@@ -59,7 +59,8 @@ int main()
     print(f"empty: [{empty}] [{empty:3}] [{empty:-2}]")
 
     free(null)
-    free("not from alloc")
+    let lit = "not from alloc"   // a literal written directly is a compile error
+    free(lit)                     // through a variable: caught at run time
     print("never printed")
     return 0
 }

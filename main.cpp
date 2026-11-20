@@ -76,6 +76,7 @@ int main(int argc, char ** argv)
     // 1. preprocess (includes + macros) and lex
     preprocessor_t pp = {};
     pp.lib_dir = lib_dir;
+    g_lib_dir  = lib_dir;
     pp.no_std  = no_std;
     list_t<token_t> tokens = preprocess_file(pp, in_path);
 

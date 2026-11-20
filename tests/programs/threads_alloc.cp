@@ -10,7 +10,6 @@ void worker(int id)
     {
         let s = f"{id}:{i}"
         sum += len(s)
-        free(s)
         let p = (int *)alloc(64)
         p[7] = i
         sum += p[7] - i

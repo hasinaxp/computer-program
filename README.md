@@ -165,6 +165,7 @@ enum weekday_t { monday, tuesday, saturday = 10, sunday }   // int constants
 char * describe(int day, char * suffix = "!")   // trailing defaults
 describe(monday)          // uses "!"
 describe(friday, "!!!")
+describe(suffix = "?", day = monday)   // named arguments, any order, python style
 ```
 
 ### Structs, initializer lists, methods (UFCS)
@@ -262,6 +263,25 @@ let m = f"line one
 line two: {concat(s, "!")}"               // f-strings may span lines; quotes nest in {}
 len(s)  concat(a, b)  substr(s, 1, 3)  str_eq(a, b)  parse_int(s)  starts_with(...)
 ```
+
+**Memory: C speed, compiler-checked.** There is no garbage collector; the
+compiler places the frees and refuses the usual bugs:
+
+```c
+{
+    let name = f"arthur {2 + 1}"   // heap string, freed when this block ends
+    let data = int[10000]          // 10000 zeroed ints on the heap, freed at block end
+    print(f"{name} {data[0]}")     // a temporary f-string: on the stack, gone after the call
+    let p = alloc(64)              // manual memory...
+    defer free(p)                  // ...freed at block end, with the same checks
+}
+```
+
+At compile time it rejects double frees, use after `free`, returning or
+storing a scoped value where it would dangle, freeing literals, arrays or
+`&x`, and handing a scoped value to a function that keeps or frees it.
+Every function in your program is checked, even one nothing calls. Details
+are in the manual, section 9.5.
 
 f-strings take python style format specs after a `:` in the hole:
 

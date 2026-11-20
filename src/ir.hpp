@@ -197,6 +197,7 @@ static bool g_safe_mode = false;
 
 struct sema_t
 {
+    ptrmap_t               escape_state; // AST_PARAM -> 1 analyzing, 2 reads, 3 maybe keeps, 4 keeps
     list_t<ast_node_t*>    func_srcs;    // AST_FUNC decls (incl. templates & operators)
     list_t<ast_node_t*>    struct_srcs;  // AST_STRUCT decls (incl. templates)
     list_t<struct_info_t*> structs;      // resolved / instantiated structs
@@ -224,11 +225,17 @@ struct sema_t
     int                    str_cap;
 };
 
+struct scope_t;
 struct local_t
 {
     const char * name;
     type_t *     type;
-    int          offset; // rbp relative: params > 0, locals < 0
+    int          offset;     // rbp relative: params > 0, locals < 0
+    char         auto_free;  // 'o': owns a scoped heap block (let s = f"..." / T[n]),
+                             // 'd': freed by a `defer free(x)`, 'a': points into
+                             // one of those (let p = s), 0: none of these
+    scope_t *    freed_in;   // set by a `free(x)` statement, until that block ends
+    int          freed_line;
 };
 
 struct scope_t
@@ -252,6 +259,7 @@ struct infer_entry_t
 
 struct genfn_t // per-function generation state
 {
+    const char *      fs_view_builder; // builder of the last f-string generated as a view
     sema_t *          sema;
     ir_func_t *       out;
     func_inst_t *     inst;      // null for __global_init
@@ -838,12 +846,41 @@ struct candidate_t
     int               cost;
 };
 
-// resolve `name(arg_types...)` over all declared functions.
+// which argument fills each parameter: positional ones in order, named ones
+// (names[a] != 0) by name, the rest must have defaults. slot[k] is the
+// argument index for parameter k, or -1. returns 0, or why the call can't fit.
+static const char * map_args(ast_node_t * params, list_t<const char*> * names, int nargs, int * slot)
+{
+    int n = params->children.count;
+    for (int k = 0; k < n; k++) slot[k] = -1;
+    for (int a = 0; a < nargs; a++)
+    {
+        const char * nm = names ? (*names)[a] : 0;
+        int k = a;
+        if (nm)
+        {
+            for (k = 0; k < n && !str_eq(params->children[k]->name, nm); k++) {}
+            if (k == n) return str_format("no parameter named '%s'", nm);
+        }
+        else if (k >= n) return str_format("takes at most %d argument(s), got %d", n, nargs);
+        if (slot[k] >= 0) return str_format("parameter '%s' is given twice", params->children[k]->name);
+        slot[k] = a;
+    }
+    for (int k = 0; k < n; k++)
+        if (slot[k] < 0 && params->children[k]->children.count < 2)
+            return str_format("missing argument for parameter '%s'", params->children[k]->name);
+    return 0;
+}
+
+// resolve `name(arg_types...)` over all declared functions. `names` holds
+// each argument's name (0 when positional), or is null when none are named.
 static bool resolve_overload(sema_t & sema, const char * name,
                              list_t<type_t*> & arg_types, list_t<bool> & arg_lvalue,
                              bool ufcs_obj, src_pos_t pos, bool required,
-                             candidate_t * out)
+                             candidate_t * out, list_t<const char*> * names = 0)
 {
+    int seen = 0;              // functions with this name, for a precise error
+    const char * why = 0;      // why the only one didn't fit
     candidate_t best = {};
     best.cost = 1 << 30;
     int best_count = 0;
@@ -853,10 +890,12 @@ static bool resolve_overload(sema_t & sema, const char * name,
     {
         ast_node_t * fn = sema.func_srcs[i];
         ast_node_t * params = func_params_node(fn);
-        int required = 0; // parameters without default values
-        for (int k = 0; k < params->children.count; k++)
-            if (params->children[k]->children.count < 2) required = k + 1;
-        if (arg_types.count < required || arg_types.count > params->children.count) continue;
+        int np = params->children.count;
+        int slot_buf[16];
+        int * slot = np <= 16 ? slot_buf : (int*)malloc(sizeof(int) * (size_t)np);
+        seen++;
+        why = map_args(params, names, arg_types.count, slot);
+        if (why) { if (slot != slot_buf) free(slot); continue; }
 
         candidate_t cand = {};
         cand.node = fn;
@@ -864,16 +903,18 @@ static bool resolve_overload(sema_t & sema, const char * name,
 
         if (fn->template_params.count)
         {
-            for (int a = 0; a < arg_types.count && ok; a++)
+            for (int k = 0; k < np && ok; k++)
             {
+                int a = slot[k];
+                if (a < 0) continue;
                 type_t * arg = arg_types[a];
                 if (arg->kind == TYPE_REF) arg = arg->inner;
                 // ufcs object: `s.push(x)` hands a stack_t<int>* to a
                 // `stack_t<T> &` parameter - unify against the pointee.
                 if (ufcs_obj && a == 0 && arg->kind == TYPE_PTR
-                    && params->children[a]->children[0]->kind == AST_TYPE_REF)
+                    && params->children[k]->children[0]->kind == AST_TYPE_REF)
                     arg = arg->inner;
-                ok = unify_type(sema, params->children[a]->children[0], arg,
+                ok = unify_type(sema, params->children[k]->children[0], arg,
                                 fn->template_params, cand.bindings);
             }
             if (ok && cand.bindings.count != fn->template_params.count) ok = false;
@@ -881,9 +922,11 @@ static bool resolve_overload(sema_t & sema, const char * name,
             if (ok)
             {
                 // template params must still respect ref lvalue rules
-                for (int a = 0; a < arg_types.count && ok; a++)
+                for (int k = 0; k < np && ok; k++)
                 {
-                    ast_node_t * pt = params->children[a]->children[0];
+                    int a = slot[k];
+                    if (a < 0) continue;
+                    ast_node_t * pt = params->children[k]->children[0];
                     if (pt->kind == AST_TYPE_REF && !arg_lvalue[a]
                         && arg_types[a]->kind != TYPE_STRUCT
                         && !(ufcs_obj && a == 0))
@@ -894,15 +937,18 @@ static bool resolve_overload(sema_t & sema, const char * name,
         else
         {
             cand.cost = 0;
-            for (int a = 0; a < arg_types.count && ok; a++)
+            for (int k = 0; k < np && ok; k++)
             {
-                type_t * pt = resolve_type(sema, params->children[a]->children[0], cand.bindings);
+                int a = slot[k];
+                if (a < 0) continue;
+                type_t * pt = resolve_type(sema, params->children[k]->children[0], cand.bindings);
                 if (pt->kind == TYPE_ARRAY) pt = type_ptr(pt->inner);
                 int c = conv_cost(arg_types[a], pt, arg_lvalue[a], ufcs_obj && a == 0);
                 if (c < 0) ok = false;
                 else cand.cost += c;
             }
         }
+        if (slot != slot_buf) free(slot);
         if (!ok) continue;
 
         if (cand.cost < best.cost) { best = cand; best_count = 1; }
@@ -912,9 +958,14 @@ static bool resolve_overload(sema_t & sema, const char * name,
     if (best_count == 0)
     {
         if (!required) return false;
+        if (seen == 1 && why) error_at(pos, "cannot call '%s': %s", name, why);
         sb_t sb = {};
         for (int i = 0; i < arg_types.count; i++)
-            sb_printf(sb, "%s%s", i ? ", " : "", type_to_string(arg_types[i]));
+        {
+            sb_printf(sb, "%s", i ? ", " : "");
+            if (names && (*names)[i]) sb_printf(sb, "%s = ", (*names)[i]);
+            sb_printf(sb, "%s", type_to_string(arg_types[i]));
+        }
         error_at(pos, "no matching function '%s(%s)'", name, sb_finish(sb));
     }
     if (best_count > 1)
@@ -923,11 +974,215 @@ static bool resolve_overload(sema_t & sema, const char * name,
     return true;
 }
 
+// ---- can a pointer parameter outlive the call? ------------------------------
+//
+// an f-string passed straight to a parameter that only reads it is built on
+// the stack and released when the call returns: print(f"...") never touches
+// the heap and leaves nothing to free. a parameter *escapes* when the function
+// may keep the pointer past its return: stores it in a global, a field or an
+// array, returns it, captures it in a lambda, takes its address, casts it, or
+// hands it to a function (or function value) that may keep it. local copies
+// (let p = s; p++) are followed. anything the walk doesn't understand counts
+// as escaping, and so does recursion back into a parameter being analyzed: a
+// wrong answer costs one allocation, never a dangling pointer.
+
+// 0: only reads it, 1: might keep it (or can't tell), 2: definitely keeps it
+// (stores it somewhere lasting, or frees it)
+static int param_keep_code(sema_t & sema, ast_node_t * fn, int k);
+static bool param_escapes(sema_t & sema, ast_node_t * fn, int k) { return param_keep_code(sema, fn, k) != 0; }
+static bool param_keeps(sema_t & sema, ast_node_t * fn, int k)   { return param_keep_code(sema, fn, k) == 2; }
+
+static bool name_in(list_t<const char*> & l, const char * n)
+{
+    for (int i = 0; i < l.count; i++) if (str_eq(l[i], n)) return true;
+    return false;
+}
+
+// may the function `name` keep the argument at position k (or named pname)?
+// every overload that could take a pointer there must only read it. returns
+// a keep code (see param_keep_code), the worst over the overloads.
+static int callee_keeps(sema_t & sema, const char * name, int k, const char * pname)
+{
+    if (str_eq(name, "syscall") || str_eq(name, "__memcpy") || str_eq(name, "__memset")) return 0;
+    if (str_eq(name, "free") || str_eq(name, "realloc")) return 2; // takes ownership
+    int * head = strmap_find(sema.func_by_name, name);
+    if (!head) return 1;
+    int worst = 0;
+    for (int i = *head; i >= 0; i = sema.func_next[i])
+    {
+        ast_node_t * fn = sema.func_srcs[i];
+        ast_node_t * params = func_params_node(fn);
+        int pk = k;
+        if (pname)
+        {
+            pk = -1;
+            for (int j = 0; j < params->children.count; j++)
+                if (str_eq(params->children[j]->name, pname)) pk = j;
+        }
+        if (pk < 0 || pk >= params->children.count) continue;
+        ast_node_t * t = params->children[pk]->children[0];
+        if (t->kind == AST_TYPE_REF) { if (worst < 1) worst = 1; continue; }
+        bool generic = t->kind == AST_TYPE_NAME && name_in(fn->template_params, t->name);
+        if (t->kind != AST_TYPE_PTR && !generic) continue; // can't hold a pointer
+        int c = param_keep_code(sema, fn, pk);
+        if (c > worst) worst = c;
+    }
+    return worst;
+}
+
+struct escape_t
+{
+    sema_t *            sema;
+    list_t<const char*> aliases; // the parameter and locals that copied it
+    list_t<const char*> locals;  // every local name in the function
+    bool                grew;
+    int                 code;    // worst keep code seen so far
+};
+
+static int child_index(ast_node_t * p, ast_node_t * c)
+{
+    for (int i = 0; i < p->children.count; i++) if (p->children[i] == c) return i;
+    return -1;
+}
+
+static void add_alias(escape_t & e, const char * name)
+{
+    if (!name_in(e.aliases, name)) { push(e.aliases, name); e.grew = true; }
+}
+
+static bool is_function_value(escape_t & e, const char * name)
+{
+    return name_in(e.locals, name) || find_global(*e.sema, name);
+}
+
+// path[at] holds the pointer (an alias, or arithmetic on one). what keep code does
+// this use give (0 safe, 1 maybe, 2 stored)?
+static int escape_use(escape_t & e, list_t<ast_node_t*> & path, int at)
+{
+    for (; at > 0; at--)
+    {
+        ast_node_t * cur = path[at], * p = path[at - 1];
+        int idx = child_index(p, cur);
+        switch (p->kind)
+        {
+            case AST_INDEX: case AST_POSTOP: case AST_EXPR_STMT: case AST_SIZEOF:
+            case AST_FSTRING: case AST_IF: case AST_WHILE: case AST_FOR: case AST_SWITCH:
+                return 0;                           // reads, conditions, a copy of the text
+            case AST_UNOP:
+                return str_eq(p->op, "&") ? 1 : 0;  // *s !s are reads; &s escapes
+            case AST_BINOP:
+                if (str_eq(p->op, "+") || str_eq(p->op, "-")) continue; // still the pointer
+                return 0;                           // comparisons, && ||
+            case AST_TERNARY:
+                if (idx == 0) return 0;
+                continue;                           // the result may be the pointer
+            case AST_CAST: // (int *)(s + i) is still the pointer; (int)s is not followed
+                if (p->children[0]->kind == AST_TYPE_PTR && idx == 1) continue;
+                return 1;
+            case AST_ASSIGN:
+                if (idx == 0) return 0;             // p = ..., p += 1 move the copy
+                if (str_eq(p->op, "=") && p->children[0]->kind == AST_IDENT
+                    && name_in(e.locals, p->children[0]->name))
+                { add_alias(e, p->children[0]->name); continue; }
+                return 2;                           // stored somewhere lasting
+            case AST_VAR:
+                add_alias(e, p->name);              // let p = s
+                return 0;
+            case AST_ARROW:
+                if (idx == 0 && at >= 2 && path[at - 2]->kind == AST_CALL
+                    && child_index(path[at - 2], p) == 0)
+                    return callee_keeps(*e.sema, p->name, 0, 0); // s->f(): ufcs
+                return 0;                           // s->x reads through it
+            case AST_MEMBER:
+                if (idx == 0 && at >= 2 && path[at - 2]->kind == AST_CALL
+                    && child_index(path[at - 2], p) == 0)
+                    return callee_keeps(*e.sema, p->name, 0, 0); // s.f(): ufcs
+                return 1;
+            case AST_CALL:
+            {
+                if (idx == 0) return 1;
+                ast_node_t * callee = p->children[0];
+                if (callee->kind == AST_IDENT && !is_function_value(e, callee->name))
+                    return callee_keeps(*e.sema, callee->name, idx - 1, 0);
+                if (callee->kind == AST_MEMBER || callee->kind == AST_ARROW)
+                    return callee_keeps(*e.sema, callee->name, idx, 0);
+                return 1;                           // a function value: unknown
+            }
+            case AST_NAMED_ARG:
+            {
+                if (at < 2) return 1;
+                ast_node_t * callee = path[at - 2]->children[0];
+                if (callee->kind == AST_IDENT && !is_function_value(e, callee->name))
+                    return callee_keeps(*e.sema, callee->name, -1, p->name);
+                if (callee->kind == AST_MEMBER || callee->kind == AST_ARROW)
+                    return callee_keeps(*e.sema, callee->name, -1, p->name);
+                return 1;
+            }
+            default:
+                return 1;                           // return, init lists, ...
+        }
+    }
+    return 1;
+}
+
+static void escape_walk(escape_t & e, ast_node_t * n, list_t<ast_node_t*> & path, bool in_lambda)
+{
+    if (!n || e.code == 2) return;
+    push(path, n);
+    if (n->kind == AST_IDENT && name_in(e.aliases, n->name))
+    {
+        int c = in_lambda ? 1 : escape_use(e, path, path.count - 1);
+        if (c > e.code) e.code = c;
+    }
+    bool lam = in_lambda || n->kind == AST_LAMBDA || n->is_lambda;
+    for (int i = 0; i < n->children.count && e.code < 2; i++)
+        escape_walk(e, n->children[i], path, lam);
+    path.count--;
+}
+
+static void collect_locals(ast_node_t * n, list_t<const char*> & out)
+{
+    if (!n) return;
+    if (n->kind == AST_VAR || n->kind == AST_FOR_IN) push(out, n->name);
+    if (n->kind == AST_LET_TUPLE)
+        for (int i = 0; i < n->template_params.count; i++) push(out, n->template_params[i]);
+    for (int i = 0; i < n->children.count; i++) collect_locals(n->children[i], out);
+}
+
+static int param_keep_code(sema_t & sema, ast_node_t * fn, int k)
+{
+    ast_node_t * params = func_params_node(fn);
+    ast_node_t * param = params->children[k];
+    int * st = ptrmap_find(sema.escape_state, param);
+    if (st) return *st == 1 ? 1 : *st - 2; // analyzing (recursion): can't tell
+    ptrmap_put(sema.escape_state, param, 1);
+
+    int body_at = fn->kind == AST_LAMBDA || fn->is_lambda ? 1 : 2;
+    int esc = 1;
+    if (fn->children.count > body_at)
+    {
+        escape_t e = {};
+        e.sema = &sema;
+        for (int i = 0; i < params->children.count; i++) push(e.locals, params->children[i]->name);
+        collect_locals(func_body_node(fn), e.locals);
+        push(e.aliases, param->name);
+        list_t<ast_node_t*> path = {};
+        do { e.grew = false; path.count = 0; escape_walk(e, func_body_node(fn), path, false); }
+        while (e.grew && e.code < 2);
+        esc = e.code;
+        free(path.items); free(e.aliases.items); free(e.locals.items);
+    }
+    ptrmap_put(sema.escape_state, param, esc + 2); // 2 reads, 3 maybe, 4 keeps
+    return esc;
+}
+
 // ============================================================================
 // expression / statement generation
 // ============================================================================
 
 static type_t * gen_expr(genfn_t & g, ast_node_t * node);
+static ast_node_t * synth_call(const char * name, src_pos_t pos, ast_node_t * a,
+                               ast_node_t * b = 0, ast_node_t * c = 0);
 static type_t * gen_expr_now(genfn_t & g, ast_node_t * node);
 static type_t * gen_addr(genfn_t & g, ast_node_t * node);
 static void     gen_stmt(genfn_t & g, ast_node_t * node);
@@ -991,6 +1246,9 @@ static bool infer_current(genfn_t & g, infer_entry_t * e)
 
 static type_t * infer_type(genfn_t & g, ast_node_t * node)
 {
+    // an f-string is always a char *. generating it just for that would cost
+    // it a builder slot and fix it as a heap string before the call decides
+    if (node->kind == AST_FSTRING) return type_ptr(type_prim(TYPE_CHAR));
     infer_entry_t * e = infer_slot(g, node, false);
     if (infer_current(g, e)) return e->type;
 
@@ -1143,34 +1401,36 @@ static ast_node_t * synth_ident(const char * name, src_pos_t pos)
 
 // emit the argument pushes for a call with known parameter types.
 // `ufcs_obj` marks args[0] as a UFCS object (T* may feed T& / T params).
+// push the one word that passes `arg` as a parameter of type pt
+static void emit_call_arg(genfn_t & g, type_t * pt, ast_node_t * arg, bool ufcs_first)
+{
+    if (pt->kind == TYPE_REF)
+    {
+        type_t * at = infer_type(g, arg);
+        if (ufcs_first && at->kind == TYPE_PTR)
+            gen_expr(g, arg); // already a pointer: pass through
+        else
+            gen_addr(g, arg);
+    }
+    else if (pt->kind == TYPE_STRUCT)
+    {
+        gen_expr(g, arg); // address of the struct (or T*)
+        int tmp = alloc_temp_of(g, pt);
+        emit(g, IR_LOCAL_ADDR, tmp);
+        emit(g, IR_COPY, type_size(pt)); // by-value: copy into a fresh temp
+    }
+    else
+    {
+        type_t * at = gen_expr(g, arg);
+        emit_conversion(g, at, pt);
+    }
+}
+
 static void emit_call_args(genfn_t & g, list_t<type_t*> & params,
                            list_t<ast_node_t*> & args, bool ufcs_obj)
 {
     for (int i = 0; i < args.count; i++)
-    {
-        type_t * pt = params[i];
-        if (pt->kind == TYPE_REF)
-        {
-            type_t * at = infer_type(g, args[i]);
-            if (ufcs_obj && i == 0 && at->kind == TYPE_PTR)
-                gen_expr(g, args[i]); // already a pointer: pass through
-            else
-                gen_addr(g, args[i]);
-        }
-        else if (pt->kind == TYPE_STRUCT)
-        {
-            type_t * at = gen_expr(g, args[i]); // address of the struct (or T*)
-            (void)at;
-            int tmp = alloc_temp_of(g, pt);
-            emit(g, IR_LOCAL_ADDR, tmp);
-            emit(g, IR_COPY, type_size(pt)); // by-value: copy into a fresh temp
-        }
-        else
-        {
-            type_t * at = gen_expr(g, args[i]);
-            emit_conversion(g, at, pt);
-        }
-    }
+        emit_call_arg(g, params[i], args[i], ufcs_obj && i == 0);
 }
 
 static type_t * finish_call(genfn_t & g, func_inst_t * inst, int pushed_args)
@@ -1184,6 +1444,140 @@ static type_t * finish_call(genfn_t & g, func_inst_t * inst, int pushed_args)
     }
     emit(g, IR_CALL, inst->index, words);
     return inst->ret;
+}
+
+// ---- ownership: scoped heap blocks, free and defer checks ------------------
+//
+// `let s = f"..."` and `let a = int[n]` own a heap block that is freed when
+// their block ends (an implicit `defer free(s)`); `defer free(p)` does the
+// same for a manual alloc. the compiler refuses what would turn either into a
+// dangling pointer or a double free: freeing it again, returning it, storing
+// it somewhere that outlives the block, moving it (s = ..., s++), or handing
+// it to a function that keeps or frees its argument.
+
+static const char * auto_free_why(local_t * l)
+{
+    return l->auto_free == 'o' ? "is freed automatically when its block ends"
+         : l->auto_free == 'd' ? "is freed by its 'defer free'"
+         : "points into a block that is freed when its owner's block ends";
+}
+
+// how many scopes out from the current one `name` is declared (-1: not a local)
+static int local_depth(genfn_t & g, const char * name)
+{
+    int d = 0;
+    for (scope_t * s = g.scope; s; s = s->parent, d++)
+        for (int i = 0; i < s->locals.count; i++)
+            if (str_eq(s->locals[i].name, name)) return d;
+    return -1;
+}
+
+// the auto-freed local a pointer expression is rooted in: s, s + 1, (T*)s, c ? s : t
+static local_t * auto_freed_root(genfn_t & g, ast_node_t * n)
+{
+    for (;;)
+    {
+        if (n->kind == AST_IDENT)
+        {
+            local_t * l = find_local(g, n->name);
+            return l && l->auto_free ? l : 0;
+        }
+        if (n->kind == AST_BINOP && (str_eq(n->op, "+") || str_eq(n->op, "-")))
+        {
+            local_t * l = auto_freed_root(g, n->children[0]);
+            if (l) return l;
+            n = n->children[1];
+        }
+        else if (n->kind == AST_CAST) n = n->children[1];
+        else if (n->kind == AST_TERNARY)
+        {
+            local_t * l = auto_freed_root(g, n->children[1]);
+            if (l) return l;
+            n = n->children[2];
+        }
+        else return 0;
+    }
+}
+
+// `pt_t[n]` / `T[n]` parse as indexing; return the element type node when the
+// base names a type rather than a variable, else null
+static ast_node_t * index_as_type(genfn_t & g, ast_node_t * node)
+{
+    if (node->kind != AST_INDEX || node->children[0]->kind != AST_IDENT) return 0;
+    const char * name = node->children[0]->name;
+    if (find_local(g, name) || find_global(*g.sema, name)) return 0;
+    bool bound = false;
+    for (int i = 0; i < g.bindings.count; i++) if (str_eq(g.bindings[i].name, name)) bound = true;
+    if (!bound && !find_struct_src(*g.sema, name) && !is_enum_name(*g.sema, name)) return 0;
+    ast_node_t * t = make_node(AST_TYPE_NAME, node->children[0]->pos);
+    t->name = name;
+    return t;
+}
+
+// is this initializer a fresh scoped heap block?
+static bool is_owning_expr(genfn_t & g, ast_node_t * n)
+{
+    return n && (n->kind == AST_FSTRING || n->kind == AST_NEW_ARRAY || index_as_type(g, n));
+}
+
+static int64_t const_int(ast_node_t * n, bool * ok)
+{
+    *ok = true;
+    if (n->kind == AST_INT_LIT) return n->int_val;
+    if (n->kind == AST_UNOP && str_eq(n->op, "-") && n->children[0]->kind == AST_INT_LIT)
+        return -n->children[0]->int_val;
+    *ok = false;
+    return 0;
+}
+
+// int[n] / pt_t[n]: n zeroed elements from alloc, typed T*
+static type_t * gen_new_array(genfn_t & g, ast_node_t * type_node, ast_node_t * count, src_pos_t pos)
+{
+    type_t * et = resolve_type(*g.sema, type_node, g.bindings);
+    if (et->kind == TYPE_VOID || et->kind == TYPE_REF)
+        error_at(pos, "cannot make an array of '%s'", type_to_string(et));
+    if (!strmap_find(g.sema->func_by_name, "alloc"))
+        error_at(pos, "'%s[n]' needs std's allocator", type_to_string(et));
+    bool lit;
+    int64_t n = const_int(count, &lit);
+    if (lit && n < 0) error_at(count->pos, "array size is negative (%lld)", (long long)n);
+    type_t * ct = infer_type(g, count);
+    if (!is_int_family(ct)) error_at(count->pos, "array size must be an integer, not '%s'", type_to_string(ct));
+    ast_node_t * bytes = make_node(AST_BINOP, pos);
+    bytes->op = "*";
+    add_child(bytes, count);
+    ast_node_t * sz = make_node(AST_INT_LIT, pos);
+    sz->int_val = type_size(et);
+    add_child(bytes, sz);
+    gen_expr(g, synth_call("alloc", pos, bytes));
+    return type_ptr(et);
+}
+
+// free(x) / realloc(x, n) written by hand: refuse what can't be a live block from alloc
+static void check_free_arg(genfn_t & g, const char * fname, ast_node_t * arg)
+{
+    while (arg->kind == AST_CAST) arg = arg->children[1]; // free((char *)&x) is still &x
+    if (arg->kind == AST_STR_LIT)
+        error_at(arg->pos, "%s of a string literal: literals aren't from alloc", fname);
+    if (arg->kind == AST_UNOP && str_eq(arg->op, "&"))
+        error_at(arg->pos, "%s of an address ('&...'): only blocks from alloc can be freed", fname);
+    if (arg->kind == AST_FSTRING)
+        error_at(arg->pos, "%s of an f-string: one passed straight to a call cleans up by itself", fname);
+    if (arg->kind == AST_IDENT)
+    {
+        local_t * l = find_local(g, arg->name);
+        global_var_t * gv = l ? 0 : find_global(*g.sema, arg->name);
+        type_t * t = l ? l->type : gv ? gv->type : 0;
+        if (t && t->kind == TYPE_ARRAY)
+            error_at(arg->pos, "%s of '%s': it is a fixed array, not a block from alloc", fname, arg->name);
+        if (l && l->freed_in)
+            error_at(arg->pos, "double free: '%s' was already freed on line %d", arg->name, l->freed_line);
+    }
+    local_t * own = auto_freed_root(g, arg);
+    if (own && str_eq(fname, "realloc") && own->auto_free == 'd' && arg->kind == AST_IDENT)
+        own = 0; // p = realloc(p, n) under `defer free(p)`: the defer frees the new block
+    if (own)
+        error_at(arg->pos, "%s of '%s': it %s (remove this %s)", fname, own->name, auto_free_why(own), fname);
 }
 
 // call through a function pointer value; `callee` pushed after the args.
@@ -1285,27 +1679,114 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
         return type_prim(TYPE_INT);
     }
 
+    // ---- named arguments: f(a, b, name = v) - after all positional ones ----
+    list_t<ast_node_t*> vals  = {}; // the argument expressions
+    list_t<const char*> names = {}; // each one's name, 0 when positional
+    bool any_named = false;
+    for (int i = 0; i < args.count; i++)
+    {
+        bool named = args[i]->kind == AST_NAMED_ARG;
+        if (!named && any_named)
+            error_at(args[i]->pos, "a positional argument cannot follow a named one");
+        any_named |= named;
+        push(vals, named ? args[i]->children[0] : args[i]);
+        push(names, named ? args[i]->name : (const char*)0);
+    }
+
     // ---- infer argument types (throwaway generation) ----
     list_t<type_t*> arg_types = {};
     list_t<bool>    arg_lvalue = {};
-    for (int i = 0; i < args.count; i++)
+    for (int i = 0; i < vals.count; i++)
     {
-        push(arg_types, infer_type(g, args[i]));
-        push(arg_lvalue, is_lvalue_node(g, args[i]));
+        push(arg_types, infer_type(g, vals[i]));
+        push(arg_lvalue, is_lvalue_node(g, vals[i]));
     }
 
     candidate_t cand;
-    resolve_overload(*g.sema, name, arg_types, arg_lvalue, ufcs_obj, pos, true, &cand);
+    resolve_overload(*g.sema, name, arg_types, arg_lvalue, ufcs_obj, pos, true, &cand,
+                     any_named ? &names : 0);
     func_inst_t * inst = get_instance(*g.sema, cand.node, cand.bindings, pos);
 
-    emit_call_args(g, inst->param_types, args, ufcs_obj);
-
-    // fill in trailing default values the caller left out
     ast_node_t * params = func_params_node(inst->node);
-    for (int i = args.count; i < inst->param_types.count; i++)
+    int np = inst->param_types.count;
+    int * slot = (int*)malloc(sizeof(int) * (size_t)(np + 1));
+    map_args(params, any_named ? &names : 0, vals.count, slot);
+    bool in_order = true; // every argument sits in its own position
+    for (int k = 0; k < np; k++) if (slot[k] >= 0 && slot[k] != k) in_order = false;
+
+    // an f-string argument for a parameter that only reads it stays on the
+    // stack (see param_escapes) and its builder is dropped after the call
+    bool can_view = find_struct_src(*g.sema, "__sb_t") && strmap_find(g.sema->func_by_name, "__sb_view");
+    for (int k = 0; k < np && can_view; k++)
     {
-        type_t * pt = inst->param_types[i];
-        type_t * at = gen_expr(g, params->children[i]->children[1]);
+        type_t * pt = inst->param_types[k];
+        if (slot[k] >= 0 && vals[slot[k]]->kind == AST_FSTRING
+            && pt->kind == TYPE_PTR && pt->inner->kind == TYPE_CHAR
+            && !param_escapes(*g.sema, inst->node, k))
+            vals[slot[k]]->fs_view = true;
+    }
+    list_t<const char*> drops = {};
+
+    // an auto-freed block handed to a parameter that keeps or frees it would
+    // dangle (or be freed twice) once its block ends
+    if (!str_eq(name, "free") && !str_eq(name, "realloc"))
+        for (int k = 0; k < np; k++)
+        {
+            if (slot[k] < 0 || inst->param_types[k]->kind != TYPE_PTR) continue;
+            local_t * own = auto_freed_root(g, vals[slot[k]]);
+            if (own && param_keeps(*g.sema, inst->node, k))
+                error_at(vals[slot[k]]->pos, "'%s' %s, but '%s' keeps or frees its '%s' parameter: "
+                         "pass a copy (to_str(%s) for a string)", own->name, auto_free_why(own),
+                         name, params->children[k]->name, own->name);
+        }
+
+    // arguments run left to right as written, then the defaults left to right.
+    // named ones out of parameter order are evaluated into temporaries first.
+    int * held = 0;
+    if (in_order)
+        for (int a = 0; a < vals.count; a++)
+        {
+            emit_call_arg(g, inst->param_types[a], vals[a], ufcs_obj && a == 0);
+            if (vals[a]->fs_view) { push(drops, g.fs_view_builder); vals[a]->fs_view = false; }
+        }
+    else
+    {
+        held = (int*)malloc(sizeof(int) * (size_t)np);
+        for (int a = 0; a < vals.count; a++)
+        {
+            int k = 0;
+            while (slot[k] != a) k++;
+            type_t * pt = inst->param_types[k];
+            emit_call_arg(g, pt, vals[a], ufcs_obj && a == 0);
+            if (vals[a]->fs_view) { push(drops, g.fs_view_builder); vals[a]->fs_view = false; }
+            held[k] = alloc_temp(g, 8, pt->kind == TYPE_FLOAT ? 1 : 0);
+            emit(g, IR_LOCAL_ADDR, held[k]);
+            emit(g, IR_STORE, 8);
+            emit(g, IR_POP);
+        }
+    }
+
+    for (int k = 0; k < np; k++)
+    {
+        if (slot[k] >= 0)
+        {
+            if (held) { emit(g, IR_LOCAL_ADDR, held[k]); emit(g, IR_LOAD, 8); }
+            continue;
+        }
+        // a default value the caller left out, evaluated here at the call
+        type_t * pt = inst->param_types[k];
+        ast_node_t * dv = params->children[k]->children[1];
+        if (dv->kind == AST_INIT_LIST) // pt_t p = {1, 2}
+        {
+            if (pt->kind != TYPE_STRUCT)
+                error_at(dv->pos, "a {...} default needs a struct parameter");
+            int tmp = alloc_temp_of(g, pt);
+            addr_t target = { IR_LOCAL_ADDR, tmp, false, 0 };
+            gen_init_target(g, pt, dv, dv->pos, target);
+            emit(g, IR_LOCAL_ADDR, tmp);
+            continue;
+        }
+        type_t * at = gen_expr(g, dv);
         if (pt->kind == TYPE_STRUCT)
         {
             int tmp = alloc_temp_of(g, pt);
@@ -1315,9 +1796,21 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
         else emit_conversion(g, at, pt);
     }
 
+    type_t * ret = finish_call(g, inst, np);
+    for (int i = 0; i < drops.count; i++) // release the stack f-strings' spill, if any
+    {
+        gen_expr(g, synth_call("__sb_drop", pos, synth_ident(drops[i], pos)));
+        emit(g, IR_POP);
+    }
+
+    free(drops.items);
+    free(held);
+    free(slot);
+    free(vals.items);
+    free(names.items);
     free(arg_types.items);
     free(arg_lvalue.items);
-    return finish_call(g, inst, inst->param_types.count);
+    return ret;
 }
 
 static type_t * gen_call(genfn_t & g, ast_node_t * node)
@@ -1337,6 +1830,15 @@ static type_t * gen_call(genfn_t & g, ast_node_t * node)
             return gen_call_ptr(g, callee, vt, args, node->pos);
         if (vt)
             error_at(node->pos, "'%s' is not a function", callee->name);
+        bool is_free = str_eq(callee->name, "free"), is_realloc = str_eq(callee->name, "realloc");
+        if ((is_free || is_realloc) && args.count >= 1 && !(node->op && str_eq(node->op, "auto")))
+            check_free_arg(g, callee->name, args[0]);
+        if (str_eq(callee->name, "alloc") && args.count == 1)
+        {
+            bool lit;
+            int64_t n = const_int(args[0], &lit);
+            if (lit && n < 0) error_at(args[0]->pos, "alloc of a negative size (%lld)", (long long)n);
+        }
         return gen_call_named(g, callee->name, args, false, node->pos);
     }
 
@@ -1580,10 +2082,48 @@ static type_t * gen_update_addr(genfn_t & g, ast_node_t * lhs, addr_t * again)
     return t;
 }
 
+// can `lhs` only live as long as the current block? (a local, or a field of a
+// local struct) - storing an auto-freed block there can't dangle past it
+static bool is_local_storage(genfn_t & g, ast_node_t * lhs)
+{
+    while (lhs->kind == AST_MEMBER) lhs = lhs->children[0];
+    if (lhs->kind != AST_IDENT) return false;
+    local_t * l = find_local(g, lhs->name);
+    return l && l->type->kind != TYPE_REF && l->offset < 0;
+}
+
 static type_t * gen_assign(genfn_t & g, ast_node_t * node)
 {
     ast_node_t * lhs = node->children[0];
     ast_node_t * rhs = node->children[1];
+
+    if (lhs->kind == AST_IDENT)
+        if (local_t * l = find_local(g, lhs->name))
+        {
+            if (l->auto_free == 'o')
+                error_at(node->pos, "'%s' owns a heap block freed when its block ends; it can't be "
+                         "reassigned (declare a new variable)", l->name);
+            if (l->auto_free == 'd' && !str_eq(node->op, "="))
+                error_at(node->pos, "'%s %s' moves '%s', and its 'defer free' would free the wrong "
+                         "address", l->name, node->op, l->name);
+            if (str_eq(node->op, "="))
+            {
+                l->freed_in = 0;                       // assigned again: alive
+                if (l->auto_free == 'a') l->auto_free = 0; // re-marked below if it still aliases
+            }
+        }
+    if (local_t * own = auto_freed_root(g, rhs))
+    {
+        ast_node_t * base = lhs;
+        while (base->kind == AST_MEMBER) base = base->children[0];
+        if (!is_local_storage(g, lhs))
+            error_at(rhs->pos, "storing '%s' here leaves a dangling pointer: it %s "
+                     "(store a copy, e.g. to_str(%s), or use alloc)", own->name, auto_free_why(own), own->name);
+        if (local_depth(g, base->name) > local_depth(g, own->name))
+            error_at(rhs->pos, "'%s' outlives '%s', which %s", base->name, own->name, auto_free_why(own));
+        if (lhs->kind == AST_IDENT)
+            if (local_t * l = find_local(g, lhs->name)) if (!l->auto_free) l->auto_free = 'a';
+    }
 
     if (str_eq(node->op, "="))
     {
@@ -1650,6 +2190,12 @@ static type_t * gen_assign(genfn_t & g, ast_node_t * node)
 static type_t * gen_incdec(genfn_t & g, ast_node_t * node, bool postfix)
 {
     bool inc = str_eq(node->op, "++");
+    if (node->children[0]->kind == AST_IDENT)
+        if (local_t * l = find_local(g, node->children[0]->name))
+            if (l->auto_free == 'o' || l->auto_free == 'd')
+                error_at(node->pos, "'%s%s' moves '%s', which %s: the free would get the wrong "
+                         "address (walk a copy: let p = %s)", l->name, node->op, l->name,
+                         auto_free_why(l), l->name);
 
     addr_t again;
     type_t * t = gen_update_addr(g, node->children[0], &again); // stack: [addr]
@@ -1953,7 +2499,7 @@ static type_t * gen_lambda(genfn_t & g, ast_node_t * node)
 // ---- f-strings --------------------------------------------------------------
 
 static ast_node_t * synth_call(const char * name, src_pos_t pos, ast_node_t * a,
-                               ast_node_t * b = 0, ast_node_t * c = 0)
+                               ast_node_t * b, ast_node_t * c)
 {
     ast_node_t * call = make_node(AST_CALL, pos);
     add_child(call, synth_ident(name, pos));
@@ -2026,6 +2572,11 @@ static type_t * gen_fstring(genfn_t & g, ast_node_t * node)
             gen_expr(g, call);
             emit(g, IR_POP);
         }
+        if (node->fs_view) // the caller drops the builder after its call
+        {
+            g.fs_view_builder = name;
+            return gen_expr(g, synth_call("__sb_view", pos, synth_ident(name, pos)));
+        }
         return gen_expr(g, synth_call("__sb_finish", pos, synth_ident(name, pos)));
     }
 
@@ -2056,6 +2607,9 @@ static type_t * gen_fstring(genfn_t & g, ast_node_t * node)
 
 static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
 {
+    if (node->kind == AST_INDEX) // pt_t[n] / T[n]: a heap array, not indexing
+        if (ast_node_t * et = index_as_type(g, node))
+            return gen_new_array(g, et, node->children[1], node->pos);
     switch (node->kind)
     {
         case AST_INT_LIT:
@@ -2085,10 +2639,19 @@ static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
         case AST_FSTRING:
             return gen_fstring(g, node);
 
+        case AST_NEW_ARRAY:
+            return gen_new_array(g, node->children[0], node->children[1], node->pos);
+
+        case AST_NAMED_ARG:
+            error_at(node->pos, "named argument '%s = ...' needs a call to a declared function "
+                     "(not a builtin or a function value)", node->name);
+
         case AST_IDENT:
         {
             local_t * local = find_local(g, node->name);
             global_var_t * global = local ? 0 : find_global(*g.sema, node->name);
+            if (local && local->freed_in)
+                error_at(node->pos, "use of '%s' after free (freed on line %d)", node->name, local->freed_line);
             if (local || global)
             {
                 type_t * t = gen_addr(g, node);
@@ -2322,7 +2885,11 @@ static void gen_var_stmt(genfn_t & g, ast_node_t * node)
             error_at(node->pos, "variables cannot be of type '%s'", type_to_string(type));
     }
 
+    bool owns = is_owning_expr(g, init);
+    bool alias = !owns && init && init->kind != AST_INIT_LIST && auto_freed_root(g, init);
     local_t * local = add_local(g, node->name, type, node->pos);
+    if (owns) local->auto_free = 'o';
+    if (alias) local->auto_free = 'a'; // let p = s: same rules, but it may move
 
     if (init)
     {
@@ -2334,6 +2901,16 @@ static void gen_var_stmt(genfn_t & g, ast_node_t * node)
         emit(g, IR_LOCAL_ADDR, local->offset);
         emit(g, IR_ZERO, type_size(type) < 8 ? 8 : type_size(type));
         emit(g, IR_POP);
+    }
+
+    if (owns) // freed when the block ends, on every way out: an implicit defer
+    {
+        ast_node_t * call = synth_call("free", node->pos, synth_ident(node->name, node->pos));
+        call->op = "auto";
+        ast_node_t * stmt = make_node(AST_EXPR_STMT, node->pos);
+        add_child(stmt, call);
+        push(g.defers, stmt);
+        push(g.defer_scopes, g.scope);
     }
 }
 
@@ -2423,18 +3000,44 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             int dbase = g.defers.count;
             if (scoped) push_scope(g);
             for (int i = 0; i < node->children.count; i++)
-                gen_stmt(g, node->children[i]);
+            {
+                ast_node_t * st = node->children[i];
+                gen_stmt(g, st);
+                // `free(x)` as a statement: x is dead for the rest of this block
+                // (until it is assigned again)
+                ast_node_t * e = st->kind == AST_EXPR_STMT ? st->children[0] : 0;
+                if (e && e->kind == AST_CALL && e->children[0]->kind == AST_IDENT
+                    && str_eq(e->children[0]->name, "free") && e->children.count == 2
+                    && e->children[1]->kind == AST_IDENT)
+                    if (local_t * l = find_local(g, e->children[1]->name))
+                    { l->freed_in = g.scope; l->freed_line = e->pos.line; }
+            }
             if (scoped)
             {
                 gen_defers(g, dbase);       // scope exit: run this block's defers
                 g.defers.count = g.defer_scopes.count = dbase;
-                pop_scope(g);
             }
+            for (scope_t * s = g.scope; s; s = s->parent) // frees made here end here
+                for (int k = 0; k < s->locals.count; k++)
+                    if (s->locals[k].freed_in == g.scope) s->locals[k].freed_in = 0;
+            if (scoped) pop_scope(g);
             return;
         }
 
         case AST_DEFER:
             if (g.in_defer) error_at(node->pos, "defer inside defer is not allowed");
+            {
+                ast_node_t * st = node->children[0];
+                ast_node_t * e = st->kind == AST_EXPR_STMT ? st->children[0] : st;
+                if (e->kind == AST_CALL && e->children[0]->kind == AST_IDENT
+                    && str_eq(e->children[0]->name, "free") && e->children.count == 2)
+                {
+                    check_free_arg(g, "free", e->children[1]); // also catches a second defer free
+                    if (e->children[1]->kind == AST_IDENT)
+                        if (local_t * l = find_local(g, e->children[1]->name)) l->auto_free = 'd';
+                    e->op = "auto"; // checked here; runs at scope exit
+                }
+            }
             push(g.defers, node->children[0]);
             push(g.defer_scopes, g.scope);
             return;
@@ -2666,6 +3269,11 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
         case AST_RETURN:
         {
             if (g.in_defer) error_at(node->pos, "'return' is not allowed inside defer");
+            for (int i = 0; i < node->children.count; i++)
+                if (local_t * own = auto_freed_root(g, node->children[i]))
+                    error_at(node->children[i]->pos, "returning '%s' leaves a dangling pointer: it %s "
+                             "(return the f-string or T[n] itself to hand it to the caller)",
+                             own->name, auto_free_why(own));
 
             // return x, y  ->  build the anonymous tuple, then return it
             if (node->children.count > 1)
@@ -2750,12 +3358,14 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
         }
 
         case AST_BREAK:
+            if (g.in_defer) error_at(node->pos, "'break' is not allowed inside defer");
             if (!g.break_labels.count) error_at(node->pos, "'break' outside a loop or switch");
             gen_defers(g, g.break_defer_base[g.break_defer_base.count - 1]);
             emit(g, IR_JMP, g.break_labels[g.break_labels.count - 1]);
             return;
 
         case AST_CONTINUE:
+            if (g.in_defer) error_at(node->pos, "'continue' is not allowed inside defer");
             if (!g.continue_labels.count) error_at(node->pos, "'continue' outside a loop");
             gen_defers(g, g.continue_defer_base[g.continue_defer_base.count - 1]);
             emit(g, IR_JMP, g.continue_labels[g.continue_labels.count - 1]);
@@ -2873,6 +3483,17 @@ static ir_t * generate_ir(ast_node_t * program)
         }
     }
 
+    // alloc / free / realloc are the language's memory core: only std defines them
+    for (int i = 0; i < sema.func_srcs.count; i++)
+    {
+        ast_node_t * fn = sema.func_srcs[i];
+        if (!(str_eq(fn->name, "alloc") || str_eq(fn->name, "free") || str_eq(fn->name, "realloc"))) continue;
+        const char * path = fn->pos.file ? fn->pos.file->path : "";
+        int n = (int)strlen(path);
+        if (n < 6 || strcmp(path + n - 6, "std.cp") != 0)
+            error_at(fn->pos, "'%s' is part of the language's memory core and can't be redefined", fn->name);
+    }
+
     // overload sets: chain the functions sharing a name, in declaration order
     for (int i = 0; i < sema.func_srcs.count; i++) push(sema.func_next, -1);
     for (int i = sema.func_srcs.count - 1; i >= 0; i--)
@@ -2980,6 +3601,19 @@ static ir_t * generate_ir(ast_node_t * program)
             sema.ir->runtime_fini_index = get_instance(sema, fn, no_bindings, fn->pos)->index;
         if (str_eq(fn->name, "__on_crash"))
             sema.ir->crash_index = get_instance(sema, fn, no_bindings, fn->pos)->index;
+    }
+
+    // every function of the program itself is compiled (and so checked) even
+    // if nothing calls it; library functions only when used
+    size_t libn = strlen(g_lib_dir);
+    for (int i = 0; i < sema.func_srcs.count; i++)
+    {
+        ast_node_t * fn = sema.func_srcs[i];
+        if (fn->template_params.count || fn->is_lambda || fn->kind != AST_FUNC) continue;
+        const char * path = fn->pos.file ? fn->pos.file->path : "";
+        if (strncmp(path, g_lib_dir, libn) == 0 && path[libn] == '/') continue;
+        if (fn->children.count < 3) continue; // a declaration without a body
+        get_instance(sema, fn, no_bindings, fn->pos);
     }
 
     while (sema.queue.count)

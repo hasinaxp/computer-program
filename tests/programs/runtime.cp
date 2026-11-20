@@ -7,6 +7,13 @@ bool t(int id) { calls = calls * 10 + id; return true }
 bool f(int id) { calls = calls * 10 + id; return false }
 
 int f1(int x) => x + 1
+char * kept
+void keep_it(char * s) { let p = s; kept = p }
+int vowel_count(char * s) { let n = 0; for (let p = s; *p; p++) if (*p == 'a') n++; return n }
+int eat(char * s) { let n = len(s); free(s); return n }
+int sum3(int a, int b = 20, int c = 300) => a * 100 + b + c
+struct pt_t { int x; int y }
+int area(pt_t p = {3, 4}, int scale = 1) => p.x * p.y * scale
 
 int main()
 {
@@ -71,6 +78,37 @@ int main()
   }
 </b> one \
 line")
+
+    // named arguments run as written, defaults after
+    print(sum3(c = f1(2), a = f1(0)))
+    print(sum3(1, c = 3))
+    print(area())
+    print(area(scale = 2))
+
+    // f-string temporaries vs heap strings
+    keep_it(f"kept {1}")
+    for (i in 0..3) print(f"temporary {i} reuses the stack ........................................")
+    print(kept)
+    print(vowel_count(f"banana {2}"))
+    print(eat(f"owned {3}"))
+
+    // scoped heap values: freed on every way out of their block
+    let acc = 0
+    for (i in 0..2000) {
+        let name = f"n{i}"
+        let big = int[3000]           // over 4 KiB: the big-block cache
+        let pts = pt_t[3]
+        big[2999] = i
+        pts[2].y = 1
+        if (i % 2 == 0) continue
+        acc += len(name) + big[2999] + pts[2].y
+    }
+    print(acc)
+    let m = alloc(10)
+    defer free(m)
+    m = realloc(m, 9000)
+    m[8999] = 'z'
+    print(m[8999])
 
     // stdout and stderr stay in order
     print("to stdout")

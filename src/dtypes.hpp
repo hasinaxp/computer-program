@@ -169,6 +169,8 @@ enum ast_kind_t
                      //   name = x; op = "range"|"array"
                      //   children: [start, end, body]  or  [array_expr, body]
     AST_ENUM,        // enum name { a, b = 4, c }  children: AST_FIELD with int_val
+    AST_NAMED_ARG,   // f(x, name = v)  name; children: [value]
+    AST_NEW_ARRAY,   // int[n]: a zeroed heap array   children: [type_node, count]
 };
 
 struct ast_node_t
@@ -186,6 +188,7 @@ struct ast_node_t
     // AST_FUNC extras
     list_t<const char*> template_params; // empty => normal function / struct
     bool                is_lambda;
+    bool                fs_view;  // AST_FSTRING passed to a param that only reads it
 };
 
 static ast_node_t * make_node(ast_kind_t kind, src_pos_t pos)
