@@ -199,8 +199,29 @@ vec2_t operator + (vec2_t a, vec2_t b)
 bool operator == (vec2_t a, vec2_t b) => a.x == b.x && a.y == b.y
 ```
 
-Plain functions named `operator+`, `operator==`, ... — used automatically when
-either operand is a struct.
+Plain free functions named `operator+`, `operator==`, ... — used automatically when
+an operand is a struct. Everything but `.` and `->` can be overloaded: unary
+`-`/`!`/`~`, `++`/`--`, `=`, `+=` (or derived from `+`), `[]` (return a pointer
+and `v[i]` is assignable), `()`, `&&`/`||`, and `@`, an operator with no
+built-in meaning made for overloads. `!=`, `>`, `<=` and `>=` are derived from
+`==` and `<` when not written.
+
+```c
+float operator @ (vec2_t a, vec2_t b) => a.x * b.x + a.y * b.y   // dot product
+int * operator [] (ivec_t & v, int i) => &v.items[i]
+print(a @ b);  v[2] = 7;  a += b
+```
+
+### const
+
+```c
+const N = 64                       // a compile-time constant: int table[N]
+const vec2_t origin = {}           // read-only binding (fields too)
+int sum(const int * p, int n)      // read-only view: *p = 1 is an error
+char * q = some_const_ptr          // error: const T* never silently becomes T*
+```
+
+Checked entirely at compile time, zero run-time cost.
 
 ### Templates
 

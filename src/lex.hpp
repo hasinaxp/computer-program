@@ -29,7 +29,7 @@ static const char * g_keywords[] = {
     "if", "else", "while", "for", "return", "break", "continue",
     "struct", "let", "switch", "case", "default", "sizeof",
     "true", "false", "null", "template", "operator", "fn",
-    "include", "define", "defer", "enum",
+    "include", "define", "defer", "enum", "const",
     "int", "uint", "float", "char", "bool", "void",
 };
 
@@ -274,7 +274,7 @@ static void lex_number(lexer_t & lx, token_t & tok)
 static const char * g_puncts[] = {
     "<<=", ">>=", "...",
     "==", "!=", "<=", ">=", "&&", "||", "++", "--",
-    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "@=",
     "<<", ">>", "->", "=>", "::", "..",
     "+", "-", "*", "/", "%", "=", "<", ">", "!", "~", "&", "|", "^",
     "(", ")", "{", "}", "[", "]", ",", ";", ":", ".", "?", "@", "#",

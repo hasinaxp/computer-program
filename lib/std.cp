@@ -19,14 +19,14 @@ void exit(int code) { __out_sync(); syscall(231, code) }  // exit_group: ends ev
 // ---- raw io -----------------------------------------------------------------
 
 // buffered stdout (see print) is flushed first, so output stays in order
-int write(int fd, char * buf, int n)
+int write(int fd, const char * buf, int n)
 {
     if (__out_len > 0 && (fd == 1 || fd == 2)) __out_sync()
     return syscall(1, fd, buf, n)
 }
 int read(int fd, char * buf, int n)  => syscall(0, fd, buf, n)
-int open(char * path, int flags, int mode) => syscall(2, path, flags, mode)
-int open(char * path) => syscall(2, path, 0, 0)  // O_RDONLY
+int open(const char * path, int flags, int mode) => syscall(2, path, flags, mode)
+int open(const char * path) => syscall(2, path, 0, 0)  // O_RDONLY
 int close(int fd) => syscall(3, fd)
 
 // handy open() flag values (o_creat | o_wronly | o_trunc = 577)
@@ -226,7 +226,7 @@ char * realloc(char * p, int n)
 }
 
 // small copies inline, big ones with rep movsb / rep stosb
-void memcpy(char * dst, char * src, int n)
+void memcpy(char * dst, const char * src, int n)
 {
     if (n >= 64) { __memcpy(dst, src, n); return }
     let i = 0
@@ -242,14 +242,14 @@ void memset(char * p, int value, int n)
 
 // ---- strings ------------------------------------------------------------------
 
-int len(char * s)
+int len(const char * s)
 {
     let n = 0
     while (s[n] != '\0') n++
     return n
 }
 
-bool str_eq(char * a, char * b)
+bool str_eq(const char * a, const char * b)
 {
     let i = 0
     while (a[i] != '\0' && b[i] != '\0')
@@ -260,7 +260,7 @@ bool str_eq(char * a, char * b)
     return a[i] == b[i]
 }
 
-char * concat(char * a, char * b)
+char * concat(const char * a, const char * b)
 {
     let la = len(a), lb = len(b)
     let out = alloc(la + lb + 1)
@@ -270,7 +270,7 @@ char * concat(char * a, char * b)
     return out
 }
 
-char * substr(char * s, int start, int count)
+char * substr(const char * s, int start, int count)
 {
     let out = alloc(count + 1)
     memcpy(out, s + start, count)
@@ -278,7 +278,7 @@ char * substr(char * s, int start, int count)
     return out
 }
 
-bool starts_with(char * s, char * prefix)
+bool starts_with(const char * s, const char * prefix)
 {
     let i = 0
     while (prefix[i] != '\0')
@@ -289,14 +289,14 @@ bool starts_with(char * s, char * prefix)
     return true
 }
 
-int index_of(char * s, char c)
+int index_of(const char * s, char c)
 {
     for (let i = 0; s[i] != '\0'; i++)
         if (s[i] == c) return i
     return -1
 }
 
-int parse_int(char * s)
+int parse_int(const char * s)
 {
     let i = 0, sign = 1, v = 0
     if (s[0] == '-') { sign = -1; i = 1 }
@@ -332,7 +332,7 @@ void __sb_grow(__sb_t & b, int need)
     b.cap = cap
 }
 
-void __sb_put(__sb_t & b, char * s, int n)
+void __sb_put(__sb_t & b, const char * s, int n)
 {
     if (b.len + n + 1 > b.cap) __sb_grow(b, b.len + n + 1)
     memcpy(b.buf + b.len, s, n)
@@ -366,7 +366,7 @@ char * __sb_finish(__sb_t & b)
     return out
 }
 
-void __sb_add(__sb_t & b, char * s) { __sb_put(b, s, len(s)) }
+void __sb_add(__sb_t & b, const char * s) { __sb_put(b, s, len(s)) }
 void __sb_add(__sb_t & b, char c)   { __sb_char(b, c) }
 
 void __sb_add(__sb_t & b, bool v)
@@ -500,7 +500,7 @@ void __sb_add(__sb_t & b, float f) { __sb_float(b, f, 6) }
 //   {x:08} zero padded                 {x:8.2}  width 8, 2 decimals (floats)
 //   {s:.5} strings: truncate to 5
 
-int, int, bool, bool __parse_spec(char * spec)   // width, precision, left, zero
+int, int, bool, bool __parse_spec(const char * spec)   // width, precision, left, zero
 {
     let i = 0
     let left = false, zero = false
@@ -519,7 +519,7 @@ int, int, bool, bool __parse_spec(char * spec)   // width, precision, left, zero
 }
 
 // append the l bytes at s, padded out to width
-void __sb_pad(__sb_t & b, char * s, int l, int width, bool left, bool zero)
+void __sb_pad(__sb_t & b, const char * s, int l, int width, bool left, bool zero)
 {
     if (l >= width) { __sb_put(b, s, l); return }
     if (left)
@@ -540,7 +540,7 @@ void __sb_pad(__sb_t & b, char * s, int l, int width, bool left, bool zero)
     __sb_put(b, s, l)
 }
 
-void __sb_fmt(__sb_t & b, char * s, char * spec)
+void __sb_fmt(__sb_t & b, const char * s, const char * spec)
 {
     let width, prec, left, zero = __parse_spec(spec)
     let l = len(s)
@@ -548,7 +548,7 @@ void __sb_fmt(__sb_t & b, char * s, char * spec)
     __sb_pad(b, s, l, width, left, false)
 }
 
-void __sb_fmt(__sb_t & b, int v, char * spec)
+void __sb_fmt(__sb_t & b, int v, const char * spec)
 {
     let width, prec, left, zero = __parse_spec(spec)
     __sb_t t = {0}
@@ -557,7 +557,7 @@ void __sb_fmt(__sb_t & b, int v, char * spec)
     __sb_drop(t)
 }
 
-void __sb_fmt(__sb_t & b, uint v, char * spec)
+void __sb_fmt(__sb_t & b, uint v, const char * spec)
 {
     let width, prec, left, zero = __parse_spec(spec)
     __sb_t t = {0}
@@ -566,7 +566,7 @@ void __sb_fmt(__sb_t & b, uint v, char * spec)
     __sb_drop(t)
 }
 
-void __sb_fmt(__sb_t & b, float v, char * spec)
+void __sb_fmt(__sb_t & b, float v, const char * spec)
 {
     let width, prec, left, zero = __parse_spec(spec)
     __sb_t t = {0}
@@ -575,13 +575,13 @@ void __sb_fmt(__sb_t & b, float v, char * spec)
     __sb_drop(t)
 }
 
-void __sb_fmt(__sb_t & b, bool v, char * spec)
+void __sb_fmt(__sb_t & b, bool v, const char * spec)
 {
     if (v) { __sb_fmt(b, "true", spec) }
     else   { __sb_fmt(b, "false", spec) }
 }
 
-void __sb_fmt(__sb_t & b, char c, char * spec)
+void __sb_fmt(__sb_t & b, char c, const char * spec)
 {
     char s[2]
     s[0] = c
@@ -591,7 +591,7 @@ void __sb_fmt(__sb_t & b, char c, char * spec)
 // ---- to_str / format / hex: every one returns a fresh string, which the
 // caller may free ---------------------------------------------------------------
 
-char * to_str(char * s)
+char * to_str(const char * s)
 {
     let n = len(s)
     let out = alloc(n + 1)
@@ -625,12 +625,12 @@ char * hex(uint v)
     return __sb_finish(b)
 }
 
-char * format(int v, char * spec)    { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
-char * format(uint v, char * spec)   { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
-char * format(float v, char * spec)  { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
-char * format(char * s, char * spec) { __sb_t b = {0}; __sb_fmt(b, s, spec); return __sb_finish(b) }
-char * format(bool v, char * spec)   { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
-char * format(char c, char * spec)   { __sb_t b = {0}; __sb_fmt(b, c, spec); return __sb_finish(b) }
+char * format(int v, const char * spec)    { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
+char * format(uint v, const char * spec)   { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
+char * format(float v, const char * spec)  { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
+char * format(const char * s, const char * spec) { __sb_t b = {0}; __sb_fmt(b, s, spec); return __sb_finish(b) }
+char * format(bool v, const char * spec)   { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
+char * format(char c, const char * spec)   { __sb_t b = {0}; __sb_fmt(b, c, spec); return __sb_finish(b) }
 
 // ---- print --------------------------------------------------------------------
 // when stdout is a file or a pipe, print collects output in a 4 KiB buffer
@@ -647,7 +647,7 @@ int    __out_lock
 void __out_acquire() { if (__threaded) { while (__atomic_xchg(&__out_lock, 1) != 0) {} } }
 void __out_release() { if (__threaded) __out_lock = 0 }
 
-void __out_raw(char * s, int n)     // all of it, past short writes
+void __out_raw(const char * s, int n)     // all of it, past short writes
 {
     while (n > 0)
     {
@@ -662,7 +662,7 @@ void __out_raw(char * s, int n)     // all of it, past short writes
 void __out_flush() { __out_raw(__out_buf, __out_len); __out_len = 0 }
 void __out_sync()  { if (__out_len > 0) { __out_acquire(); __out_flush(); __out_release() } }
 
-void __out_put(char * s, int n)
+void __out_put(const char * s, int n)
 {
     __out_acquire()
     if (__out_len + n > 4096) __out_flush()
@@ -675,7 +675,7 @@ void __out_put(char * s, int n)
     __out_release()
 }
 
-void putstr(char * s)
+void putstr(const char * s)
 {
     if (__out_buffered) __out_put(s, len(s))
     else write(1, s, len(s))
@@ -690,14 +690,14 @@ void __sb_line(__sb_t & b, int fd)
     __sb_drop(b)
 }
 
-void print(char * s)  { __sb_t b = {0}; __sb_add(b, s); __sb_line(b, 1) }
+void print(const char * s)  { __sb_t b = {0}; __sb_add(b, s); __sb_line(b, 1) }
 void print(int v)     { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
 void print(uint v)    { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
 void print(float v)   { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
 void print(bool v)    { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
 void print(char c)    { __sb_t b = {0}; __sb_add(b, c); __sb_line(b, 1) }
 
-void eprint(char * s) { __sb_t b = {0}; __sb_add(b, s); __sb_line(b, 2) }
+void eprint(const char * s) { __sb_t b = {0}; __sb_add(b, s); __sb_line(b, 2) }
 
 // ---- generic helpers ------------------------------------------------------------
 
@@ -725,7 +725,7 @@ float pow(float base, int e)  // by squaring: log2(e) multiplications
     return neg ? 1.0 / r : r
 }
 
-void assert(bool cond, char * msg)
+void assert(bool cond, const char * msg)
 {
     if (!cond)
     {
@@ -771,7 +771,7 @@ int rand_range(int lo, int hi) => lo + (int)(rand() % (uint)(hi - lo))
 // ---- files -----------------------------------------------------------------------
 
 // whole file as a string (null when it cannot be opened)
-char * read_file(char * path)
+char * read_file(const char * path)
 {
     let fd = open(path)
     if (fd < 0) return null
@@ -798,7 +798,7 @@ char * read_file(char * path)
     return buf
 }
 
-bool write_file(char * path, char * content)
+bool write_file(const char * path, const char * content)
 {
     let fd = open(path, 577, 420)   // creat|wronly|trunc, 0644
     if (fd < 0) return false
@@ -833,7 +833,7 @@ uint __ru(char * p, int n)
     return v
 }
 
-dynlib_t load_dynamic_lib(char * path)
+dynlib_t load_dynamic_lib(const char * path)
 {
     dynlib_t lib = {0}
     let file = read_file(path)
@@ -910,7 +910,7 @@ dynlib_t load_dynamic_lib(char * path)
 // name, and emits a signal trampoline. this ordinary .cp code turns a crash
 // into a symbolized stack trace. (linux; on windows __crash_entry() is 0.)
 
-void __panic(char * msg)   // also used by --safe bounds / null checks
+void __panic(const char * msg)   // also used by --safe bounds / null checks
 {
     eprint(concat("panic: ", msg))
     exit(134)
@@ -1005,7 +1005,7 @@ void __runtime_init()   // called by the runtime before main
 void __runtime_fini() { __out_sync() }   // called by the runtime after main returns
 
 // resolve an exported function; call the result with __ccall(fn, args...)
-char * load_dynamic_func(dynlib_t & lib, char * name)
+char * load_dynamic_func(dynlib_t & lib, const char * name)
 {
     if (lib.base == null) return null
     let count = (int)(lib.strtab - lib.symtab) / 24  // .dynsym precedes .dynstr

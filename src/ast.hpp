@@ -98,7 +98,7 @@ static void         parse_var_decls(parser_t & p, ast_node_t * into);
 static bool tok_starts_type(token_t & t)
 {
     if (t.kind == TOK_IDENT) return true;
-    if (t.kind == TOK_KEYWORD && (is_type_keyword(t.text) || str_eq(t.text, "fn"))) return true;
+    if (t.kind == TOK_KEYWORD && (is_type_keyword(t.text) || str_eq(t.text, "fn") || str_eq(t.text, "const"))) return true;
     return false;
 }
 
@@ -106,6 +106,7 @@ static ast_node_t * parse_type(parser_t & p)
 {
     src_pos_t pos = cur(p).pos;
     ast_node_t * type = 0;
+    bool is_const = match_kw(p, "const"); // const T* : the T is read only
 
     if (is_punct(p, "(")) // (int, char*) - a tuple type (anonymous struct)
     {
@@ -166,6 +167,12 @@ static ast_node_t * parse_type(parser_t & p)
     {
         error_at(pos, "expected type, got '%s'", cur(p).text);
     }
+    if (is_const)
+    {
+        ast_node_t * c = make_node(AST_TYPE_CONST, pos);
+        add_child(c, type);
+        type = c;
+    }
 
     for (;;)
     {
@@ -198,8 +205,9 @@ static ast_node_t * parse_array_suffix(parser_t & p, ast_node_t * type)
         ast_node_t * arr = make_node(AST_TYPE_ARRAY, pos);
         if (!is_punct(p, "]"))
         {
-            if (cur(p).kind != TOK_INT) error_at(cur(p).pos, "array size must be an integer literal");
-            arr->int_val = cur(p).int_val;
+            if (cur(p).kind == TOK_INT) arr->int_val = cur(p).int_val;
+            else if (cur(p).kind == TOK_IDENT) arr->name = cur(p).text; // a named constant
+            else error_at(cur(p).pos, "array size must be an integer literal or a constant");
             advance(p);
         }
         expect_punct(p, "]");
@@ -214,7 +222,8 @@ static ast_node_t * parse_array_suffix(parser_t & p, ast_node_t * type)
 static bool looks_like_decl(parser_t & p)
 {
     token_t & t = cur(p);
-    if (t.kind == TOK_KEYWORD && (is_type_keyword(t.text) || str_eq(t.text, "let") || str_eq(t.text, "fn")))
+    if (t.kind == TOK_KEYWORD && (is_type_keyword(t.text) || str_eq(t.text, "let") || str_eq(t.text, "fn")
+                                  || str_eq(t.text, "const")))
         return true;
 
     // a tuple typed declaration:  (int, char*) pair = ...
@@ -664,7 +673,7 @@ static binop_level_t g_binop_levels[] = {
     {{ "<", "<=", ">", ">=", 0 }},
     {{ "<<", ">>", 0 }},
     {{ "+", "-", 0 }},
-    {{ "*", "/", "%", 0 }},
+    {{ "*", "/", "%", "@", 0 }}, // @ has no built-in meaning: only overloads
 };
 static const int g_binop_level_count = sizeof(g_binop_levels) / sizeof(g_binop_levels[0]);
 
@@ -708,7 +717,7 @@ static ast_node_t * parse_assign_expr(parser_t & p)
 {
     ast_node_t * lhs = parse_ternary(p);
 
-    static const char * assign_ops[] = { "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=" };
+    static const char * assign_ops[] = { "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "@=" };
     for (size_t i = 0; i < sizeof(assign_ops) / sizeof(assign_ops[0]); i++)
     {
         if (is_punct(p, assign_ops[i]))
@@ -762,9 +771,14 @@ static ast_node_t * parse_initializer(parser_t & p)
 // `int x = 1, y`  /  `let v = expr`  /  `vec_t<int> list` ... appended to `into`
 static void parse_var_decls(parser_t & p, ast_node_t * into)
 {
-    bool is_let = false;
+    bool is_let = false, const_let = false;
     ast_node_t * base_type = 0;
     if (match_kw(p, "let")) is_let = true;
+    else if (is_kw(p, "const") && peek(p, 1).kind == TOK_IDENT && tok_is_punct(peek(p, 2), "="))
+    {
+        advance(p); // const x = expr: an inferred, read only binding
+        is_let = const_let = true;
+    }
     else base_type = parse_type(p);
 
     // destructuring a multi-return call:  let x, y = get_pos()
@@ -784,6 +798,7 @@ static void parse_var_decls(parser_t & p, ast_node_t * into)
     {
         ast_node_t * var = make_node(AST_VAR, cur(p).pos);
         var->name = expect_ident(p);
+        if (const_let) var->op = "const";
         ast_node_t * type = is_let ? make_node(AST_NOP, var->pos) : parse_array_suffix(p, base_type);
         add_child(var, type);
         if (match_punct(p, "="))
@@ -1101,7 +1116,8 @@ static ast_node_t * parse_program(list_t<token_t> & tokens)
             continue;
         }
 
-        if (is_kw(p, "let")) // global with inferred type
+        if (is_kw(p, "let") // global with inferred type
+            || (is_kw(p, "const") && peek(p, 1).kind == TOK_IDENT && tok_is_punct(peek(p, 2), "=")))
         {
             parse_var_decls(p, program);
             end_statement(p);
@@ -1125,10 +1141,23 @@ static ast_node_t * parse_program(list_t<token_t> & tokens)
         if (is_kw(p, "operator")) // vec2_t operator + (vec2_t a, vec2_t b)
         {
             advance(p);
-            if (cur(p).kind != TOK_PUNCT) error_at(cur(p).pos, "expected operator symbol");
-            name = str_format("operator%s", cur(p).text);
+            token_t & op = cur(p);
+            if (op.kind != TOK_PUNCT) error_at(op.pos, "expected operator symbol");
+            // everything but member access, which always means the field
+            if (tok_is_punct(op, ".") || tok_is_punct(op, "->"))
+                error_at(op.pos, "'%s' cannot be overloaded: it always accesses a field", op.text);
+            static const char * ok[] = {
+                "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "@", "&&", "||",
+                "==", "!=", "<", "<=", ">", ">=", "!", "~", "++", "--", "=", "[", "(",
+                "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "@=",
+            };
+            bool known = false;
+            for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) known |= tok_is_punct(op, ok[i]);
+            if (!known) error_at(op.pos, "'%s' is not an overloadable operator", op.text);
+            name = str_format("operator%s", op.text);
             advance(p);
             if (str_eq(name, "operator[")) { expect_punct(p, "]"); name = "operator[]"; }
+            if (str_eq(name, "operator(")) { expect_punct(p, ")"); name = "operator()"; }
         }
         else
         {
@@ -1175,7 +1204,7 @@ static const char * ast_kind_name(ast_kind_t kind)
         "init_list", "init_item", "fstring",
         "type_name", "type_ptr", "type_ref", "type_array", "type_fn",
         "type_tuple", "let_tuple", "tuple_lit", "defer", "for_in", "enum",
-        "named_arg", "new_array",
+        "named_arg", "new_array", "type_const",
     };
     return names[kind];
 }

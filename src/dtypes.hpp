@@ -74,6 +74,9 @@ struct type_t
     list_t<type_t*> params;     // FUNC parameter types
     type_t *        ptr_to;     // cached `this*`  (built once, then shared)
     type_t *        ref_to;     // cached `this&`
+    bool            is_const;   // `const T`: read only through this name / pointer
+    type_t *        base;       // const variant -> the plain type it qualifies
+    type_t *        const_of;   // cached `const this`
 };
 
 struct field_info_t
@@ -171,6 +174,7 @@ enum ast_kind_t
     AST_ENUM,        // enum name { a, b = 4, c }  children: AST_FIELD with int_val
     AST_NAMED_ARG,   // f(x, name = v)  name; children: [value]
     AST_NEW_ARRAY,   // int[n]: a zeroed heap array   children: [type_node, count]
+    AST_TYPE_CONST,  // const T   children: [inner]
 };
 
 struct ast_node_t

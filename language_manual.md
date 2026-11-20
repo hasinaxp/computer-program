@@ -47,7 +47,7 @@ Contents
 
 **Keywords:** `if else while for return break continue struct let switch case
 default sizeof true false null template operator fn include define defer enum
-int uint float char bool void`.
+const int uint float char bool void`.
 `in` is *not* a keyword. It is only recognized inside `for (x in ...)`.
 
 **Integer literals:**
@@ -314,7 +314,7 @@ let f = (fn(int) -> int)address   // integers, pointers and functions: bits unch
 |---|---|---|
 | postfix | `f()` `a[i]` `.` `->` `x++` `x--` | left |
 | unary | `-` `+` `!` `~` `*` `&` `++x` `--x` `(T)cast` | right |
-| multiplicative | `*` `/` `%` | left |
+| multiplicative | `*` `/` `%` `@` | left |
 | additive | `+` `-` | left |
 | shift | `<<` `>>` | left |
 | relational | `<` `<=` `>` `>=` | left |
@@ -322,7 +322,7 @@ let f = (fn(int) -> int)address   // integers, pointers and functions: bits unch
 | bit and / xor / or | `&`, then `^`, then `\|` | left |
 | logical | `&&`, then `\|\|` | left |
 | ternary | `c ? a : b` | right |
-| assignment | `= += -= *= /= %= &= \|= ^= <<= >>=` | right |
+| assignment | `= += -= *= /= %= &= \|= ^= <<= >>= @=` | right |
 
 Unary `+` does nothing. `(name)` is a parenthesized expression. `(name*)`,
 `(int)`, `(fn(...) -> R)` are casts. `(a, b)` is a tuple literal.
@@ -497,7 +497,8 @@ int * at = &a[1]             // the address of any lvalue
   - integer target with a float right side: computed in float, then `F2I`
     back to the target;
   - pointer target: only `+=` and `-=`, scaled by the element size;
-  - struct target: error.
+  - struct target: `operator op=` or `operator op` (see 6.8).
+- The target must not be `const` (see 9.6).
 
 ```c
 pt_t a = {1, 2}
@@ -514,27 +515,73 @@ let v = (n = 3) * 2     // an assignment's value is the stored value: 6
 
 ### 6.8 Operator overloading
 
-- For `a op b`, where `op` is any binary operator except `&&` and `||`: if
-  **either** operand is a struct, the expression becomes a call to
-  `operator<op>(a, b)`, resolved like any overloaded call.
-- If there is no such function, it's an error. Nothing falls back to bytewise
+An overload is a plain **free function** named `operator<sym>`, declared at
+top level like any other function. There are no member operators. It is used
+when an operand is a struct, and resolved like any overloaded call, so it can
+be a template, take `T&` / `const T&`, mix in primitives (`float * vec2_t`),
+and so on.
+
+| written | becomes | notes |
+|---|---|---|
+| `a op b` | `operator op(a, b)` | any binary op, including `@`, `&&` and `\|\|`. Either operand may be the struct. |
+| `op a` | `operator op(a)` | unary `-` `!` `~`. Same name as the binary form; the argument count picks it. |
+| `++a` / `a++` / `--a` | `operator++(a)` / `operator--(a)` | take the target as `T&`. Prefix and postfix call the same function. |
+| `a = b` | `operator=(a, b)` | only if declared; otherwise a struct assignment is a byte copy. |
+| `a op= b` | `operator op=(a, b)` | if declared, else `a = a op b` through `operator op`. `a` is evaluated once. |
+| `a[i]` | `*operator[](a, i)` | return a `T*` and `a[i]` is an lvalue: read, assign and `&a[i]` all work. Return a value and it's read only. |
+| `*a` | `*operator*(a)` | like `[]`: return a pointer to get an lvalue (smart pointers). |
+| `f(x, y)` | `operator()(f, x, y)` | `f` is a struct variable. |
+
+- **Not overloadable:** `.` and `->` always mean the field. Unary `&` always
+  takes the address, because the compiler uses it for `v.f()` and `T&`
+  arguments. Declaring `operator .` or `operator ->` is an error.
+- **`@` has no built-in meaning.** It sits at `*` precedence and exists only
+  for overloads (dot products, matrix products, composition). `2 @ 3` is an
+  error.
+- **Derived comparisons:** when `!=`, `>`, `<=` or `>=` has no overload of its
+  own, it is built from `==` and `<`: `a != b` is `!(a == b)`, `a > b` is
+  `b < a`, `a <= b` is `!(b < a)`, and `a >= b` is `!(a < b)`. Write
+  `operator==` and `operator<` and all six work.
+- On struct operands `&&` and `||` are ordinary calls: both sides are
+  evaluated, with no short circuit.
+- With no matching overload it's an error. Nothing falls back to bytewise
   comparison.
-- Compound assignment on structs is not rewritten (it is an error).
-- Unary operators are not overloadable.
+- Constness is respected. Overloads can be split on `T&` vs `const T&` (see
+  `operator[]` below). A `const` operand only matches by-value or `const T&`
+  parameters.
 
 ```c
-struct money_t { int cents }
+struct vec2_t { float x; float y }
 
-money_t operator + (money_t a, money_t b) { money_t r = {a.cents + b.cents}; return r }
-bool operator == (money_t a, money_t b) => a.cents == b.cents
-bool operator < (money_t a, money_t b) => a.cents < b.cents
+vec2_t operator + (vec2_t a, vec2_t b) { vec2_t r = {a.x + b.x, a.y + b.y}; return r }
+vec2_t operator - (vec2_t a)           { vec2_t r = {-a.x, -a.y}; return r }       // unary
+vec2_t operator * (float k, vec2_t a)  { vec2_t r = {a.x * k, a.y * k}; return r } // float * vec
+float  operator @ (vec2_t a, vec2_t b) => a.x * b.x + a.y * b.y                  // dot product
+bool   operator == (const vec2_t & a, const vec2_t & b) => a.x == b.x && a.y == b.y
+bool   operator < (vec2_t a, vec2_t b) => a.x * a.x + a.y * a.y < b.x * b.x + b.y * b.y
 
-money_t a = {150}, b = {250}
-let c = a + b              // operator+(a, b)
-print(c.cents)             // 400
-print(a == b)              // false
-print(min(a, b).cents)     // 150: std's min<T> uses operator<
-a += b                     // error: compound assignment is not rewritten for structs
+vec2_t a = {1, 2}, b = {3, 4}
+let c = a + 2.0 * b        // operator+(a, operator*(2.0, b)): {7, 10}
+let d = -a                 // {-1, -2}
+print(a @ b)               // 11
+print(a != b)              // true: !(a == b), derived
+print(a >= b)              // false: !(a < b), derived
+a += b                     // no operator+= declared: a = a + b
+
+// a container: [] returns a pointer, so v[i] is assignable
+struct ivec_t { int items[16]; int len }
+int *       operator [] (ivec_t & v, int i)       => &v.items[i]
+const int * operator [] (const ivec_t & v, int i) => &v.items[i]   // picked for const v
+void        operator += (ivec_t & v, int x) { v.items[v.len] = x; v.len++ }
+int         operator () (ivec_t & v, int k) => v.items[0] * k
+
+ivec_t v = {}
+v += 10                    // operator+=(v, 10): push
+v[0] = 25                  // *operator[](v, 0) = 25
+v[0] += 5                  // 30
+print(v(2))                // operator()(v, 2): 60
+
+int first(const ivec_t & v) => v[0]   // const overload: v[0] = 1 here is an error
 ```
 
 ### 6.9 f-strings
@@ -1205,6 +1252,82 @@ int main() {
     return 0
 }
 ```
+
+### 9.6 `const`
+
+`const` is checked entirely at compile time. It costs nothing at run time,
+and nothing about storage or layout changes.
+
+**Read-only names.** `const` in front of a type (or `const name = expr` with an
+inferred type) makes the binding read only. Assignment, `op=`, `++`/`--` and
+binding to a non-const `T&` are errors. That reaches through fields and
+elements: a field of a const struct and an element of a const array are
+const too. A const local or parameter must be initialized.
+
+```c
+const limit = 100            // inferred, like let
+const int primes[] = {2, 3, 5, 7}
+const vec2_t origin = {}
+
+limit = 5                    // error: cannot modify 'limit': it is const
+primes[0] = 1                // error: part of 'primes', which is const
+origin.x = 1                 // error
+let copy = origin            // fine: a copy is a new, writable value
+copy.x = 1
+```
+
+**Read-only pointers and references.** In a type, `const` qualifies the
+named type, so `const T*` and `const T&` are read-only views of the memory.
+The pointer itself can still move.
+
+- `T*` converts to `const T*` implicitly; `const T*` never silently becomes
+  `T*` (that needs an explicit cast).
+- Writing through a `const T*` / `const T&` (`*p = ..`, `p->f = ..`,
+  `p[i] = ..`) is an error.
+- `&x` of a const `x` is a `const T*`. A const array decays to `const T*`.
+- A const value can be passed by value, to `const T&`, or to `const T*`. A
+  non-const `T&` / `T*` parameter refuses it. That includes method calls:
+  `origin.normalize()` is an error when `normalize` takes `vec2_t&`.
+- Overloads may differ only in constness: a const argument picks the
+  `const T&` / `const T*` version, and a writable one prefers the plain one.
+- Templates keep constness through `T*` / `T&`, so `T` binds to `const int`.
+  By-value `T` drops it, because the parameter is a copy.
+
+```c
+int sum(const int * p, int n) { int s = 0; for (i in 0..n) s += p[i]; return s }
+void scale(vec2_t & v, float k) { v.x *= k; v.y *= k }
+
+int buf[4] = {1, 2, 3, 4}
+print(sum(buf, 4))           // int* -> const int*: fine
+const char * name = "cp"
+print(name)                  // std's string functions take const char*
+char * p = name              // error: cannot convert 'const char*' to 'char*'
+char * q = (char *)name      // an explicit cast is the escape hatch
+origin.scale(2.0)            // error: no matching function 'scale(const vec2_t*)'
+                             //   (const data can't be passed to a T* or T& parameter ...)
+```
+
+**Compile-time constants.** A global `const` whose value is an integer
+expression of literals, enum members and other such constants
+(`+ - * / % & | ^ << >> ~ !`) is a true constant. It has no storage, it folds
+into the code, and it can size arrays. Other global consts (floats, strings,
+structs) are ordinary read-only globals.
+
+```c
+const N = 64
+const int MASK = N - 1
+const SHIFT = N * 2 + 1
+const float SCALE = 1.5          // a read-only global, not a constant
+
+int  table[N]                    // array sizes may name a constant (or an enum member)
+struct ring_t { int items[N]; int head }
+int wrap(int i) => i & MASK
+N = 3                            // error: cannot modify 'N': it is a constant
+```
+
+String literals stay `char*` for C compatibility. std's read-only string
+functions (`print`, `len`, `str_eq`, `concat`, `to_str`, `format`, ...) take
+`const char*`, so both kinds of string work everywhere.
 
 ## 10. Program startup and exit
 
