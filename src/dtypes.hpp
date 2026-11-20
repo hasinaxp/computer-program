@@ -300,6 +300,12 @@ enum ir_op_t
     IR_FSQRT,        // f -> sqrt(f)  (sqrtsd: correctly rounded, NaN below 0)
     IR_MEMCOPY,      // [dst, src, n] -> dst   copy n bytes front to back (rep movsb)
     IR_MEMFILL,      // [dst, byte, n] -> dst  set n bytes to byte (rep stosb)
+
+    // jump table: pop an index k (0 <= k < a, checked by the caller) and jump
+    // to the label of the k-th of the `a` IR_CASE entries that follow it.
+    // the path ends there; the entries are data, not instructions.
+    IR_JTABLE,       // a = entry count
+    IR_CASE,         // a = label
 };
 
 struct ir_ins_t

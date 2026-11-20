@@ -334,6 +334,18 @@ static void gen_u2f(codegen_t & cg)
     x_push_rax(cg);
 }
 
+// jump through the table that follows this code: int32 entries, each the
+// distance from its own end to its label. the index is in r11; rcx and rdx
+// are clobbered (rax, the top of a canonical stack, is kept). both backends.
+static void emit_jtable_dispatch(codegen_t & cg)
+{
+    B(REX_W, OP_LEA, 0x0D, 14, 0, 0, 0);  // lea rcx, [rip + 14]   (the table, after this code)
+    B(REX_W | REX_X, OP_LEA, 0x4C, 0x99, 4); // lea rcx, [rcx + r11*4 + 4]   (the entry's end)
+    B(REX_W, OP_MOVSXD, 0x51, 0xFC);      // movsxd rdx, dword [rcx - 4]
+    B(REX_W, OP_ADD, MODRM_RR(RDX, RCX)); // add rcx, rdx
+    B(OP_GRP5, MODRM_RR(EXT_JMP, RCX));   // jmp rcx
+}
+
 static void gen_ins(codegen_t & cg, ir_func_t * fn, ir_ins_t & ins,
                     list_t<fixup_t> & label_fixups)
 {
@@ -463,6 +475,17 @@ static void gen_ins(codegen_t & cg, ir_func_t * fn, ir_ins_t & ins,
         case IR_JMP:
         {
             B(OP_JMP_REL32);
+            fixup_t f = { fixup_t::LABEL_REL32, cg.code.count, ins.a };
+            push(label_fixups, f);
+            b4(cg, 0);
+            break;
+        }
+        case IR_JTABLE:
+            x_pop(cg, R11);
+            emit_jtable_dispatch(cg);
+            break;
+        case IR_CASE:
+        {
             fixup_t f = { fixup_t::LABEL_REL32, cg.code.count, ins.a };
             push(label_fixups, f);
             b4(cg, 0);
@@ -884,6 +907,212 @@ static void compile_to_elf(ir_t * ir, const char * out_path)
     #undef W2
     #undef W4
     #undef W8
+}
+
+// ============================================================================
+// encoder: general forms (any register, any [base + index*scale + disp]),
+// used by the optimizing generator (codegen_opt.hpp)
+// ============================================================================
+
+#define OP_PUSH_IMM8   0x6A
+#define OP_PUSH_IMM32  0x68
+#define OP_MOV8_IMM    0xC6  // mov r/m8, imm8           (/0)
+#define OP_GRP2_IMM    0xC1  // shl/shr/sar r/m, imm8    (/ext)
+#define OP_LEAVE       0xC9
+#define OP2_BT_IMM     0xBA  // bt/bts/btr/btc r/m, imm8 (/ext)
+#define EXT_XOR        6
+#define EXT_BTC        7
+#define NO_REG         (-1)
+
+#define SIB(ss, idx, base) ((uint8_t)(((ss) << 6) | (LO3(idx) << 3) | LO3(base)))
+#define TWO(op2) (0x0F00 | (op2))
+
+static uint32_t reg_bit(int r) { return r >= 0 ? 1u << r : 0; }
+
+static bool fits_i32(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
+static bool fits_i8(int64_t v)  { return v >= -128 && v <= 127; }
+
+// a memory operand: [base + idx * scale + disp]; base / idx may be NO_REG
+struct mem_t
+{
+    int     base;
+    int     idx;
+    int     scale;
+    int32_t disp;
+};
+
+static mem_t M(int base, int32_t disp) { mem_t m = { base, NO_REG, 1, disp }; return m; }
+
+// REX: w = 64-bit operand; reg / index / base extension bits. `byte_reg`
+// names a register used as 8 bits: spl/bpl/sil/dil need a REX prefix.
+static void e_rex(codegen_t & cg, bool w, int reg, int idx, int base, int byte_reg = NO_REG)
+{
+    uint8_t rex = (uint8_t)(REX | (w ? 8 : 0) | (reg >= 8 ? 4 : 0) | (idx >= 8 ? 2 : 0) | (base >= 8 ? 1 : 0));
+    if (rex != REX || (byte_reg >= 4 && byte_reg < 8)) b1(cg, rex);
+}
+
+static void e_opcode(codegen_t & cg, int op)
+{
+    if (op > 0xFF) b1(cg, (uint8_t)(op >> 8));
+    b1(cg, (uint8_t)op);
+}
+
+// ModRM (+ SIB, + displacement) for a memory operand
+static void e_mem(codegen_t & cg, int reg, mem_t m)
+{
+    if (m.idx == NO_REG)
+    {
+        int mod = (m.disp == 0 && LO3(m.base) != RBP) ? MOD_IND : fits_i8(m.disp) ? MOD_DISP8 : MOD_DISP32;
+        b1(cg, MODRM(mod, reg, m.base));
+        if (LO3(m.base) == RSP) b1(cg, SIB_RSP);
+        if (mod == MOD_DISP8)  b1(cg, (uint8_t)m.disp);
+        if (mod == MOD_DISP32) b4(cg, (uint32_t)m.disp);
+        return;
+    }
+    int ss = m.scale == 1 ? 0 : m.scale == 2 ? 1 : m.scale == 4 ? 2 : 3;
+    if (m.base == NO_REG) // [idx * scale + disp32]
+    {
+        b1(cg, MODRM(MOD_IND, reg, RSP));
+        b1(cg, SIB(ss, m.idx, RBP));
+        b4(cg, (uint32_t)m.disp);
+        return;
+    }
+    int mod = (m.disp == 0 && LO3(m.base) != RBP) ? MOD_IND : fits_i8(m.disp) ? MOD_DISP8 : MOD_DISP32;
+    b1(cg, MODRM(mod, reg, RSP));
+    b1(cg, SIB(ss, m.idx, m.base));
+    if (mod == MOD_DISP8)  b1(cg, (uint8_t)m.disp);
+    if (mod == MOD_DISP32) b4(cg, (uint32_t)m.disp);
+}
+
+// op r/m, r  (register form)
+static void e_rr(codegen_t & cg, int op, bool w, int reg, int rm, int byte_reg = NO_REG)
+{
+    e_rex(cg, w, reg, NO_REG, rm, byte_reg);
+    e_opcode(cg, op);
+    b1(cg, MODRM_RR(reg, rm));
+}
+
+// op with a memory operand
+static void e_rm(codegen_t & cg, int op, bool w, int reg, mem_t m, int byte_reg = NO_REG)
+{
+    e_rex(cg, w, reg, m.idx, m.base, byte_reg);
+    e_opcode(cg, op);
+    e_mem(cg, reg, m);
+}
+
+static void o_mov_rr(codegen_t & cg, int dst, int src) { if (dst != src) e_rr(cg, OP_MOV_STORE, true, src, dst); }
+static void o_lea(codegen_t & cg, int dst, mem_t m)    { e_rm(cg, OP_LEA, true, dst, m); }
+
+// load a constant. `flags_ok` allows `xor r, r` (which clobbers the flags).
+static void o_mov_ri(codegen_t & cg, int r, int64_t v, bool flags_ok)
+{
+    if (v == 0 && flags_ok)          { e_rr(cg, OP_XOR, false, r, r); return; }
+    if ((uint64_t)v <= 0xFFFFFFFFull) { if (r >= R8) b1(cg, REX_B); b1(cg, (uint8_t)(OP_MOV_IMM + LO3(r))); b4(cg, (uint32_t)v); return; }
+    if (fits_i32(v))                  { e_rr(cg, OP_MOV_IMM32, true, 0, r); b4(cg, (uint32_t)v); return; }
+    b1(cg, (uint8_t)(REX_W | (r >= R8 ? 1 : 0)));
+    b1(cg, (uint8_t)(OP_MOV_IMM + LO3(r)));
+    b8(cg, (uint64_t)v);
+}
+
+static void o_load(codegen_t & cg, int size, int dst, mem_t m)
+{
+    if (size == 1) e_rm(cg, TWO(OP2_MOVZX8), false, dst, m); // movzx r32, byte [m]
+    else           e_rm(cg, OP_MOV_LOAD, true, dst, m);
+}
+
+static void o_store(codegen_t & cg, int size, int src, mem_t m)
+{
+    if (size == 1) e_rm(cg, OP_MOV8_STORE, false, src, m, src);
+    else           e_rm(cg, OP_MOV_STORE, true, src, m);
+}
+
+static void o_store_imm(codegen_t & cg, int size, mem_t m, int32_t v)
+{
+    if (size == 1) { e_rm(cg, OP_MOV8_IMM, false, 0, m); b1(cg, (uint8_t)v); }
+    else           { e_rm(cg, OP_MOV_IMM32, true, 0, m); b4(cg, (uint32_t)v); }
+}
+
+// alu r, imm  (ext: EXT_ADD / EXT_OR / EXT_AND / EXT_SUB / EXT_XOR / EXT_CMP)
+static void o_alu_ri(codegen_t & cg, int ext, int r, int32_t v)
+{
+    if (fits_i8(v)) { e_rr(cg, OP_GRP1_IMM8, true, ext, r);  b1(cg, (uint8_t)v); }
+    else            { e_rr(cg, OP_GRP1_IMM32, true, ext, r); b4(cg, (uint32_t)v); }
+}
+
+static void o_shift_ri(codegen_t & cg, int ext, int r, int n) { e_rr(cg, OP_GRP2_IMM, true, ext, r); b1(cg, (uint8_t)n); }
+
+static void o_setcc(codegen_t & cg, int cc, int r)
+{
+    e_rex(cg, false, 0, NO_REG, r, r);
+    b1(cg, OP_ESC);
+    b1(cg, (uint8_t)(OP2_SETCC + cc));
+    b1(cg, MODRM_RR(0, r));
+}
+
+static void o_movzx8_rr(codegen_t & cg, int dst, int src) // movzx r32, r8 (zero extends to 64)
+{
+    e_rex(cg, false, dst, NO_REG, src, src);
+    b1(cg, OP_ESC);
+    b1(cg, OP2_MOVZX8);
+    b1(cg, MODRM_RR(dst, src));
+}
+
+static void o_push_imm(codegen_t & cg, int32_t v)
+{
+    if (fits_i8(v)) { b1(cg, OP_PUSH_IMM8); b1(cg, (uint8_t)v); }
+    else            { b1(cg, OP_PUSH_IMM32); b4(cg, (uint32_t)v); }
+}
+
+// ---- sse ----
+#define OP2_MOVSD_LOAD   0x10  // F2 0F 10: xmm <- m64
+#define OP2_MOVSD_STORE  0x11  // F2 0F 11: m64 <- xmm
+#define OP2_MOVAPS       0x28  //    0F 28: xmm <- xmm
+#define OP2_XORPS        0x57  //    0F 57 (66: xorpd)
+
+static void o_movq_xr(codegen_t & cg, int x, int r) { b1(cg, PFX_66); e_rr(cg, TWO(OP2_MOVQ_X_R), true, x, r); }
+static void o_movq_rx(codegen_t & cg, int r, int x) { b1(cg, PFX_66); e_rr(cg, TWO(OP2_MOVQ_R_X), true, x, r); }
+
+// [prefix] op xd, xs   (prefix 0: none)
+static void o_sse_rr(codegen_t & cg, int prefix, int op2, int xd, int xs)
+{
+    if (prefix) b1(cg, (uint8_t)prefix);
+    e_rr(cg, TWO(op2), false, xd, xs);
+}
+
+static void o_sse_rm(codegen_t & cg, int prefix, int op2, int x, mem_t m)
+{
+    if (prefix) b1(cg, (uint8_t)prefix);
+    e_rm(cg, TWO(op2), false, x, m);
+}
+
+// [prefix] op x, [rip + data offset]
+static void o_sse_rip(codegen_t & cg, int prefix, int op2, int x, int data_off)
+{
+    if (prefix) b1(cg, (uint8_t)prefix);
+    if (x >= 8) b1(cg, REX_R);
+    b1(cg, OP_ESC);
+    b1(cg, (uint8_t)op2);
+    b1(cg, MODRM(MOD_IND, x, RBP)); // mod 00, rm 101: rip relative
+    add_fixup(cg, fixup_t::DATA_REL32, data_off);
+    b4(cg, 0);
+}
+
+static void o_movaps(codegen_t & cg, int xd, int xs) { if (xd != xs) o_sse_rr(cg, 0, OP2_MOVAPS, xd, xs); }
+static void o_xzero(codegen_t & cg, int x)           { o_sse_rr(cg, 0, OP2_XORPS, x, x); } // flag safe
+
+// a 16 byte aligned, 16 byte long constant in the data segment (deduplicated)
+static int const_pool(codegen_t & cg, int64_t bits)
+{
+    for (int i = 0; i < cg.const_bits.count; i++)
+        if (cg.const_bits[i] == bits) return cg.const_offs[i];
+    sb_t & d = cg.ir->data;
+    while (d.len % 16) sb_append_char(d, 0);
+    int off = d.len;
+    for (int k = 0; k < 8; k++) sb_append_char(d, (char)(bits >> (k * 8)));
+    for (int k = 0; k < 8; k++) sb_append_char(d, 0);
+    push(cg.const_bits, bits);
+    push(cg.const_offs, off);
+    return off;
 }
 
 #include "ir_util.hpp"

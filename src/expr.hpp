@@ -133,18 +133,13 @@ static void check_free_arg(genfn_t & g, const char * fname, ast_node_t * arg)
 
 // call through a function pointer value; `callee` pushed after the args.
 static type_t * gen_call_ptr(genfn_t & g, ast_node_t * callee, type_t * fn_type,
-                             list_t<ast_node_t*> & args, src_pos_t pos)
+                             list_t<ast_node_t*> & args, src_pos_t pos, addr_t * into)
 {
     if (args.count != fn_type->params.count)
         error_at(pos, "function takes %d argument(s), got %d", fn_type->params.count, args.count);
     for (int i = 0; i < args.count; i++) emit_call_arg(g, fn_type->params[i], args[i], false);
     int words = args.count;
-    if (fn_type->inner->kind == TYPE_STRUCT)
-    {
-        int tmp = alloc_temp_of(g, fn_type->inner);
-        emit(g, IR_LOCAL_ADDR, tmp);
-        words++;
-    }
+    if (fn_type->inner->kind == TYPE_STRUCT) { emit_sret_arg(g, fn_type->inner, into); words++; }
     gen_expr(g, callee); // the function address, on top
     emit(g, IR_CALL_PTR, 0, words);
     return fn_type->inner;
@@ -163,7 +158,7 @@ static void gen_word_args(genfn_t & g, list_t<ast_node_t*> & args, int from, con
 
 // the general named call path: overloads, templates, ufcs.
 static type_t * gen_call_named(genfn_t & g, const char * name,
-                               list_t<ast_node_t*> & args, bool ufcs_obj, src_pos_t pos)
+                               list_t<ast_node_t*> & args, bool ufcs_obj, src_pos_t pos, addr_t * into = 0)
 {
     // ---- builtins ----
     if (str_eq(name, "syscall"))
@@ -399,7 +394,7 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
         else emit_conversion(g, at, pt);
     }
 
-    type_t * ret = finish_call(g, inst, np);
+    type_t * ret = finish_call(g, inst, np, into);
     for (int i = 0; i < drops.count; i++) // release the stack f-strings' spill, if any
     {
         gen_expr(g, synth_call("__sb_drop", pos, synth_ident(drops[i], pos)));
@@ -418,6 +413,7 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
 
 static type_t * gen_call(genfn_t & g, ast_node_t * node)
 {
+    addr_t * into = node == g.sret_node ? g.sret_into : 0; // build the result in place
     ast_node_t * callee = node->children[0];
     list_t<ast_node_t*> args = {};
     for (int i = 1; i < node->children.count; i++) push(args, node->children[i]);
@@ -428,13 +424,13 @@ static type_t * gen_call(genfn_t & g, ast_node_t * node)
         type_t * vt = var_type(g, callee->name);
         if (vt && vt->kind == TYPE_REF) vt = vt->inner;
         if (vt && vt->kind == TYPE_FUNC)
-            return gen_call_ptr(g, callee, vt, args, node->pos);
+            return gen_call_ptr(g, callee, vt, args, node->pos, into);
         if (vt && unconst(vt)->kind == TYPE_STRUCT) // f(x) on a struct -> operator()(f, x)
         {
             list_t<ast_node_t*> full = {};
             push(full, callee);
             for (int i = 0; i < args.count; i++) push(full, args[i]);
-            type_t * r = gen_call_named(g, "operator()", full, false, node->pos);
+            type_t * r = gen_call_named(g, "operator()", full, false, node->pos, into);
             free(full.items);
             free(args.items);
             return r;
@@ -450,7 +446,7 @@ static type_t * gen_call(genfn_t & g, ast_node_t * node)
             int64_t n = fold_const(*g.sema, args[0], &lit);
             if (lit && n < 0) error_at(args[0]->pos, "alloc of a negative size (%lld)", (long long)n);
         }
-        return gen_call_named(g, callee->name, args, false, node->pos);
+        return gen_call_named(g, callee->name, args, false, node->pos, into);
     }
 
     // obj.f(...) / ptr->f(...): field call or ufcs
@@ -466,14 +462,14 @@ static type_t * gen_call(genfn_t & g, ast_node_t * node)
         {
             field_info_t * field = find_field(info, callee->name);
             if (field && field->type->kind == TYPE_FUNC)
-                return gen_call_ptr(g, callee, field->type, args, node->pos);
+                return gen_call_ptr(g, callee, field->type, args, node->pos, into);
         }
 
         // ufcs: v.f(a) -> f(&v, a)      p->f(a) -> f(p, a)
         list_t<ast_node_t*> full = {};
         push(full, callee->kind == AST_MEMBER && ot->kind != TYPE_PTR ? synth_op(AST_UNOP, "&", callee->pos, obj) : obj);
         for (int i = 0; i < args.count; i++) push(full, args[i]);
-        type_t * result = gen_call_named(g, callee->name, full, true, node->pos);
+        type_t * result = gen_call_named(g, callee->name, full, true, node->pos, into);
         free(full.items);
         free(args.items);
         return result;
@@ -483,7 +479,7 @@ static type_t * gen_call(genfn_t & g, ast_node_t * node)
     type_t * ft = infer_type(g, callee);
     if (ft->kind != TYPE_FUNC)
         error_at(node->pos, "called value is not a function (type '%s')", type_to_string(ft));
-    return gen_call_ptr(g, callee, ft, args, node->pos);
+    return gen_call_ptr(g, callee, ft, args, node->pos, into);
 }
 
 // ---- binary operations ------------------------------------------------------
@@ -565,12 +561,13 @@ static bool has_operator(genfn_t & g, const char * op, ast_node_t * a, ast_node_
     return ok;
 }
 
-static type_t * gen_operator_call(genfn_t & g, const char * op, ast_node_t * a, ast_node_t * b, src_pos_t pos)
+static type_t * gen_operator_call(genfn_t & g, const char * op, ast_node_t * a, ast_node_t * b, src_pos_t pos,
+                                  addr_t * into = 0)
 {
     list_t<ast_node_t*> args = {};
     push(args, a);
     if (b) push(args, b);
-    type_t * r = gen_call_named(g, str_format("operator%s", op), args, false, pos);
+    type_t * r = gen_call_named(g, str_format("operator%s", op), args, false, pos, into);
     free(args.items);
     return r;
 }
@@ -674,7 +671,7 @@ static type_t * gen_binop(genfn_t & g, ast_node_t * node)
                 return r;
             }
         }
-        return gen_operator_call(g, op, lhs, rhs, node->pos);
+        return gen_operator_call(g, op, lhs, rhs, node->pos, node == g.sret_node ? g.sret_into : 0);
     }
 
     // pointer arithmetic
@@ -1279,6 +1276,23 @@ static type_t * gen_fstring(genfn_t & g, ast_node_t * node)
 }
 
 // ---- expressions ------------------------------------------------------------
+
+// generate `node` (a struct value) with its result built straight at `into`
+// when it is a call that returns through a hidden pointer: no temporary, no
+// copy. *done says whether that happened (else node's address is pushed as
+// usual); either way the result's address ends up on the stack. only for a
+// destination nothing else can see yet: a fresh local, the caller's result.
+static type_t * gen_into(genfn_t & g, ast_node_t * node, addr_t into, bool * done)
+{
+    g.sret_node = node;
+    g.sret_into = &into;
+    g.sret_done = false;
+    type_t * t = gen_expr_now(g, node); // not a fragment made while inferring
+    if (infer_entry_t * e = infer_slot(g, node, false)) e->pending = false;
+    g.sret_node = 0;
+    *done = g.sret_done;
+    return t;
+}
 
 // fill the tuple at local `tmp` from `values`, one per field (converted)
 static void gen_tuple_fields(genfn_t & g, struct_info_t * info, list_t<ast_node_t*> & values, int tmp)

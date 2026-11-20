@@ -7,6 +7,12 @@
 //  optimizing passes (optimize.hpp) and the optimizing backend (codegen_opt.hpp).
 // ============================================================================
 
+// does the instruction name a label in `a`?
+static bool is_label_ref(ir_op_t op)
+{
+    return op == IR_LABEL || op == IR_JMP || op == IR_JZ || op == IR_JNZ || op == IR_CASE;
+}
+
 // stack effect of an instruction: values popped / pushed. -1 pushed = the
 // instruction ends the path (ret).
 static void stack_effect(ir_ins_t & ins, int * pops, int * pushes)
@@ -14,7 +20,9 @@ static void stack_effect(ir_ins_t & ins, int * pops, int * pushes)
     *pops = 0; *pushes = 0;
     switch (ins.op)
     {
-        case IR_NOP: case IR_LABEL: case IR_JMP: case IR_INLINE_BEGIN: case IR_INLINE_END: break;
+        case IR_NOP: case IR_LABEL: case IR_JMP: case IR_INLINE_BEGIN: case IR_INLINE_END:
+        case IR_CASE: break;
+        case IR_JTABLE:   *pops = 1; *pushes = -1; break;
         case IR_PUSH_INT: case IR_PUSH_STR: case IR_PUSH_FUNC: case IR_LOCAL_ADDR:
         case IR_GLOBAL_ADDR: case IR_PUSH_RT: *pushes = 1; break;
         case IR_DUP: *pops = 1; *pushes = 2; break;
@@ -43,9 +51,17 @@ static void ir_label_depths(ir_t * ir, ir_func_t * fn, int * depth_of)
     {
         changed = false;
         int d = 0; // depth before the current instruction, -1: not reached
+        int table_d = -1; // depth after the last jump table's index is popped
         for (int i = 0; i < fn->code.count; i++)
         {
             ir_ins_t & ins = fn->code[i];
+            if (ins.op == IR_CASE)
+            {
+                int & ld = depth_of[ins.a];
+                if (table_d >= 0 && ld < 0) { ld = table_d; changed = true; }
+                continue;
+            }
+            table_d = ins.op == IR_JTABLE && d >= 0 ? d - 1 : -1; // entries follow their table directly
             if (ins.op == IR_LABEL)
             {
                 int & ld = depth_of[ins.a];
@@ -85,7 +101,7 @@ static void renumber_labels(ir_t * ir)
         for (int i = 0; i < fn->code.count; i++)
         {
             ir_ins_t & ins = fn->code[i];
-            if (ins.op != IR_LABEL && ins.op != IR_JMP && ins.op != IR_JZ && ins.op != IR_JNZ) continue;
+            if (!is_label_ref(ins.op)) continue;
             int old = (int)ins.a;
             if (map[old] < 0) { map[old] = n++; push(used, old); }
             ins.a = map[old];
@@ -122,7 +138,7 @@ static bool spills_stack(ir_op_t op) // ops after which nothing stays in registe
     {
         case IR_JMP: case IR_JZ: case IR_JNZ: case IR_CALL: case IR_CALL_PTR:
         case IR_SYSCALL: case IR_CLONE: case IR_XCHG: case IR_CALL_ABI: case IR_PUSH_RT:
-        case IR_U2F: case IR_RET: case IR_RET_VOID: case IR_MEMCOPY: case IR_MEMFILL:
+        case IR_U2F: case IR_RET: case IR_RET_VOID: case IR_MEMCOPY: case IR_MEMFILL: case IR_JTABLE:
             return true;
         default:
             return false;

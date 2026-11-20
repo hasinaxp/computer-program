@@ -122,7 +122,7 @@ static void inline_call(inliner_t & in, ir_func_t * caller, list_t<ir_ins_t> & o
                     ins.a = param_slot[w] + (ins.a - (16 + 8 * w));
                 }
                 break;
-            case IR_LABEL: case IR_JMP: case IR_JZ: case IR_JNZ:
+            case IR_LABEL: case IR_JMP: case IR_JZ: case IR_JNZ: case IR_CASE:
             {
                 int k = 0;
                 while (k < old_labels.count && old_labels[k] != ins.a) k++;

@@ -481,11 +481,13 @@ src/
     expr.hpp             expressions -> ir: calls, ufcs, operators, lambdas, f-strings
     ir.hpp               statements, functions and the program -> a tiny stack-machine ir
     inline.hpp           optimizer: inlining of small functions (ir -> ir)
-    optimize.hpp         optimizer: constant folding, cleanup, forwarding, copy propagation (ir -> ir)
+    optimize.hpp         optimizer: constant folding, cleanup, forwarding, copy propagation,
+                         dead stores (ir -> ir)
     ir_util.hpp          ir facts + constant evaluation shared by the optimizer and codegen
     x64.hpp              named x86-64 encoding bytes (registers, opcodes, ModRM)
-    codegen_opt.hpp      optimizing code generator: registers, folding, scalar replacement
-    compile_linux.hpp    x86-64 encoder (-O0 code) + static ELF64 writer + _start runtime
+    codegen_opt.hpp      optimizing code generator: registers, folding, scalar replacement,
+                         magic-number division, jump tables
+    compile_linux.hpp    x86-64 encoder (both backends), -O0 code, static ELF64 writer, _start
     compile_windows.hpp  PE64 writer + kernel32 import table + syscall shim
 lib/
     std.cp               the standard library, incl. the crash tracer (in .cp)

@@ -54,211 +54,6 @@
 // ============================================================================
 
 // ============================================================================
-// encoder: general forms (any register, any [base + index*scale + disp])
-// ============================================================================
-
-#define OP_PUSH_IMM8   0x6A
-#define OP_PUSH_IMM32  0x68
-#define OP_MOV8_IMM    0xC6  // mov r/m8, imm8           (/0)
-#define OP_GRP2_IMM    0xC1  // shl/shr/sar r/m, imm8    (/ext)
-#define OP_LEAVE       0xC9
-#define OP2_BT_IMM     0xBA  // bt/bts/btr/btc r/m, imm8 (/ext)
-#define EXT_XOR        6
-#define EXT_BTC        7
-#define NO_REG         (-1)
-
-#define SIB(ss, idx, base) ((uint8_t)(((ss) << 6) | (LO3(idx) << 3) | LO3(base)))
-#define TWO(op2) (0x0F00 | (op2))
-
-static uint32_t reg_bit(int r) { return r >= 0 ? 1u << r : 0; }
-
-static bool fits_i32(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
-static bool fits_i8(int64_t v)  { return v >= -128 && v <= 127; }
-
-// a memory operand: [base + idx * scale + disp]; base / idx may be NO_REG
-struct mem_t
-{
-    int     base;
-    int     idx;
-    int     scale;
-    int32_t disp;
-};
-
-static mem_t M(int base, int32_t disp) { mem_t m = { base, NO_REG, 1, disp }; return m; }
-
-// REX: w = 64-bit operand; reg / index / base extension bits. `byte_reg`
-// names a register used as 8 bits: spl/bpl/sil/dil need a REX prefix.
-static void e_rex(codegen_t & cg, bool w, int reg, int idx, int base, int byte_reg = NO_REG)
-{
-    uint8_t rex = (uint8_t)(REX | (w ? 8 : 0) | (reg >= 8 ? 4 : 0) | (idx >= 8 ? 2 : 0) | (base >= 8 ? 1 : 0));
-    if (rex != REX || (byte_reg >= 4 && byte_reg < 8)) b1(cg, rex);
-}
-
-static void e_opcode(codegen_t & cg, int op)
-{
-    if (op > 0xFF) b1(cg, (uint8_t)(op >> 8));
-    b1(cg, (uint8_t)op);
-}
-
-// ModRM (+ SIB, + displacement) for a memory operand
-static void e_mem(codegen_t & cg, int reg, mem_t m)
-{
-    if (m.idx == NO_REG)
-    {
-        int mod = (m.disp == 0 && LO3(m.base) != RBP) ? MOD_IND : fits_i8(m.disp) ? MOD_DISP8 : MOD_DISP32;
-        b1(cg, MODRM(mod, reg, m.base));
-        if (LO3(m.base) == RSP) b1(cg, SIB_RSP);
-        if (mod == MOD_DISP8)  b1(cg, (uint8_t)m.disp);
-        if (mod == MOD_DISP32) b4(cg, (uint32_t)m.disp);
-        return;
-    }
-    int ss = m.scale == 1 ? 0 : m.scale == 2 ? 1 : m.scale == 4 ? 2 : 3;
-    if (m.base == NO_REG) // [idx * scale + disp32]
-    {
-        b1(cg, MODRM(MOD_IND, reg, RSP));
-        b1(cg, SIB(ss, m.idx, RBP));
-        b4(cg, (uint32_t)m.disp);
-        return;
-    }
-    int mod = (m.disp == 0 && LO3(m.base) != RBP) ? MOD_IND : fits_i8(m.disp) ? MOD_DISP8 : MOD_DISP32;
-    b1(cg, MODRM(mod, reg, RSP));
-    b1(cg, SIB(ss, m.idx, m.base));
-    if (mod == MOD_DISP8)  b1(cg, (uint8_t)m.disp);
-    if (mod == MOD_DISP32) b4(cg, (uint32_t)m.disp);
-}
-
-// op r/m, r  (register form)
-static void e_rr(codegen_t & cg, int op, bool w, int reg, int rm, int byte_reg = NO_REG)
-{
-    e_rex(cg, w, reg, NO_REG, rm, byte_reg);
-    e_opcode(cg, op);
-    b1(cg, MODRM_RR(reg, rm));
-}
-
-// op with a memory operand
-static void e_rm(codegen_t & cg, int op, bool w, int reg, mem_t m, int byte_reg = NO_REG)
-{
-    e_rex(cg, w, reg, m.idx, m.base, byte_reg);
-    e_opcode(cg, op);
-    e_mem(cg, reg, m);
-}
-
-static void o_mov_rr(codegen_t & cg, int dst, int src) { if (dst != src) e_rr(cg, OP_MOV_STORE, true, src, dst); }
-static void o_lea(codegen_t & cg, int dst, mem_t m)    { e_rm(cg, OP_LEA, true, dst, m); }
-
-// load a constant. `flags_ok` allows `xor r, r` (which clobbers the flags).
-static void o_mov_ri(codegen_t & cg, int r, int64_t v, bool flags_ok)
-{
-    if (v == 0 && flags_ok)          { e_rr(cg, OP_XOR, false, r, r); return; }
-    if ((uint64_t)v <= 0xFFFFFFFFull) { if (r >= R8) b1(cg, REX_B); b1(cg, (uint8_t)(OP_MOV_IMM + LO3(r))); b4(cg, (uint32_t)v); return; }
-    if (fits_i32(v))                  { e_rr(cg, OP_MOV_IMM32, true, 0, r); b4(cg, (uint32_t)v); return; }
-    b1(cg, (uint8_t)(REX_W | (r >= R8 ? 1 : 0)));
-    b1(cg, (uint8_t)(OP_MOV_IMM + LO3(r)));
-    b8(cg, (uint64_t)v);
-}
-
-static void o_load(codegen_t & cg, int size, int dst, mem_t m)
-{
-    if (size == 1) e_rm(cg, TWO(OP2_MOVZX8), false, dst, m); // movzx r32, byte [m]
-    else           e_rm(cg, OP_MOV_LOAD, true, dst, m);
-}
-
-static void o_store(codegen_t & cg, int size, int src, mem_t m)
-{
-    if (size == 1) e_rm(cg, OP_MOV8_STORE, false, src, m, src);
-    else           e_rm(cg, OP_MOV_STORE, true, src, m);
-}
-
-static void o_store_imm(codegen_t & cg, int size, mem_t m, int32_t v)
-{
-    if (size == 1) { e_rm(cg, OP_MOV8_IMM, false, 0, m); b1(cg, (uint8_t)v); }
-    else           { e_rm(cg, OP_MOV_IMM32, true, 0, m); b4(cg, (uint32_t)v); }
-}
-
-// alu r, imm  (ext: EXT_ADD / EXT_OR / EXT_AND / EXT_SUB / EXT_XOR / EXT_CMP)
-static void o_alu_ri(codegen_t & cg, int ext, int r, int32_t v)
-{
-    if (fits_i8(v)) { e_rr(cg, OP_GRP1_IMM8, true, ext, r);  b1(cg, (uint8_t)v); }
-    else            { e_rr(cg, OP_GRP1_IMM32, true, ext, r); b4(cg, (uint32_t)v); }
-}
-
-static void o_shift_ri(codegen_t & cg, int ext, int r, int n) { e_rr(cg, OP_GRP2_IMM, true, ext, r); b1(cg, (uint8_t)n); }
-
-static void o_setcc(codegen_t & cg, int cc, int r)
-{
-    e_rex(cg, false, 0, NO_REG, r, r);
-    b1(cg, OP_ESC);
-    b1(cg, (uint8_t)(OP2_SETCC + cc));
-    b1(cg, MODRM_RR(0, r));
-}
-
-static void o_movzx8_rr(codegen_t & cg, int dst, int src) // movzx r32, r8 (zero extends to 64)
-{
-    e_rex(cg, false, dst, NO_REG, src, src);
-    b1(cg, OP_ESC);
-    b1(cg, OP2_MOVZX8);
-    b1(cg, MODRM_RR(dst, src));
-}
-
-static void o_push_imm(codegen_t & cg, int32_t v)
-{
-    if (fits_i8(v)) { b1(cg, OP_PUSH_IMM8); b1(cg, (uint8_t)v); }
-    else            { b1(cg, OP_PUSH_IMM32); b4(cg, (uint32_t)v); }
-}
-
-// ---- sse ----
-#define OP2_MOVSD_LOAD   0x10  // F2 0F 10: xmm <- m64
-#define OP2_MOVSD_STORE  0x11  // F2 0F 11: m64 <- xmm
-#define OP2_MOVAPS       0x28  //    0F 28: xmm <- xmm
-#define OP2_XORPS        0x57  //    0F 57 (66: xorpd)
-
-static void o_movq_xr(codegen_t & cg, int x, int r) { b1(cg, PFX_66); e_rr(cg, TWO(OP2_MOVQ_X_R), true, x, r); }
-static void o_movq_rx(codegen_t & cg, int r, int x) { b1(cg, PFX_66); e_rr(cg, TWO(OP2_MOVQ_R_X), true, x, r); }
-
-// [prefix] op xd, xs   (prefix 0: none)
-static void o_sse_rr(codegen_t & cg, int prefix, int op2, int xd, int xs)
-{
-    if (prefix) b1(cg, (uint8_t)prefix);
-    e_rr(cg, TWO(op2), false, xd, xs);
-}
-
-static void o_sse_rm(codegen_t & cg, int prefix, int op2, int x, mem_t m)
-{
-    if (prefix) b1(cg, (uint8_t)prefix);
-    e_rm(cg, TWO(op2), false, x, m);
-}
-
-// [prefix] op x, [rip + data offset]
-static void o_sse_rip(codegen_t & cg, int prefix, int op2, int x, int data_off)
-{
-    if (prefix) b1(cg, (uint8_t)prefix);
-    if (x >= 8) b1(cg, REX_R);
-    b1(cg, OP_ESC);
-    b1(cg, (uint8_t)op2);
-    b1(cg, MODRM(MOD_IND, x, RBP)); // mod 00, rm 101: rip relative
-    add_fixup(cg, fixup_t::DATA_REL32, data_off);
-    b4(cg, 0);
-}
-
-static void o_movaps(codegen_t & cg, int xd, int xs) { if (xd != xs) o_sse_rr(cg, 0, OP2_MOVAPS, xd, xs); }
-static void o_xzero(codegen_t & cg, int x)           { o_sse_rr(cg, 0, OP2_XORPS, x, x); } // flag safe
-
-// a 16 byte aligned, 16 byte long constant in the data segment (deduplicated)
-static int const_pool(codegen_t & cg, int64_t bits)
-{
-    for (int i = 0; i < cg.const_bits.count; i++)
-        if (cg.const_bits[i] == bits) return cg.const_offs[i];
-    sb_t & d = cg.ir->data;
-    while (d.len % 16) sb_append_char(d, 0);
-    int off = d.len;
-    for (int k = 0; k < 8; k++) sb_append_char(d, (char)(bits >> (k * 8)));
-    for (int k = 0; k < 8; k++) sb_append_char(d, 0);
-    push(cg.const_bits, bits);
-    push(cg.const_offs, off);
-    return off;
-}
-
-// ============================================================================
 // the simulated stack
 // ============================================================================
 
@@ -329,6 +124,7 @@ struct opt_t
     ir_func_t *     fn;
     frame_plan_t *  plan;
     bool            regcall;     // this function takes its arguments in registers
+    bool            tail_ok;     // no frame address escapes: `call f; ret` may become a jump
     int             at;          // index of the instruction being generated
     list_t<vval_t>  stack;
     bool            dead;        // after an unconditional jump / return
@@ -646,7 +442,8 @@ static void emit_jump(opt_t & o, int cc, int label)
     b4(cg, 0);
 }
 
-static void emit_epilogue(opt_t & o)
+// restore and return - or, for a tail call, jump to function `tail_to`
+static void emit_epilogue(opt_t & o, int64_t tail_to = -1)
 {
     codegen_t & cg = *o.cg;
     for (int i = 0; i < o.nxsaved; i++)
@@ -658,7 +455,10 @@ static void emit_epilogue(opt_t & o)
         x_pop(cg, RBP);
     }
     else b1(cg, OP_LEAVE);
-    b1(cg, OP_RET);
+    if (tail_to < 0) { b1(cg, OP_RET); return; }
+    b1(cg, OP_JMP_REL32);
+    add_fixup(cg, fixup_t::FUNC_REL32, tail_to);
+    b4(cg, 0);
 }
 
 // ============================================================================
@@ -938,6 +738,52 @@ static int log2_exact(int64_t v) // k if v == 2^k (k >= 1), else -1
     return k;
 }
 
+// d / n as a multiply by a fixed point reciprocal (Hacker's Delight 10-1, 10-9)
+// signed, 2 <= ad < 2^63: q = (mulhs(M, n) [+ n when M < 0]) >> s, plus 1 when negative
+static void magic_signed(uint64_t ad, uint64_t * M, int * s)
+{
+    const uint64_t two63 = 1ull << 63;
+    uint64_t anc = two63 - 1 - two63 % ad;
+    uint64_t q1 = two63 / anc, r1 = two63 - q1 * anc;
+    uint64_t q2 = two63 / ad,  r2 = two63 - q2 * ad;
+    uint64_t delta;
+    int p = 63;
+    do
+    {
+        p++;
+        q1 *= 2; r1 *= 2;
+        if (r1 >= anc) { q1++; r1 -= anc; }
+        q2 *= 2; r2 *= 2;
+        if (r2 >= ad) { q2++; r2 -= ad; }
+        delta = ad - r2;
+    } while (q1 < delta || (q1 == delta && r1 == 0));
+    *M = q2 + 1;
+    *s = p - 64;
+}
+
+// unsigned, d >= 2: q = mulhu(M, n) >> s, or with *add: (((n - t) >> 1) + t) >> (s - 1)
+static void magic_unsigned(uint64_t d, uint64_t * M, int * s, bool * add)
+{
+    const uint64_t two63 = 1ull << 63;
+    uint64_t nc = ~0ull - (0 - d) % d;
+    uint64_t q1 = two63 / nc, r1 = two63 - q1 * nc;
+    uint64_t q2 = (two63 - 1) / d, r2 = (two63 - 1) - q2 * d;
+    uint64_t delta;
+    int p = 63;
+    *add = false;
+    do
+    {
+        p++;
+        if (r1 >= nc - r1) { q1 = 2 * q1 + 1; r1 = 2 * r1 - nc; }
+        else               { q1 = 2 * q1;     r1 = 2 * r1; }
+        if (r2 + 1 >= d - r2) { if (q2 >= two63 - 1) *add = true; q2 = 2 * q2 + 1; r2 = 2 * r2 + 1 - d; }
+        else                  { if (q2 >= two63) *add = true;     q2 = 2 * q2;     r2 = 2 * r2 + 1; }
+        delta = d - 1 - r2;
+    } while (p < 128 && (q1 < delta || (q1 == delta && r1 == 0)));
+    *M = q2 + 1;
+    *s = p - 64;
+}
+
 static int alu_op(ir_op_t op) // register form opcode
 {
     switch (op)
@@ -999,6 +845,55 @@ static int own_left(opt_t & o, vval_t & a, int inplace, uint32_t avoid, vval_t *
     return to_reg(o, a, avoid);
 }
 
+// a / d, a % d by a constant d (not 0, +-1, INT64_MIN): the high half of a
+// multiply by a magic reciprocal, then shifts. ~4 cycles instead of ~30.
+static void gen_magic_divmod(opt_t & o, ir_op_t op, vval_t a, int64_t d)
+{
+    codegen_t & cg = *o.cg;
+    bool is_signed = op == IR_DIV || op == IR_MOD;
+    int rn; // the dividend, readable throughout (mul takes rax and rdx)
+    if (is_plain(a) && a.base != RAX && a.base != RDX) rn = a.base;
+    else { rn = alloc_reg(o, reg_bit(RAX) | reg_bit(RDX) | owned(a)); move_to(o, a, rn); }
+    evict(o, RAX, reg_bit(rn));
+    evict(o, RDX, reg_bit(rn) | reg_bit(RAX));
+
+    uint64_t M; int s; bool add = false;
+    if (is_signed) magic_signed(d < 0 ? 0 - (uint64_t)d : (uint64_t)d, &M, &s);
+    else magic_unsigned((uint64_t)d, &M, &s, &add);
+    o_mov_ri(cg, RAX, (int64_t)M, true);
+    e_rr(cg, OP_GRP3, true, is_signed ? EXT_IMUL1 : EXT_MUL, rn); // rdx = high half of M * n
+    int q = RDX;
+    if (is_signed)
+    {
+        if ((int64_t)M < 0) e_rr(cg, OP_ADD, true, rn, RDX);
+        if (s) o_shift_ri(cg, EXT_SAR, RDX, s);
+        o_mov_rr(cg, RAX, RDX);                    // + 1 when negative: rounds toward zero
+        o_shift_ri(cg, EXT_SHR, RAX, 63);
+        e_rr(cg, OP_ADD, true, RAX, RDX);
+        if (d < 0) e_rr(cg, OP_GRP3, true, EXT_NEG, RDX);
+    }
+    else if (!add) { if (s) o_shift_ri(cg, EXT_SHR, RDX, s); }
+    else // the reciprocal needs 65 bits: q = (((n - t) >> 1) + t) >> (s - 1)
+    {
+        o_mov_rr(cg, RAX, rn);
+        e_rr(cg, OP_SUB, true, RDX, RAX);
+        o_shift_ri(cg, EXT_SHR, RAX, 1);
+        e_rr(cg, OP_ADD, true, RDX, RAX);
+        if (s > 1) o_shift_ri(cg, EXT_SHR, RAX, s - 1);
+        q = RAX;
+    }
+    if (op == IR_MOD || op == IR_UMOD) // n - q * d
+    {
+        if (fits_i8(d))       { e_rr(cg, OP_IMUL_IMM8, true, q, q); b1(cg, (uint8_t)d); }
+        else if (fits_i32(d)) { e_rr(cg, OP_IMUL_IMM32, true, q, q); b4(cg, (uint32_t)d); }
+        else { o_mov_ri(cg, R11, d, true); e_rr(cg, TWO(OP2_IMUL), true, q, R11); }
+        o_mov_rr(cg, R11, rn);
+        e_rr(cg, OP_SUB, true, q, R11);
+        o_mov_rr(cg, q, R11);
+    }
+    vpush(o, v_reg(q));
+}
+
 static void gen_divmod(opt_t & o, ir_op_t op, vval_t a, vval_t b)
 {
     codegen_t & cg = *o.cg;
@@ -1036,6 +931,12 @@ static void gen_divmod(opt_t & o, ir_op_t op, vval_t a, vval_t b)
             e_rr(cg, OP_SUB, true, t, r);                    // r -= t
         }
         vpush(o, v_reg(r));
+        return;
+    }
+
+    if (b.kind == V_IMM && (is_signed ? b.val != INT64_MIN && (b.val < -1 || b.val > 1) : (uint64_t)b.val > 1))
+    {
+        gen_magic_divmod(o, op, a, b.val);
         return;
     }
 
@@ -1459,7 +1360,7 @@ static void gen_zero_sra(opt_t & o, int n)
 
 // a call to a function taking its arguments in registers. the top ins.b
 // stack entries are the arguments, left to right.
-static void gen_regcall(opt_t & o, ir_ins_t & ins)
+static void gen_regcall(opt_t & o, ir_ins_t & ins, bool tail)
 {
     codegen_t & cg = *o.cg;
     int n = (int)ins.b;
@@ -1527,6 +1428,12 @@ static void gen_regcall(opt_t & o, ir_ins_t & ins)
             if (src[i] < 0) move_to(o, o.stack[base + i], g_arg_regs[i]);
     }
     o.stack.count = base;
+    if (tail) // the callee returns straight to our caller: our frame goes first
+    {
+        emit_epilogue(o, ins.a);
+        o.dead = true;
+        return;
+    }
     b1(cg, OP_CALL_REL32);
     add_fixup(cg, fixup_t::FUNC_REL32, ins.a);
     b4(cg, 0);
@@ -1841,6 +1748,26 @@ static void gen_ins_opt(opt_t & o, int i)
             o.dead = true;
             break;
 
+        case IR_JTABLE: // index in r11, the rest canonical, then the entries inline
+        {
+            canonicalize(o); // the index is now in rax, everything below spilled
+            o_mov_rr(cg, R11, RAX);
+            o.stack.count--;
+            if (o.stack.count) { x_pop(cg, RAX); top(o) = v_reg(RAX); }
+            emit_jtable_dispatch(cg);
+            for (int k = 1; k <= ins.a; k++)
+            {
+                int label = (int)fn->code[i + k].a;
+                note_label_depth(o, label);
+                fixup_t f = { fixup_t::LABEL_REL32, cg.code.count, label };
+                push(o.label_fixups, f);
+                b4(cg, 0);
+            }
+            o.dead = true; // the IR_CASE entries that follow are skipped
+            break;
+        }
+        case IR_CASE: break;
+
         case IR_JZ: case IR_JNZ:
         {
             vval_t v = vpop(o);
@@ -1874,7 +1801,17 @@ static void gen_ins_opt(opt_t & o, int i)
 
         case IR_CALL: case IR_CALL_PTR:
         {
-            if (ins.op == IR_CALL && cg.regcall[ins.a]) { gen_regcall(o, ins); break; }
+            if (ins.op == IR_CALL && cg.regcall[ins.a])
+            {
+                // a tail call: only markers and labels (other paths joining) until the ret,
+                // nothing else on the stack
+                int k = i + 1;
+                while (k < fn->code.count && (fn->code[k].op == IR_NOP || fn->code[k].op == IR_INLINE_END
+                                              || fn->code[k].op == IR_LABEL)) k++;
+                bool tail = o.tail_ok && k < fn->code.count && fn->code[k].op == IR_RET && o.stack.count == ins.b;
+                gen_regcall(o, ins, tail);
+                break;
+            }
             if (ins.op == IR_CALL)
             {
                 spill_all(o);
@@ -1935,6 +1872,12 @@ static void gen_func_code_opt(codegen_t & cg, int index)
     o.cg = &cg;
     o.fn = fn;
     o.regcall = cg.regcall[index];
+    o.tail_ok = true; // every local address is used on the spot, by a load / store / zero
+    for (int i = 0; i + 1 < fn->code.count; i++)
+    {
+        ir_op_t next = fn->code[i + 1].op;
+        if (fn->code[i].op == IR_LOCAL_ADDR && next != IR_LOAD && next != IR_STORE && next != IR_ZERO) o.tail_ok = false;
+    }
     o.label_depth = (int *)malloc(((size_t)fn->label_count + 1) * sizeof(int));
     for (int i = 0; i < fn->label_count; i++) o.label_depth[i] = -1;
     o.label_depth_pre = (int *)malloc(((size_t)fn->label_count + 1) * sizeof(int));

@@ -253,11 +253,17 @@ static void gen_var_stmt(genfn_t & g, ast_node_t * node)
     if (owns) local->auto_free = 'o';
     if (alias) local->auto_free = 'a'; // let p = s: same rules, but it may move
 
-    if (init)
+    addr_t target = { IR_LOCAL_ADDR, local->offset, false, 0 };
+    bool done = false;
+    if (init && type->kind == TYPE_STRUCT && !is_bytes(type) && (init->kind == AST_CALL || init->kind == AST_BINOP))
     {
-        addr_t target = { IR_LOCAL_ADDR, local->offset, false, 0 };
-        gen_init_target(g, type, init, node->pos, target);
+        type_t * vt = gen_into(g, init, target, &done); // T x = f(): f builds it in x
+        if (!type_equal(vt, type))
+            error_at(node->pos, "cannot initialize '%s' from '%s'", type_to_string(type), type_to_string(vt));
+        if (!done) { emit_addr(g, target); emit_store(g, type); }
+        emit(g, IR_POP);
     }
+    else if (init) gen_init_target(g, type, init, node->pos, target);
     else // everything is zero initialized: no uninitialized memory, ever.
     {
         emit(g, IR_LOCAL_ADDR, local->offset);
@@ -290,32 +296,78 @@ static void gen_switch(genfn_t & g, ast_node_t * node)
     int l_end = new_label(g);
     int l_default = -1;
     list_t<int> body_labels = {};
-
-    // tests, in order
     for (int i = 1; i < node->children.count; i++)
     {
-        ast_node_t * c = node->children[i];
-        int label = new_label(g);
-        push(body_labels, label);
-        if (c->kind == AST_DEFAULT) { l_default = label; continue; }
-
-        emit_get_local(g, tmp);
-        type_t * ct = gen_expr(g, c->children[0]);
-        if (is_string)
-        {
-            if (ct->kind != TYPE_PTR || ct->inner->kind != TYPE_CHAR)
-                error_at(c->pos, "case label must be a string here");
-            type_t * ts[] = { vt, vt };
-            emit_helper_call(g, "str_eq", ts, 2, c->pos, true);
-        }
-        else
-        {
-            emit_conversion(g, ct, common_type(vt, ct));
-            emit(g, IR_EQ);
-        }
-        emit(g, IR_JNZ, label);
+        push(body_labels, new_label(g));
+        if (node->children[i]->kind == AST_DEFAULT) l_default = body_labels[i - 1];
     }
-    emit(g, IR_JMP, l_default >= 0 ? l_default : l_end);
+    int l_miss = l_default >= 0 ? l_default : l_end;
+
+    // dense constant cases: one bounds check and a jump table, not a test per case
+    bool table = !is_string && is_int_family(vt);
+    bool uns = vt->kind == TYPE_UINT;
+    int64_t lo = 0, hi = 0;
+    int ncases = 0;
+    for (int i = 1; i < node->children.count && table; i++)
+    {
+        ast_node_t * c = node->children[i];
+        if (c->kind == AST_DEFAULT) continue;
+        int64_t v = fold_const(*g.sema, c->children[0], &table);
+        if (!ncases++) lo = hi = v;
+        if (uns ? (uint64_t)v < (uint64_t)lo : v < lo) lo = v;
+        if (uns ? (uint64_t)v > (uint64_t)hi : v > hi) hi = v;
+    }
+    uint64_t span = (uint64_t)hi - (uint64_t)lo; // entries - 1
+    if (table && ncases >= 4 && span < 4096 && span + 1 <= 3 * (uint64_t)ncases)
+    {
+        int n = (int)span + 1;
+        int * entry = (int *)malloc(sizeof(int) * (size_t)n);
+        for (int k = 0; k < n; k++) entry[k] = l_miss;
+        for (int i = node->children.count - 1; i >= 1; i--) // the first of equal cases wins
+        {
+            ast_node_t * c = node->children[i];
+            bool ok;
+            if (c->kind != AST_DEFAULT)
+                entry[(uint64_t)fold_const(*g.sema, c->children[0], &ok) - (uint64_t)lo] = body_labels[i - 1];
+        }
+        for (int pass = 0; pass < 2; pass++) // (value - lo) < n, unsigned, then dispatch
+        {
+            emit_get_local(g, tmp);
+            emit(g, IR_PUSH_INT, lo);
+            emit(g, IR_SUB);
+            if (pass == 1) break;
+            emit(g, IR_PUSH_INT, n);
+            emit(g, IR_ULT);
+            emit(g, IR_JZ, l_miss);
+        }
+        emit(g, IR_JTABLE, n);
+        for (int k = 0; k < n; k++) emit(g, IR_CASE, entry[k]);
+        free(entry);
+    }
+    else
+    {
+        for (int i = 1; i < node->children.count; i++) // tests, in order
+        {
+            ast_node_t * c = node->children[i];
+            if (c->kind == AST_DEFAULT) continue;
+            emit_get_local(g, tmp);
+            type_t * ct = gen_expr(g, c->children[0]);
+            if (is_string)
+            {
+                if (ct->kind != TYPE_PTR || ct->inner->kind != TYPE_CHAR)
+                    error_at(c->pos, "case label must be a string here");
+                type_t * ts[] = { vt, vt };
+                emit_helper_call(g, "str_eq", ts, 2, c->pos, true);
+            }
+            else
+            {
+                emit_conversion(g, ct, common_type(vt, ct));
+                emit(g, IR_EQ);
+            }
+            emit(g, IR_JNZ, body_labels[i - 1]);
+        }
+        emit(g, IR_JMP, l_miss);
+    }
 
     // bodies, in order (fallthrough works like c). a defer in a case body
     // belongs to that body: it runs when control leaves it - break, return,
@@ -617,13 +669,13 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             if (g.ret->kind == TYPE_STRUCT)
             {
                 if (g.is_lambda) error_at(node->pos, "lambdas cannot return structs");
-                type_t * t = gen_expr(g, expr); // [src addr]
+                addr_t sret = { IR_LOCAL_ADDR, 16, true, 0 }; // the hidden pointer: last pushed arg
+                bool done;
+                type_t * t = gen_into(g, expr, sret, &done); // `return f()`: f builds it there
                 if (!type_equal(t, g.ret))
                     error_at(node->pos, "returning '%s' from a function returning '%s'",
                              type_to_string(t), type_to_string(g.ret));
-                emit(g, IR_LOCAL_ADDR, 16); // hidden sret pointer is the last pushed arg
-                emit(g, IR_LOAD, 8);
-                emit(g, IR_COPY, type_size(g.ret));
+                if (!done) { emit_addr(g, sret); emit(g, IR_COPY, type_size(g.ret)); }
                 gen_defers(g, 0);
                 emit(g, IR_RET); // returns the sret pointer in rax
                 return;
@@ -956,7 +1008,7 @@ static void dump_ir(ir_t * ir)
         "call", "call_ptr", "ret", "ret_void",
         "syscall", "clone", "xchg", "call_abi", "push_rt",
         "inline_begin", "inline_end",
-        "fsqrt", "memcopy", "memfill",
+        "fsqrt", "memcopy", "memfill", "jtable", "case",
     };
     for (int f = 0; f < ir->funcs.count; f++)
     {
@@ -970,7 +1022,8 @@ static void dump_ir(ir_t * ir)
             if (ins.op == IR_CALL) printf(" %s, %lld", ir->funcs[(int)ins.a]->name, (long long)ins.b);
             else if (ins.op == IR_PUSH_FUNC || ins.op == IR_INLINE_BEGIN || ins.op == IR_INLINE_END)
                 printf(" %s", ir->funcs[(int)ins.a]->name);
-            else if (ins.op == IR_JMP || ins.op == IR_JZ || ins.op == IR_JNZ) printf(" L%lld", (long long)ins.a);
+            else if (ins.op == IR_JMP || ins.op == IR_JZ || ins.op == IR_JNZ || ins.op == IR_CASE)
+                printf(" L%lld", (long long)ins.a);
             else if (ins.a || ins.b || ins.op == IR_PUSH_INT)
                 printf(" %lld%s%s", (long long)ins.a, ins.b ? ", " : "",
                                             ins.b ? str_format("%lld", (long long)ins.b) : "");

@@ -804,6 +804,19 @@ an error; shadowing a name from an outer scope is allowed.
   is written), or past the switch.
 - Bodies fall through as in C; `break` leaves the switch.
 - Case bodies do **not** open their own scope.
+- When every case of an integer switch is a constant, there are at least 4,
+  and they fill at least a third of their range (at most 4096 values), the
+  switch compiles to one bounds check and a jump table: constant time, the
+  same result (constant labels have no effects to order).
+
+  ```c
+  switch (op)            // case 0 .. 9: one compare, one indexed jump
+  {
+      case OP_ADD: ...
+      case OP_SUB: ...
+      ...
+  }
+  ```
 
 **`break` / `continue`** target the innermost loop (`break` also targets the
 innermost switch). Using them outside one is an error.
@@ -1618,6 +1631,12 @@ but these rules hold at every boundary.
   address as an extra **last** argument, so it is at `[rbp+16]`. The callee
   copies the result there and returns that address in `rax`. The caller uses
   the returned `rax` as the address of the result.
+  When the destination is one nothing else can see yet, the caller passes it
+  instead of a temporary, so the result is built in place with no copy:
+  a freshly declared local (`T x = f()`, `let v = a + b` with an
+  `operator+`), and `return f()`, which hands on the caller's own hidden
+  pointer. Assignments to existing variables keep the temporary, because the
+  callee might read the target while building the result.
 - Struct by value: the caller passes the address of a caller-made copy (8.1).
 - **Preserved across calls** (callee-saved): `rbp`, `rsp`, `rbx`, `r12`–`r15`
   and `xmm8`–`xmm15` (the low 64 bits; only scalar doubles live there). Every
@@ -1772,6 +1791,8 @@ Notation: `[a, b]` means `b` is on top of the stack.
 | `LABEL` | a = id | – | while generating and inlining, label ids are unique across the program; `renumber_labels` (before the optimizer passes and the backend) then gives each function dense ids `0 .. label_count-1` |
 | `JMP` | a = label | – | |
 | `JZ JNZ` | a = label | v → | tests all 64 bits |
+| `JTABLE` | a = n | k → | jumps to the label of the k-th of the `n` `CASE` entries right after it (0 ≤ k < n: the frontend checks first); the path ends here |
+| `CASE` | a = label | – | a jump table entry: data, not an instruction; a table and its entries are kept or removed together |
 | `CALL` | a = func index, b = arg words | [args...] → rax | callee follows 11.1; the caller removes `b` words |
 | `CALL_PTR` | b = arg words | [args..., fn] → rax | |
 | `RET` | | v → | `rax = v`; epilogue |
@@ -1966,11 +1987,31 @@ grows linearly with the size of an expression.
      life ends at its last read, including reads through the copy's result.
    - `dead zeroing`: a zeroing that is fully overwritten before any read is
      removed.
+   - `dead stores`: a slot that is only ever written (stored to, zeroed,
+     copied into) and never read or addressed otherwise loses its writes.
+     The values are still computed, for their side effects. Inlining leaves
+     these for parameters the body never reads.
+   - `frame`: slots nothing refers to any more are dropped and the IR frame
+     size shrinks to match (what `--emit-ir` shows; the backend lays the
+     frame out again from the slots still in use).
 4. **Code generation** (`src/codegen_opt.hpp`):
    - The IR stack is simulated at compile time. Constants fold (never a
      trapping division) and address arithmetic folds into
      `[base + index*scale + disp]` operands.
    - Compares fuse with jumps.
+   - Division and remainder by a constant never use `div` / `idiv`: powers
+     of two become shifts and masks, any other divisor a multiply by a
+     "magic" fixed-point reciprocal (Hacker's Delight 10-1 / 10-9) plus
+     shifts. Exact for every dividend, signed and unsigned:
+
+     ```
+     x / 10   ->   mov rax, 0x6666666666666667
+                   imul rcx              ; rdx = high half of rax * x
+                   sar rdx, 2
+                   mov rax, rdx
+                   shr rax, 63           ; + 1 when negative: round toward zero
+                   add rdx, rax
+     ```
    - Floats live in xmm registers, with constants in a rip-relative pool.
    - Labels and jumps meet in one canonical state: everything spilled except
      the top value, in `rax`.
@@ -1989,6 +2030,19 @@ grows linearly with the size of an expression.
    - Direct calls to functions taking register arguments (11.1) move the
      arguments into place as one parallel move, with a cycle broken through
      `r11`.
+   - **Tail calls:** such a call followed only by `ret` becomes the epilogue
+     and a `jmp`, so tail recursion (direct or mutual) runs in constant stack
+     space. It is skipped when the function lets a local's address escape (a
+     pointer into the frame being torn down), and in `-O0`. A tail-called
+     function's caller is missing from crash traces.
+
+     ```c
+     int sum_to(int n, int acc)
+     {
+         if (n == 0) return acc
+         return sum_to(n - 1, acc + n)   // a jump: sum_to(10000000, 0) needs no stack
+     }
+     ```
 
 What it produces: `int fib(int n) => n < 2 ? n : fib(n - 1) + fib(n - 2)`
 becomes

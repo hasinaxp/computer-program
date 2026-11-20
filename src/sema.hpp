@@ -321,6 +321,11 @@ struct genfn_t // per-function generation state
     int                 infer_cap;
     int                 infer_count;
     int                 scope_version;       // bumped whenever a user visible name is declared
+
+    // a struct result built in place (see gen_into): the call node, where, and whether it was
+    ast_node_t *        sret_node;
+    struct addr_t *     sret_into;
+    bool                sret_done;
 };
 
 // ---- small helpers ----------------------------------------------------------
@@ -1667,16 +1672,17 @@ static bool emit_helper_call(genfn_t & g, const char * name, type_t ** ts, int n
     return ok;
 }
 
-static type_t * finish_call(genfn_t & g, func_inst_t * inst, int pushed_args)
+// the hidden struct result pointer: `into` (the result is built in place), or a temporary
+static void emit_sret_arg(genfn_t & g, type_t * ret, addr_t * into)
 {
-    int words = pushed_args;
-    if (inst->has_sret)
-    {
-        int tmp = alloc_temp_of(g, inst->ret);
-        emit(g, IR_LOCAL_ADDR, tmp);
-        words++;
-    }
-    emit(g, IR_CALL, inst->index, words);
+    if (into) { emit_addr(g, *into); g.sret_done = true; }
+    else emit(g, IR_LOCAL_ADDR, alloc_temp_of(g, ret));
+}
+
+static type_t * finish_call(genfn_t & g, func_inst_t * inst, int pushed_args, addr_t * into)
+{
+    if (inst->has_sret) emit_sret_arg(g, inst->ret, into);
+    emit(g, IR_CALL, inst->index, pushed_args + (inst->has_sret ? 1 : 0));
     return inst->ret;
 }
 

@@ -44,6 +44,7 @@
 #define REX_W    0x48   // 64-bit operand size
 #define REX_R    0x44   // ModRM.reg is r8..r15
 #define REX_B    0x41   // ModRM.rm / opcode register is r8..r15
+#define REX_X    0x42   // SIB.index is r8..r15
 #define PFX_66   0x66   // operand size / sse "packed double" selector
 #define PFX_F2   0xF2   // sse scalar double
 #define PFX_REP  0xF3
@@ -78,6 +79,7 @@
 #define OP_MOV_STORE    0x89  // mov  r/m, r
 #define OP_MOV_LOAD     0x8B  // mov  r, r/m
 #define OP_LEA          0x8D  // lea  r, m
+#define OP_MOVSXD       0x63  // movsxd r64, r/m32
 #define OP_CQO          0x99  // sign extend rax into rdx (with REX_W)
 #define OP_MOVSB        0xA4  // with PFX_REP: memcpy rsi -> rdi, rcx bytes
 #define OP_STOSB        0xAA  // with PFX_REP: memset rdi = al, rcx bytes
@@ -108,6 +110,9 @@
 #define EXT_DIV   6
 #define EXT_IDIV  7
 #define EXT_CALL  2   // grp5
+#define EXT_JMP   4
+#define EXT_MUL   4   // grp3: rdx:rax = rax * r/m (unsigned)
+#define EXT_IMUL1 5   //       rdx:rax = rax * r/m (signed)
 
 // ---- two byte opcodes (after OP_ESC) ----
 #define OP2_SYSCALL    0x05

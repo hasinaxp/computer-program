@@ -29,6 +29,10 @@
 //              in a loop with forward, so constants flow through chains of
 //              variables and through the parameters of inlined calls, and
 //              the branches they decide take their dead code with them.
+//
+//    dead      a slot only ever written (never read, never addressed
+//    stores    otherwise) loses its writes; then slots nothing refers to are
+//              dropped and the recorded frame shrinks to match.
 // ============================================================================
 
 #include "ir_util.hpp"
@@ -43,7 +47,7 @@ static bool cleanup_pass(ir_t * ir, ir_func_t * fn)
     for (int i = 0; i < n; i++)
     {
         ir_op_t op = fn->code[i].op;
-        if (op == IR_JMP || op == IR_JZ || op == IR_JNZ) refs[fn->code[i].a]++;
+        if (op != IR_LABEL && is_label_ref(op)) refs[fn->code[i].a]++;
     }
 
     // does a jump at i land on the next instruction that could run? (only
@@ -73,6 +77,15 @@ static bool cleanup_pass(ir_t * ir, ir_func_t * fn)
             continue;
         }
         if (ins.op == IR_NOP && i > 0) { changed = true; continue; } // code[0]: the frame placeholder
+        if (ins.op == IR_JTABLE) // the table and its entries stay or go together
+        {
+            for (int k = 0; k <= ins.a; k++)
+                if (!dead) push(out, fn->code[i + k]);
+            changed |= dead;
+            i += (int)ins.a;
+            dead = true;
+            continue;
+        }
         if (dead)
         {
             if (is_marker(ins.op)) push(out, ins);
@@ -103,7 +116,7 @@ static bool cleanup_pass(ir_t * ir, ir_func_t * fn)
             }
         }
         push(out, ins);
-        if (ins.op == IR_JMP || ins.op == IR_RET || ins.op == IR_RET_VOID) dead = true;
+        if (ins.op == IR_JMP || ins.op == IR_RET || ins.op == IR_RET_VOID || ins.op == IR_JTABLE) dead = true;
     }
     #undef LANDS_NEXT
     free(refs);
@@ -181,6 +194,16 @@ static bool fold_constants(ir_func_t * fn)
             bool taken = (ins.op == IR_JZ) == (out[p1].a == 0);
             DROP_P1();
             if (taken) { ins.op = IR_JMP; push(out, ins); }
+            changed = true;
+            continue;
+        }
+        if (k1 && ins.op == IR_JTABLE && out[p1].a >= 0 && out[p1].a < ins.a)
+        {
+            ins.op = IR_JMP; // a constant index: straight to its case
+            ins.a  = fn->code[i + 1 + out[p1].a].a;
+            DROP_P1();
+            push(out, ins);
+            i += (int)fn->code[i].a; // the entries go with the table
             changed = true;
             continue;
         }
@@ -541,6 +564,73 @@ static void drop_dead_zeroing(ir_t * ir, ir_func_t * fn)
     free(clean);
 }
 
+// a slot that is only ever written - stored to, zeroed, copied into - and
+// never read or addressed otherwise is dead weight: its writes go (the values
+// written are still computed, for their side effects). inlining leaves these
+// behind for parameters the body never reads.
+static bool drop_dead_stores(ir_func_t * fn)
+{
+    int n = fn->code.count, ns = fn->slots.count;
+    if (!ns) return false;
+    bool * written_only = (bool *)malloc((size_t)ns + 1);
+    for (int s = 0; s < ns; s++) written_only[s] = true;
+    #define OP_AT(k) ((k) < n ? fn->code[k].op : IR_NOP)
+    for (int i = 0; i < n; i++)
+    {
+        ir_ins_t & ins = fn->code[i];
+        if (ins.op != IR_LOCAL_ADDR || ins.a >= 0) continue;
+        int sl = slot_index(fn, ins.a);
+        if (sl < 0) continue;
+        bool write = OP_AT(i + 1) == IR_STORE
+                  || ((OP_AT(i + 1) == IR_ZERO || OP_AT(i + 1) == IR_COPY) && OP_AT(i + 2) == IR_POP);
+        if (!write) written_only[sl] = false;
+    }
+    bool any = false;
+    for (int i = 0; i < n; i++)
+    {
+        ir_ins_t & ins = fn->code[i];
+        if (ins.op != IR_LOCAL_ADDR || ins.a >= 0) continue;
+        int sl = slot_index(fn, ins.a);
+        if (sl < 0 || !written_only[sl]) continue;
+        // store: the value stays pushed. zero: nothing was pushed. copy: the
+        // source address is what the pop now drops.
+        int len = fn->code[i + 1].op == IR_ZERO ? 3 : 2;
+        for (int k = 0; k < len; k++) fn->code[i + k] = ir_ins_t{ IR_NOP, 0, 0 };
+        any = true;
+    }
+    #undef OP_AT
+    free(written_only);
+    return any;
+}
+
+// slots nothing refers to any more are dropped, and the frame recorded in
+// the ir shrinks to the lowest slot still in use (the backend lays out the
+// frame again anyway; this keeps --emit-ir honest)
+static void compact_frame(ir_func_t * fn)
+{
+    if (!fn->code.count || fn->code[0].op != IR_NOP) return;
+    int ns = fn->slots.count;
+    bool * used = (bool *)calloc((size_t)ns + 1, sizeof(bool));
+    for (int i = 0; i < fn->code.count; i++)
+    {
+        ir_ins_t & ins = fn->code[i];
+        if (ins.op != IR_LOCAL_ADDR || ins.a >= 0) continue;
+        int sl = slot_index(fn, ins.a);
+        if (sl >= 0) used[sl] = true;
+    }
+    int kept = 0, low = 0;
+    for (int s = 0; s < ns; s++)
+    {
+        if (!used[s]) continue;
+        fn->slots[kept++] = fn->slots[s];
+        if (-fn->slots[s].offset > low) low = (int)-fn->slots[s].offset;
+    }
+    fn->slots.count = kept;
+    fn->frame_size = (low + 15) & ~15;
+    fn->code[0].a = fn->frame_size;
+    free(used);
+}
+
 static void optimize_program(ir_t * ir)
 {
     for (int i = 0; i < ir->funcs.count; i++)
@@ -566,6 +656,7 @@ static void optimize_program(ir_t * ir)
             if (fn->code.count == before) break;
         }
         drop_dead_zeroing(ir, fn);
-        cleanup_function(ir, fn);
+        if (drop_dead_stores(fn)) cleanup_function(ir, fn);
+        compact_frame(fn);
     }
 }
