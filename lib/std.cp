@@ -16,6 +16,73 @@ char * arg(int i) => __argv[i]
 
 void exit(int code) { __out_sync(); syscall(231, code) }  // exit_group: ends every thread
 
+// nanoseconds since the unix epoch (clock_gettime realtime)
+uint now()
+{
+    int ts[2]
+    syscall(228, 0, ts)
+    return (uint)ts[0] * 1000000000u + (uint)ts[1]
+}
+
+// ---- processes (linux) ------------------------------------------------------
+
+int  process_id() => syscall(39)                  // getpid
+void process_exit(int code) { exit(code) }         // flushes output first
+
+// process_spawn("ls", "-l", dir): run a program as a child, returns its pid
+// (negative: fork failed). a name without '/' is searched in $PATH. the
+// arguments are strings; the child inherits the environment and open files.
+int process_spawn(const char * path, ...args)
+{
+    char ** argv = (char **)alloc(8 * (args.len + 2))
+    argv[0] = (char *)path
+    int i = 1
+    for (v in args) { const char * s = v; argv[i] = (char *)s; i++ }
+    char ** envp = __argv + __argc + 1
+    __out_sync()                                    // the child must not repeat buffered output
+    int pid = syscall(57)                           // fork
+    if (pid != 0) { free((char *)argv); return pid }
+    if (index_of(path, '/') >= 0) syscall(59, path, argv, envp)
+    else
+    {
+        char * dirs = null
+        for (let e = envp; *e; e++) if (starts_with(*e, "PATH=")) dirs = *e + 5
+        if (!dirs) dirs = "/usr/local/bin:/usr/bin:/bin"
+        while (*dirs)
+        {
+            int n = 0
+            while (dirs[n] && dirs[n] != ':') n++
+            char full[4096]
+            if (n + len(path) + 2 < 4096)
+            {
+                memcpy(full, dirs, n)
+                full[n] = '/'
+                memcpy(full + n + 1, path, len(path) + 1)
+                syscall(59, full, argv, envp)       // execve: only returns on failure
+            }
+            dirs += n
+            if (*dirs == ':') dirs++
+        }
+    }
+    syscall(231, 127)                               // exec failed: like a shell, 127
+    return -1
+}
+
+// wait for a child: its exit code, 128 + n when signal n ended it, or
+// a negative error (not our child)
+int process_wait(int pid)
+{
+    int status = 0
+    int r = syscall(61, pid, &status, 0, 0)         // wait4
+    while (r == -4) r = syscall(61, pid, &status, 0, 0)  // EINTR
+    if (r < 0) return r
+    if ((status & 127) == 0) return (status >> 8) & 255
+    return 128 + (status & 127)
+}
+
+// ask a child to stop (SIGTERM); 0 when the signal was sent
+int process_terminate(int pid) => syscall(62, pid, 15)
+
 // ---- raw io -----------------------------------------------------------------
 
 // buffered stdout (see print) is flushed first, so output stays in order
@@ -28,6 +95,21 @@ int read(int fd, char * buf, int n)  => syscall(0, fd, buf, n)
 int open(const char * path, int flags, int mode) => syscall(2, path, flags, mode)
 int open(const char * path) => syscall(2, path, 0, 0)  // O_RDONLY
 int close(int fd) => syscall(3, fd)
+
+// fopen style: open("log.txt", "a"). modes "r" "w" "a" "r+" "w+" "a+"; files
+// are created rw-r--r--. returns the fd, or a negative error (-2: not found).
+int open(const char * path, const char * mode)
+{
+    int flags = -1
+    if (str_eq(mode, "r"))       flags = 0
+    else if (str_eq(mode, "w"))  flags = 577     // O_WRONLY | O_CREAT | O_TRUNC
+    else if (str_eq(mode, "a"))  flags = 1089    // O_WRONLY | O_CREAT | O_APPEND
+    else if (str_eq(mode, "r+")) flags = 2
+    else if (str_eq(mode, "w+")) flags = 578
+    else if (str_eq(mode, "a+")) flags = 1090
+    if (flags < 0) return -22                    // EINVAL: unknown mode
+    return syscall(2, path, flags, 420)          // 0644
+}
 
 // handy open() flag values (o_creat | o_wronly | o_trunc = 577)
 define O_RDONLY 0
@@ -240,6 +322,20 @@ void memset(char * p, int value, int n)
     for (let i = 0; i < n; i++) p[i] = (char)value
 }
 
+// do n bytes at a and b match? (backs == / != on bytes<N>)
+bool __mem_eq(const char * a, const char * b, int n)
+{
+    let i = 0
+    while (i + 8 <= n) { if (*(int *)(a + i) != *(int *)(b + i)) return false; i += 8 }
+    while (i < n) { if (a[i] != b[i]) return false; i++ }
+    return true
+}
+
+bool mem_eq(const char * a, const char * b, int n) => __mem_eq(a, b, n)
+
+// zeroed heap memory; free() it (or `defer free(p)`)
+char * allocate(int n) => alloc(n)
+
 // ---- strings ------------------------------------------------------------------
 
 int len(const char * s)
@@ -368,6 +464,7 @@ char * __sb_finish(__sb_t & b)
 
 void __sb_add(__sb_t & b, const char * s) { __sb_put(b, s, len(s)) }
 void __sb_add(__sb_t & b, char c)   { __sb_char(b, c) }
+void __sb_add(__sb_t & b, byte v)   { __sb_add(b, (int)v) }   // a number, not a character
 
 void __sb_add(__sb_t & b, bool v)
 {
@@ -581,6 +678,7 @@ void __sb_fmt(__sb_t & b, bool v, const char * spec)
     else   { __sb_fmt(b, "false", spec) }
 }
 
+void __sb_fmt(__sb_t & b, byte v, const char * spec) { __sb_fmt(b, (int)v, spec) }
 void __sb_fmt(__sb_t & b, char c, const char * spec)
 {
     char s[2]
@@ -603,6 +701,7 @@ char * to_str(uint v)  { __sb_t b = {0}; __sb_add(b, v); return __sb_finish(b) }
 char * to_str(int v)   { __sb_t b = {0}; __sb_add(b, v); return __sb_finish(b) }
 char * to_str(bool v)  { __sb_t b = {0}; __sb_add(b, v); return __sb_finish(b) }
 char * to_str(char c)  { __sb_t b = {0}; __sb_add(b, c); return __sb_finish(b) }
+char * to_str(byte v)  { __sb_t b = {0}; __sb_add(b, v); return __sb_finish(b) }
 char * to_str(float f) { __sb_t b = {0}; __sb_add(b, f); return __sb_finish(b) }
 
 char * __ftoa(float f, int prec) { __sb_t b = {0}; __sb_float(b, f, prec); return __sb_finish(b) }
@@ -631,6 +730,7 @@ char * format(float v, const char * spec)  { __sb_t b = {0}; __sb_fmt(b, v, spec
 char * format(const char * s, const char * spec) { __sb_t b = {0}; __sb_fmt(b, s, spec); return __sb_finish(b) }
 char * format(bool v, const char * spec)   { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
 char * format(char c, const char * spec)   { __sb_t b = {0}; __sb_fmt(b, c, spec); return __sb_finish(b) }
+char * format(byte v, const char * spec)   { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
 
 // ---- print --------------------------------------------------------------------
 // when stdout is a file or a pipe, print collects output in a 4 KiB buffer
@@ -696,13 +796,44 @@ void print(uint v)    { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
 void print(float v)   { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
 void print(bool v)    { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
 void print(char c)    { __sb_t b = {0}; __sb_add(b, c); __sb_line(b, 1) }
+void print(byte v)    { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
 
 void eprint(const char * s) { __sb_t b = {0}; __sb_add(b, s); __sb_line(b, 2) }
 
+// print(a, b, c): python style. each value formatted like an f-string hole
+// ({v}: to_str for your own types), separated by spaces, then a newline.
+// print() alone prints an empty line.
+void print(...args)
+{
+    __sb_t b = {0}
+    bool first = true
+    for (v in args) { if (!first) __sb_char(b, ' '); first = false; __sb_hole(b, v) }
+    __sb_line(b, 1)
+}
+
+// print<2>("oops", code): the same, to file descriptor fd
+void print<int fd>(...args)
+{
+    __sb_t b = {0}
+    bool first = true
+    for (v in args) { if (!first) __sb_char(b, ' '); first = false; __sb_hole(b, v) }
+    __sb_line(b, fd)
+}
+
+// raw output, no newline, no formatting: write(s) / write(buf, n) to stdout,
+// write<fd>(...) anywhere (write(fd, buf, n) is the raw syscall form)
+int write(const char * buf, int n)        { if (__out_buffered) { __out_put(buf, n); return n } return write(1, buf, n) }
+int write(const char * s)                 => write(s, len(s))
+int write<int fd>(const char * buf, int n) => fd == 1 ? write(buf, n) : write(fd, buf, n)
+int write<int fd>(const char * s)          => fd == 1 ? write(s, len(s)) : write(fd, s, len(s))
+
+// push buffered stdout out now (it also happens at exit and before stderr output)
+void flush() { __out_sync() }
+
 // ---- generic helpers ------------------------------------------------------------
 
-template<T> T max(T a, T b) => a > b ? a : b
-template<T> T min(T a, T b) => a < b ? a : b
+// min / max are built into the compiler for numbers: min(a, b, c, ...) with
+// any mix of int / uint / float / char. other types declare their own.
 template<T> T clamp(T v, T lo, T hi) => v < lo ? lo : (v > hi ? hi : v)
 template<T> void swap(T & a, T & b) { T t = a; a = b; b = t }
 

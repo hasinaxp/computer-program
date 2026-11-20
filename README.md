@@ -97,6 +97,11 @@ char   c = 'a'        // unsigned byte
 bool   b = true
 char * s = "text"     // strings are char*, always null terminated
 int    a[8] = {1, 2}  // arrays; the rest is zeroed
+byte   n = 200        // unsigned 8 bit number (char is the same size, but text)
+bytes<16> k = "key"   // n raw bytes as a value: copies, == compares, b[i] is a byte
+
+typedef const char * cstr      // a second name for a type (an alias, as in C)
+typedef float vec3_t[3]
 let    x = f * 2.0    // inferred
 
 int  n                // every variable is ZERO initialized - no garbage, ever
@@ -226,7 +231,7 @@ Checked entirely at compile time, zero run-time cost.
 ### Templates
 
 ```c
-template<T> T max(T a, T b) => a > b ? a : b
+template<T> T larger(T a, T b) => a > b ? a : b
 
 template<T> struct stack_t { T * items; int count; int cap }
 
@@ -234,7 +239,7 @@ template<T> void push(stack_t<T> & s, T item) { ... }
 
 stack_t<int> s = {0}
 s.push(42)                  // T inferred from the call, per instantiation
-max(2.5, 1.5)               // works for any T with operator<  /  >
+larger(2.5, 1.5)            // works for any T with operator>
 ```
 
 Instantiation happens on demand from call sites; type errors point at the use.
@@ -322,11 +327,29 @@ define MAX_SIZE 4096   // object-like macros, one line
 ### The standard library (lib/std.cp)
 
 Always available, written in the language itself, readable code over raw
-syscalls: `print putstr eprint` · `len concat substr str_eq starts_with index_of
-parse_int to_str hex` · `max min clamp swap abs sqrt pow` · `alloc realloc free
-alloc_pages memcpy memset` · `open read write close read_file write_file` ·
-`sleep_ms time_ms` · `rand rand_range` · `argc arg exit assert` · `syscall(n, ...)`
-for anything else · `load_dynamic_lib load_dynamic_func`.
+syscalls: `print(a, b, ...) print<fd>(...) putstr eprint` · `len concat substr
+str_eq starts_with index_of parse_int to_str hex` · `max min` (built in, any count,
+numbers only) `clamp swap abs sqrt pow` · `allocate alloc realloc free alloc_pages
+memcpy memset mem_eq` · `open(path, "w") read write write<fd> flush close read_file
+write_file` · `now sleep_ms time_ms` · `process_spawn process_wait
+process_terminate process_id process_exit` · `rand rand_range` · `argc arg exit
+assert` · `syscall(n, ...)` for anything else · `load_dynamic_lib load_dynamic_func`.
+
+### Variadic functions
+
+```c
+void log(char * tag, ...args)          // each extra argument keeps its own type
+{
+    print<2>(tag, args.len, "values:")
+    for (v in args) print<2>("  ", v)  // unrolled per argument: v is int, then char*, ...
+}
+int sum(...n) { int s = 0; for (i in 0..n.len) s += n.values[i]; return s }
+
+log("start", 42, "ok", 2.5)
+print("total", sum(1, 2, 3), "max", max(4, 9.5, 1))   // total 6 max 9.500000
+int pid = process_spawn("ls", "-l")
+print("ls exited with", process_wait(pid))
+```
 
 `alloc` returns zeroed memory, `realloc` grows or shrinks a block keeping its
 contents, and `free` takes it back (a size-class allocator, thread-safe once a

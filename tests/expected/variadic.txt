@@ -1,0 +1,33 @@
+10 0 7
+mixed 6
+   1
+   2.500000
+   three
+   99
+   true
+   (4, 5)
+2.166667
+2
+42
+p = (1, 2) n = 3 4.500000 true
+
+to stdout 1
+to stderr 2
+raw bytes
+fd one
+abcd
+9 3 2.500000 97 7
+-1 -0.500000
+line 1
+line 2
+
+-2 -22
+x
+true
+true
+true 3
+hello from echo
+0
+0 143
+true
+127

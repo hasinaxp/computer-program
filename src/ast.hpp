@@ -143,6 +143,18 @@ static ast_node_t * parse_type(parser_t & p)
         for (int i = 0; i < params.count; i++) add_child(type, params[i]);
         free(params.items);
     }
+    else if (match_kw(p, "bytes")) // bytes<16> / bytes<N>: n raw bytes, a value
+    {
+        type = make_node(AST_TYPE_BYTES, pos);
+        if (!is_punct(p, "<")) error_at(cur(p).pos, "bytes needs a size: bytes<16>");
+        advance(p);
+        if (cur(p).kind == TOK_INT) type->int_val = cur(p).int_val;
+        else if (cur(p).kind == TOK_IDENT) type->name = cur(p).text;
+        else error_at(cur(p).pos, "bytes<N> needs an integer literal or a constant for N");
+        advance(p);
+        if (is_punct(p, ">>")) { cur(p).text = ">"; } // bytes<16> closing a template's '<'
+        else expect_punct(p, ">");
+    }
     else if (cur(p).kind == TOK_IDENT || (cur(p).kind == TOK_KEYWORD && is_type_keyword(cur(p).text)))
     {
         type = make_node(AST_TYPE_NAME, pos);
@@ -261,6 +273,7 @@ static bool looks_like_decl(parser_t & p)
             if (tok_is_punct(k, "<")) depth++;
             else if (tok_is_punct(k, ">")) depth--;
             else if (tok_is_punct(k, ">>")) depth -= 2;
+            else if (k.kind == TOK_INT && tok_is_kw(p.tokens[i - 2], "bytes")) {} // vec_t<bytes<8>>
             else if (k.kind != TOK_IDENT && !tok_is_punct(k, ",") && !tok_is_punct(k, "*")
                      && !(k.kind == TOK_KEYWORD && is_type_keyword(k.text)))
                 return false;
@@ -404,6 +417,17 @@ static ast_node_t * parse_params(parser_t & p)
     p.paren_depth++;
     while (!is_punct(p, ")"))
     {
+        if (is_punct(p, "...")) // ...args: the rest of the arguments, each with its own type
+        {
+            ast_node_t * pack = make_node(AST_PARAM, cur(p).pos);
+            advance(p);
+            pack->name = expect_ident(p);
+            pack->op = "...";
+            add_child(pack, make_node(AST_NOP, pack->pos));
+            add_child(params, pack);
+            if (!is_punct(p, ")")) error_at(cur(p).pos, "'...%s' must be the last parameter", pack->name);
+            break;
+        }
         ast_node_t * param = make_node(AST_PARAM, cur(p).pos);
         ast_node_t * type = parse_type(p);
         param->name = expect_ident(p);
@@ -518,6 +542,18 @@ static ast_node_t * parse_primary(parser_t & p)
         {
             ast_node_t * n = make_node(AST_IDENT, pos);
             n->name = tok.text;
+            // f<V>(...): a value template argument, e.g. print<2>("oops")
+            token_t & v = peek(p, 2);
+            if (tok_is_punct(peek(p, 1), "<") && tok_is_punct(peek(p, 3), ">") && tok_is_punct(peek(p, 4), "(")
+                && (v.kind == TOK_INT || v.kind == TOK_IDENT))
+            {
+                advance(p); advance(p);
+                n->name = str_format("%s<>", tok.text);
+                n->op = "tmpl";
+                add_child(n, parse_primary(p)); // the value
+                advance(p);                    // >
+                return n;
+            }
             advance(p);
             return n;
         }
@@ -577,6 +613,17 @@ static ast_node_t * parse_postfix(parser_t & p)
             }
             p.paren_depth--;
             expect_punct(p, ")");
+            if (expr->kind == AST_IDENT && str_eq(expr->op, "tmpl")) // f<V>(a) -> f<>(V, a)
+            {
+                list_t<ast_node_t*> kids = {};
+                push(kids, expr);
+                push(kids, expr->children[0]);
+                for (int i = 1; i < call->children.count; i++) push(kids, call->children[i]);
+                free(call->children.items);
+                call->children = kids;
+                expr->children = {};
+                expr->op = "";
+            }
             expr = call;
         }
         else if (tok_is_punct(tok, "[") && same_line) // index
@@ -864,6 +911,8 @@ static ast_node_t * parse_statement(parser_t & p)
 
     if (is_punct(p, "{")) return parse_block(p);
     if (match_punct(p, ";")) return make_node(AST_NOP, pos);
+    if (is_kw(p, "typedef"))
+        error_at(pos, "typedef belongs at the top level (outside functions)");
 
     if (match_kw(p, "if"))
     {
@@ -1109,6 +1158,19 @@ static ast_node_t * parse_program(list_t<token_t> & tokens)
             continue;
         }
 
+        if (is_kw(p, "typedef")) // typedef int * handle_t   /   typedef float vec4_t[4]
+        {
+            if (template_params.count) error_at(cur(p).pos, "typedefs can't be templates");
+            ast_node_t * td = make_node(AST_TYPEDEF, cur(p).pos);
+            advance(p);
+            ast_node_t * type = parse_type(p);
+            td->name = expect_ident(p);
+            add_child(td, parse_array_suffix(p, type));
+            add_child(program, td);
+            end_statement(p);
+            continue;
+        }
+
         if (is_kw(p, "enum"))
         {
             if (template_params.count) error_at(cur(p).pos, "enums cannot be templates");
@@ -1164,9 +1226,37 @@ static ast_node_t * parse_program(list_t<token_t> & tokens)
             name = expect_ident(p);
         }
 
+        // void print<int fd>(...args): value template parameters. called as
+        // print<2>(x); they are plain leading parameters of "print<>".
+        ast_node_t * value_params = 0;
+        if (is_punct(p, "<"))
+        {
+            value_params = make_node(AST_PARAMS, cur(p).pos);
+            advance(p);
+            while (!is_punct(p, ">"))
+            {
+                ast_node_t * vp = make_node(AST_PARAM, cur(p).pos);
+                ast_node_t * vt = parse_type(p);
+                vp->name = expect_ident(p);
+                add_child(vp, vt);
+                add_child(value_params, vp);
+                if (!is_punct(p, ">")) expect_punct(p, ",");
+            }
+            advance(p);
+            name = str_format("%s<>", name);
+            if (!is_punct(p, "(")) error_at(cur(p).pos, "value template parameters only apply to functions");
+        }
+
         if (is_punct(p, "(") || is_kw(p, "operator"))
         {
-            add_child(program, parse_func_decl(p, type, name, template_params));
+            ast_node_t * fn = parse_func_decl(p, type, name, template_params);
+            if (value_params)
+            {
+                ast_node_t * params = fn->children[1];
+                for (int i = 0; i < params->children.count; i++) add_child(value_params, params->children[i]);
+                fn->children[1] = value_params;
+            }
+            add_child(program, fn);
         }
         else // global variable(s)
         {
@@ -1204,7 +1294,7 @@ static const char * ast_kind_name(ast_kind_t kind)
         "init_list", "init_item", "fstring",
         "type_name", "type_ptr", "type_ref", "type_array", "type_fn",
         "type_tuple", "let_tuple", "tuple_lit", "defer", "for_in", "enum",
-        "named_arg", "new_array", "type_const",
+        "named_arg", "new_array", "type_const", "type_bytes", "typedef",
     };
     return names[kind];
 }

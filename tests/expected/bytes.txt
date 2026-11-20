@@ -1,0 +1,13 @@
+192.168.1.20
+381 192
+4 16
+true false
+false
+false
+bob
+3 0
+true
+Alpha
+14
+44 A 65 A
+168 192

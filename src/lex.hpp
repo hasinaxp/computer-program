@@ -29,8 +29,8 @@ static const char * g_keywords[] = {
     "if", "else", "while", "for", "return", "break", "continue",
     "struct", "let", "switch", "case", "default", "sizeof",
     "true", "false", "null", "template", "operator", "fn",
-    "include", "define", "defer", "enum", "const",
-    "int", "uint", "float", "char", "bool", "void",
+    "include", "define", "defer", "enum", "const", "typedef",
+    "int", "uint", "float", "char", "bool", "void", "byte", "bytes",
 };
 
 static bool is_keyword(const char * s)
@@ -43,7 +43,7 @@ static bool is_keyword(const char * s)
 static bool is_type_keyword(const char * s)
 {
     return str_eq(s, "int") || str_eq(s, "uint") || str_eq(s, "float")
-        || str_eq(s, "char") || str_eq(s, "bool") || str_eq(s, "void");
+        || str_eq(s, "char") || str_eq(s, "bool") || str_eq(s, "void") || str_eq(s, "byte") || str_eq(s, "bytes");
 }
 
 struct lexer_t

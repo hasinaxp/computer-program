@@ -47,7 +47,7 @@ Contents
 
 **Keywords:** `if else while for return break continue struct let switch case
 default sizeof true false null template operator fn include define defer enum
-const int uint float char bool void`.
+const typedef int uint float char byte bool void bytes`.
 `in` is *not* a keyword. It is only recognized inside `for (x in ...)`.
 
 **Integer literals:**
@@ -197,13 +197,15 @@ return                        // `return` then a newline: returns nothing ...
 |---|---|---|---|
 | `void` | 0 | – | no value |
 | `bool` | 1 | 1 | byte, normally 0 or 1 (see Q2) |
-| `char` | 1 | 1 | **unsigned** byte |
+| `char` | 1 | 1 | **unsigned** byte, text: prints as a character |
+| `byte` | 1 | 1 | unsigned byte, a number: prints as 0..255 |
 | `int` | 8 | 8 | 64-bit two's complement |
 | `uint` | 8 | 8 | 64-bit unsigned |
 | `float` | 8 | 8 | IEEE-754 double |
 | `T*` | 8 | 8 | address |
 | `T&` | 8 | 8 | address, automatically dereferenced; only for parameters and for-in variables |
 | `T[n]` | n·size(T) | align(T) | contiguous elements |
+| `bytes<N>` | N | 1 | N raw bytes, a value (see below) |
 | `fn(A, B) -> R` | 8 | 8 | code address |
 | `struct` | see below | max field align | C-like layout |
 | tuple `(A, B)` | as struct | | anonymous struct with fields `_0`, `_1`, ... |
@@ -226,6 +228,79 @@ structurally (arrays include their length); structs by instance; function
 types structurally (return type and parameter types).
 
 **Strings** are plain `char*`. There is no string type.
+
+**`typedef T name`** gives an existing type a second name at top level. It
+is an alias, not a new type: `name` and `T` are interchangeable everywhere
+(assignments, overloads, templates). `T` can be any type: a pointer, a
+`const` view, an array (C style suffix), a function type, `bytes<N>`, a
+template instance, or another typedef. The target may be declared later in
+the file; cycles are an error. A typedef takes no template arguments of its
+own, and it can't be declared inside a function.
+
+```c
+typedef int                 id_t
+typedef const char *        cstr
+typedef float               vec3_t[3]          // the array size goes after the name, as in C
+typedef fn(int, int) -> int binop_t
+typedef bytes<32>           hash_t
+typedef stack_t<id_t>       id_stack           // a template instance
+typedef node_t *            node_ptr           // node_t may come later
+
+id_t a = 40
+int b = a + 2                                  // same type: mixes freely with int
+int apply(binop_t f, int x, int y) => f(x, y)
+vec3_t v = {1, 2, 2}
+let ids = id_t[16]                             // heap arrays work through the alias
+print(sizeof(vec3_t))                          // 24
+```
+
+**`char` vs `byte`:** both are one unsigned byte and convert freely, like
+every integer type. The only difference is meaning. `char` is text (it
+prints as a character, and `char*` is a string). `byte` is a number (it
+prints as 0..255, and `byte*` is just memory).
+
+```c
+char c = 'A'
+byte b = 200
+print(c)            // A
+print(b)            // 200
+print((byte)c)      // 65
+byte w = 300        // stores the low 8 bits: 44
+```
+
+**`bytes<N>`** is a primitive of N raw bytes (N ≥ 1: a literal or a named
+constant) that behaves as a *value*, unlike `char[N]`. It is meant for keys,
+hashes, addresses, fixed-width names and wire formats.
+- It copies on assignment, passes and returns **by value** (like a struct), and
+  is zero initialized.
+- `b[i]` is a `byte` lvalue (a number 0..255). Under `--safe` it is bounds checked against N.
+- `==` / `!=` compare bytewise between two `bytes<N>` of the same N. Sizes that
+  differ don't compare.
+- Initialize from `{1, 2, 3}` (one byte each, the rest zero) or from a string
+  literal (zero padded; a string longer than N is an error).
+- It converts implicitly to `char*`, `byte*` and `void*` (and their const
+  forms), a view of its bytes, so std's string and memory functions accept it.
+  A `const bytes<N>` only converts to the const forms.
+- `for (x in b)` walks its bytes as `byte&`.
+- An operator overload on `bytes<N>` takes priority over the built-in `==`.
+
+```c
+const KEY = 8
+struct entry_t { bytes<KEY> key; int value }   // sizeof(entry_t) == 16
+
+bytes<4> ip = {192, 168, 1, 20}
+bytes<4> copy = ip               // a real copy
+copy[3] = 21
+print(copy == ip)                // false: bytewise compare
+print(ip[0])                     // 192: b[i] is a byte
+
+bytes<16> name = "bob"           // zero padded
+print(name)                      // bob: a const char* view
+memcpy(name, "alice", 5)         // a char* view: writes into name
+
+int checksum(bytes<4> b) { int s = 0; for (x in b) s += x; return s }  // by value
+bytes<2> bad = "abc"             // error: the string is 3 bytes: it doesn't fit bytes<2>
+```
 
 ```c
 struct header_t { char tag; int size; bool live }
@@ -1042,10 +1117,131 @@ button_t b = {"ok", twice}
 print(b.on_click(4))                    // 8: a field of function type is called
 ```
 
-### 8.6 Builtins (handled by the compiler, not std)
+### 8.6 Variadic functions: `...args`
+
+The last parameter may be `...name`. It collects every remaining argument,
+and **each one keeps its own type**. It works like C's `...`, but nothing is
+lost, and there are no `va_start` / `va_arg` / format strings to get wrong.
+
+| inside the function | meaning |
+|---|---|
+| `args.len` | how many extra arguments came: a compile-time `int` |
+| `args.values[k]` | the k-th one, with its own type (`k` a constant; also `args[k]`) |
+| `for (v in args)` | the body runs once per argument, `v` a `T&` of that argument's type; `break` / `continue` work |
+| `args.values` as an array | a stack array `T[len]`: a run-time index `args.values[i]`, or passing it on. Only when every argument has the same type (zero arguments: an empty `int` array) |
+
+- **How it compiles:** each distinct call shape (the extra arguments' types)
+  compiles its own copy of the function, like a template. That makes it zero
+  cost, and `for (v in args)` resolves overloads per element.
+- **Passing:** extra arguments pass **by value**. Arrays decay to pointers and
+  `const` drops (they are copies). Writing to `v` changes the copy, not the
+  caller's variable.
+- **Overloads:** a variadic overload is the last resort. Any non-variadic
+  overload that fits wins, so `print(x)` still uses the fast single-value
+  `print`.
+- **Not allowed:** named arguments, default parameters next to `...`, taking
+  the function's address, and `...` in lambdas. A function without a body
+  can't be variadic either.
+- **When it compiles:** like a template, a variadic function compiles only
+  when something calls it.
+
+```c
+int sum(...nums)                      // one type: nums.values is an array
+{
+    int s = 0
+    for (i in 0..nums.len) s += nums.values[i]
+    return s
+}
+sum(1, 2, 3)                          // 6
+sum()                                 // 0
+
+void describe(char * label, ...args)  // mixed types: unrolled per argument
+{
+    print(label, args.len)
+    for (v in args) print("  ", v)    // v is int, then float, then char*, ...
+}
+describe("mixed", 1, 2.5, "three", true)
+
+float avg(float first, ...rest)
+{
+    float s = first
+    for (v in rest) s += v            // int and float both add into s
+    return s / (rest.len + 1)
+}
+
+void show(...a) { print(a.values[0], a[1]) }    // constant indexes: any types
+void bad(...a) { int i = 1; print(a.values[i]) } // error when called with mixed types
+```
+
+**Value template arguments: `f<V>(...)`.** A function can declare leading
+*value* parameters in angle brackets: `void print<int fd>(...args)`. It is
+called as `print<2>("x")`. The value (an integer literal or a named constant /
+variable) is passed as the first argument of a function named `print<>`, so
+it never collides with plain `print(...)` overloads.
+
+```c
+void log<int level>(...args) { if (level >= 2) print<2>("warn:", args.values[0]) }
+log<3>("disk almost full")
+```
+
+### 8.7 Core functions (shipped with the language)
+
+These are available in every program without an include. Most are plain
+`.cp` code in the automatically loaded `lib/std.cp`; `sizeof`, `min` and
+`max` are compiled in.
+
+| function | meaning |
+|---|---|
+| `print(a, b, ...)` | python style: each value formatted like an f-string hole (your `to_str` for structs), space separated, newline. `print()` prints an empty line |
+| `print<fd>(a, b, ...)` | the same, to file descriptor `fd` (`print<2>` = stderr) |
+| `write(s)` / `write(buf, n)` | raw output to stdout: no newline, no formatting. `bytes<N>` works too |
+| `write<fd>(s)` / `write<fd>(buf, n)` | raw output to `fd`. `write(fd, buf, n)` is the bare syscall form |
+| `flush()` | push buffered stdout out now (also automatic at exit, before stderr, on a crash) |
+| `open(path, mode)` | fopen style: `"r" "w" "a" "r+" "w+" "a+"`, new files `rw-r--r--`. Returns an fd, or a negative errno (-2 not found, -22 bad mode). `open(path)` / `open(path, flags, perm)` stay |
+| `close(fd)` | close an fd |
+| `sizeof(T)` | size in bytes (compile time) |
+| `allocate(n)` | `n` zeroed bytes from the heap (same as `alloc`); give them back with `free` |
+| `free(p)` | release `allocate` / `alloc` / f-string memory |
+| `now()` | `uint` nanoseconds since the unix epoch |
+| `min(a, b, ...)` / `max(a, b, ...)` | any count of numbers, mixing `int` / `uint` / `float` / `char`; the result has their common type. **Only primitives**: other types declare their own `min` / `max` overloads, which are then used |
+| `process_spawn(prog, args...)` | run a child: string arguments, `$PATH` searched when `prog` has no `/`, environment and open fds inherited. Returns the pid |
+| `process_wait(pid)` | wait for a child: its exit code, `128 + n` if signal `n` ended it, negative if not a child |
+| `process_terminate(pid)` | send SIGTERM; 0 when sent |
+| `process_id()` | this process's pid |
+| `process_exit(code)` | flush output and exit (all threads) |
+
+```c
+print("x =", x, "pt =", p, 2.5)          // x = 3 pt = (1, 2) 2.500000
+print<2>("error:", code)                 // to stderr
+
+let fd = open("log.txt", "a")
+write<fd>("one line\n")
+close(fd)
+
+write("progress: 50%\r")                 // raw, no newline
+flush()
+
+print(max(3, 9.5, 4), min(5u, 2u))       // 9.500000 2
+uint t0 = now()
+
+int pid = process_spawn("ls", "-l", "/tmp")
+int code = process_wait(pid)             // 0
+pid = process_spawn("sleep", "10")
+process_terminate(pid)
+print(process_wait(pid))                 // 143: 128 + SIGTERM
+```
+
+The process functions use Linux syscalls (fork / execve / wait4 / kill) and
+don't work on the Windows target yet. `process_spawn` flushes buffered output
+before forking, so the child never repeats it. A program that fails to exec
+exits with 127, like a shell.
+
+### 8.8 Builtins (handled by the compiler, not std)
 
 | builtin | meaning |
 |---|---|
+| `min(...)`, `max(...)` on numbers | see 8.7 |
+| `__sb_hole(builder, v)` | append `v` to a string builder exactly as the f-string hole `{v}` does (backs `print(a, b, ...)`) |
 | `syscall(n, a1..a6)` | raw Linux syscall; returns `int` (negative errno on failure). Arguments must be integers or pointers. On Windows, it goes through the shim (11.6). |
 | `__clone(flags, stack_top, ctid, fn, arg)` | create a kernel thread; returns the child tid, or -1 on Windows. The child runs `fn(arg)` and then `exit` (thread only). |
 | `__atomic_xchg(ptr, v)` | atomically sets `*ptr = v` (64-bit) and returns the old value. |

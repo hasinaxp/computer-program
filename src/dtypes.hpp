@@ -58,6 +58,7 @@ enum type_kind_t
     TYPE_INT,    // 64 bit signed
     TYPE_UINT,   // 64 bit unsigned
     TYPE_FLOAT,  // 64 bit ieee double
+    TYPE_BYTE,   // 1 byte, unsigned: a number (char is the same size but text)
     TYPE_PTR,    // inner*
     TYPE_REF,    // inner&   (only valid on parameters / behaves like auto-deref ptr)
     TYPE_ARRAY,  // inner[n]
@@ -98,6 +99,8 @@ struct struct_info_t
     // template unify against a concrete `vec_t<int>` argument.
     const char *         templ_name;
     list_t<type_t*>      templ_args;
+
+    int                  bytes_n; // > 0: the primitive bytes<N> (no fields, N bytes)
 };
 
 // ----------------------------------------------------------------------------
@@ -175,6 +178,8 @@ enum ast_kind_t
     AST_NAMED_ARG,   // f(x, name = v)  name; children: [value]
     AST_NEW_ARRAY,   // int[n]: a zeroed heap array   children: [type_node, count]
     AST_TYPE_CONST,  // const T   children: [inner]
+    AST_TYPE_BYTES,  // bytes<N>  int_val = N, or name = a named constant
+    AST_TYPEDEF,     // typedef T name   name; children: [type_node]
 };
 
 struct ast_node_t
