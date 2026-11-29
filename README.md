@@ -394,11 +394,45 @@ f"{n:04}"     // zero padded (sign aware)      f"{f:.2}"  2 decimals
 f"{pi:10.3}"  // width and precision           f"{s:.5}"  truncate a string
 ```
 
-### Preprocessor
+### Modules
+
+Every file is a module. Its top-level names are reached through the module's
+name; names starting with `_` stay private to it.
 
 ```c
-include "utils"        // splices utils.cp (deduped; "std" & "thread" ship with cpc)
-define MAX_SIZE 4096   // object-like macros, one line
+// geometry.cp
+struct point_t { float x; float y }
+float dist(point_t a, point_t b) => sqrt(_sq(b.x - a.x) + _sq(b.y - a.y))
+float norm(point_t p) => dist(point_t{0.0, 0.0}, p)
+point_t operator+(point_t a, point_t b) => point_t{a.x + b.x, a.y + b.y}
+float _sq(float v) => v * v                  // private
+define UNIT 1.0                              // geometry.UNIT
+```
+
+```c
+// main.cp
+import "geometry"                            // next to this file, else lib/
+import "thread" as th                        // another name for it
+from "geometry" import point_t               // unqualified
+
+int main()
+{
+    point_t a = {3.0, 4.0}
+    geometry.point_t b = a + a               // operators are found by type
+    print(geometry.dist(a, b))               // 5.000000
+    print(a.norm())                          // methods: geometry.norm, found via a's type
+    geometry._sq(2.0)                        // error: '_sq' is private to module 'geometry'
+}
+```
+
+Each module loads once (import cycles are fine). std is always there,
+unprefixed. Special functions (`__len__`, `__str__`, ...) and operators are
+found by type, so they work across modules with no import.
+
+### Macros
+
+```c
+define MAX_SIZE 4096   // object-like macros, one line (a module's: mod.MAX_SIZE)
 ```
 
 ### The standard library (lib/std.cp)
@@ -463,16 +497,16 @@ free(s)
 ### Time (lib/time.cp)
 
 ```c
-include "time"
+import "time"
 
-let d = now_utc()                        // datetime_t {year, month, day, ...}
-print(f"today is {d}")                   // "2026-09-18 12:30:00" via to_str
-print(weekday_name(day_of_week(time_unix())))
-unix_from_datetime(d)  datetime_from_unix(u)   // exact civil calendar math
+let d = time.now_utc()                   // time.datetime_t {year, month, day, ...}
+print(f"today is {d}")                   // "2026-09-18 12:30:00" via __str__
+print(time.weekday_name(time.day_of_week(time.time_unix())))
+time.unix_from_datetime(d)  time.datetime_from_unix(u)   // exact civil calendar math
 
-let t = timer_start()
+let t = time.timer_start()
 work()
-print(f"took {elapsed_ms(t):.2} ms")     // monotonic nanosecond timers
+print(f"took {t.elapsed_ms():.2} ms")    // monotonic nanosecond timers
 ```
 
 UTC only (no timezone database). Works on both targets - the windows syscall
@@ -481,15 +515,15 @@ shim translates the realtime clock to GetSystemTimeAsFileTime.
 ### Networking (lib/net.cp, linux)
 
 ```c
-include "net"
+import "net"
 
-let fd = tcp_listen(8080)                 // or tcp_listen(0) + sock_port(fd)
-let client = tcp_accept(fd)
-let request = recv_str(client)
-send_str(client, "hello over tcp")
+let fd = net.tcp_listen(8080)             // or net.tcp_listen(0) + net.sock_port(fd)
+let client = net.tcp_accept(fd)
+let request = net.recv_str(client)
+net.send_str(client, "hello over tcp")
 close(client)
 
-let c = tcp_connect("127.0.0.1", 8080)    // dotted quad ipv4
+let c = net.tcp_connect("127.0.0.1", 8080)   // dotted quad ipv4
 ```
 
 Raw sockets over syscalls - `examples/netping.cp` runs a server thread and a
@@ -498,9 +532,9 @@ client in one process.
 ### Threads (lib/thread.cp, linux)
 
 ```c
-include "thread"
+import "thread"
 
-mutex_t m = {0}
+thread.mutex_t m = {0}
 int counter
 
 void worker(int id)
@@ -510,9 +544,9 @@ void worker(int id)
 
 int main()
 {
-    thread_t t[4]
-    for (let i = 0; i < 4; i++) t[i] = spawn(worker, i)
-    for (let i = 0; i < 4; i++) join(t[i])
+    thread.thread_t t[4]
+    for (let i = 0; i < 4; i++) t[i] = thread.spawn(worker, i)
+    for (let i = 0; i < 4; i++) thread.join(t[i])
     print(f"counter = {counter}")   // 40000
 }
 ```
@@ -569,7 +603,7 @@ compile.sh               builds ./cpc
 src/
     utils.hpp            arena allocator, list_t, string builder, diagnostics
     dtypes.hpp           token_t, type_t, ast_node_t, ir_t - the shared vocabulary
-    preprocess.hpp       include splicing + define macros (token level)
+    preprocess.hpp       modules (import / from, a.name) + define macros (token level)
     lex.hpp              tokenizer: multiline f-strings, the newline flags ASI needs
     ast.hpp              recursive descent parser -> ast
     sema.hpp             types, hoisting, overloads, templates, escape analysis,

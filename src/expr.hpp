@@ -484,7 +484,7 @@ static type_t * gen_call(genfn_t & g, ast_node_t * node)
         }
         if (vt)
             error_at(node->pos, "'%s' is not a function", callee->name);
-        int vi = strmap_find(g.sema->func_by_name, callee->name) ? -1 : find_variant(g, callee->name);
+        int vi = has_func(*g.sema, callee->name) ? -1 : find_variant(g, callee->name);
         if (vi >= 0) { type_t * r = gen_variant(g, vi, args, node); free(args.items); return r; } // circle(2.0)
         bool is_free = str_eq(callee->name, "free"), is_realloc = str_eq(callee->name, "realloc");
         if ((is_free || is_realloc) && args.count >= 1 && !(node->op && str_eq(node->op, "auto")))
@@ -1455,7 +1455,7 @@ static type_t * gen_variant(genfn_t & g, int vi, list_t<ast_node_t*> & args, ast
 
 static int find_variant(genfn_t & g, const char * name)
 {
-    int * i = strmap_find(g.sema->variant_by_name, name);
+    int * i = in_scope(name, [&](const char * n) { return strmap_find(g.sema->variant_by_name, n); });
     return i ? *i : -1;
 }
 
@@ -1510,7 +1510,7 @@ static type_t * gen_match(genfn_t & g, ast_node_t * node)
             ast_node_t * pat = arm->children[p];
             if (str_eq(pat->name, "_")) { if (other >= 0) error_at(pat->pos, "a second 'else' arm"); other = a; continue; }
             int k = 0;
-            while (k < nv && !str_eq(info->variants[k].name, pat->name)) k++;
+            while (k < nv && !str_eq(info->variants[k].name, pat->name) && !str_eq(bare_name(info->variants[k].name), pat->name)) k++;
             if (k == nv) error_at(pat->pos, "'%s' is not a variant of '%s'", pat->name, info->name);
             if (arm_of[k] >= 0) error_at(pat->pos, "'%s' is matched twice", pat->name);
             if (pat->op && pat->template_params.count != info->variants[k].fields.count)
@@ -1603,7 +1603,7 @@ static type_t * gen_try(genfn_t & g, ast_node_t * node)
         for (; rk < nr; rk++) // the same name and values in the result type
         {
             variant_info_t & w = rt->strct->variants[rk];
-            bool same = str_eq(w.name, v.name) && w.fields.count == v.fields.count;
+            bool same = str_eq(bare_name(w.name), bare_name(v.name)) && w.fields.count == v.fields.count;
             for (int i = 0; i < v.fields.count && same; i++) same = type_equal(w.fields[i].type, v.fields[i].type);
             if (same) break;
         }
@@ -1756,8 +1756,8 @@ static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
             int vi = find_variant(g, node->name); // a variant without values: `none`
             if (vi >= 0) { list_t<ast_node_t*> none = {}; return gen_variant(g, vi, none, node); }
             // maybe a function used as a value (the first declaration with the name)
-            int * first = strmap_find(g.sema->func_by_name, node->name);
-            for (int i = first ? *first : -1; i >= 0; i = -1)
+            int first[4];
+            for (int i = func_heads(*g.sema, node->name, first) ? first[0] : -1; i >= 0; i = -1)
             {
                 ast_node_t * fn = g.sema->func_srcs[i];
                 if (fn->template_params.count || is_variadic(fn))
@@ -1769,7 +1769,7 @@ static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
                 emit(g, IR_PUSH_FUNC, inst->index);
                 return func_type_of(inst);
             }
-            error_at(node->pos, "unknown identifier '%s'", node->name);
+            error_at(node->pos, "unknown identifier '%s'%s", node->name, module_hint(*g.sema, node->name));
         }
 
         case AST_MEMBER: case AST_ARROW: case AST_INDEX:

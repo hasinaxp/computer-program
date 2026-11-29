@@ -8,7 +8,6 @@
 //  so addresses are dotted quads like "127.0.0.1". linux target only.
 // ============================================================================
 
-include "std"
 
 // ---- sockaddr_in construction ---------------------------------------------------
 

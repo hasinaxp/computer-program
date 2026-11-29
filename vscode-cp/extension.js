@@ -14,10 +14,10 @@ const os = require('os');
 
 const KEYWORDS = ['if', 'else', 'while', 'for', 'in', 'return', 'break', 'continue', 'struct', 'let',
     'switch', 'case', 'default', 'sizeof', 'match', 'true', 'false', 'null', 'template', 'operator',
-    'fn', 'include', 'define', 'defer', 'enum', 'const', 'typedef'];
+    'fn', 'import', 'from', 'as', 'define', 'defer', 'enum', 'const', 'typedef'];
 const TYPES = ['int', 'uint', 'float', 'char', 'bool', 'void', 'byte', 'bytes'];
 const NOT_TYPES = new Set(['return', 'else', 'case', 'if', 'while', 'for', 'in', 'match', 'defer',
-    'switch', 'default', 'break', 'continue', 'sizeof', 'true', 'false', 'null', 'include', 'define']);
+    'switch', 'default', 'break', 'continue', 'sizeof', 'true', 'false', 'null', 'import', 'from', 'define']);
 const KEYWORD_DOCS = {
     let: 'Declares a variable whose type is inferred from its initializer: `let x = 42`.',
     defer: 'Runs a statement when the enclosing scope exits (on every path, including `?` returns).',
@@ -26,7 +26,8 @@ const KEYWORD_DOCS = {
     template: 'Generic declaration: `template<T> T max(T a, T b) => a > b ? a : b`.',
     enum: 'Enum constants, or a tagged union when members carry values: `enum shape { circle(float r), empty }`.',
     struct: 'Record type: `struct pt_t { int x; int y }`. Built with `pt_t{1, 2}` or `{.x = 1}`.',
-    include: 'Splices `name.cp` once (searched next to this file, then in the lib dir).',
+    import: 'Loads module `name.cp` once (next to this file, then the lib dir): `import "geometry"` then `geometry.dist(a, b)`; `import "x" as y` renames it. `_names` stay private.',
+    from: 'Takes names from a module unqualified: `from "geometry" import point_t, dist`.',
     define: 'Object-like macro: every later NAME token is replaced by the rest of the line.',
     operator: 'Operator overload: `pt_t operator+(pt_t a, pt_t b) => {a.x + b.x, a.y + b.y}`.',
     const: 'Read-only: `const char * s` cannot be written through.',
@@ -155,7 +156,11 @@ function parseFile(text) {
         if (depth[i] !== 0) continue;
         const L = slines[i], O = lines[i], base = lineStarts[i];
         let m;
-        if ((m = /^\s*include\s+"([^"]*)"/.exec(O))) { includes.push({ name: m[1], line: i }); continue; }
+        if ((m = /^\s*(?:import\s+"([^"]*)"(?:\s+as\s+([A-Za-z_]\w*))?|from\s+"([^"]*)"\s+import\b)/.exec(O))) {
+            const name = m[1] || m[3];
+            includes.push({ name, line: i, alias: m[1] ? (m[2] || name.split('/').pop().replace(/\.cp$/, '')) : null });
+            continue;
+        }
         if ((m = /^(\s*define\s+)([A-Za-z_]\w*)\s*(.*)$/.exec(O))) {
             const at = base + m[1].length;
             sym({ kind: 'define', name: m[2], detail: `define ${m[2]} ${m[3].replace(/\s*\/\/.*$/, '')}`, doc: docFor(i),
@@ -589,8 +594,8 @@ const providers = {
         provideCompletionItems(doc, pos) {
             const p = parseDoc(doc), file = doc.uri.fsPath, offset = doc.offsetAt(pos);
             const lineText = doc.lineAt(pos.line).text.slice(0, pos.character);
-            const inc = /^\s*include\s+"([^"]*)$/.exec(lineText);
-            if (inc) { // include "...: list .cp files next to this file and in lib
+            const inc = /^\s*(?:import|from)\s+"([^"]*)$/.exec(lineText);
+            if (inc) { // import "...: list .cp files next to this file and in lib
                 const items = new Map();
                 for (const dir of [path.dirname(file), ...libDirs(file)]) {
                     let names = []; try { names = fs.readdirSync(dir); } catch (e) { /* none */ }
@@ -602,6 +607,12 @@ const providers = {
             const items = [];
             const dot = memberContext(p, offset);
             if (dot >= 0) {
+                // module.name: the module's public top-level names
+                const before = /([A-Za-z_]\w*)\s*$/.exec(p.s.slice(Math.max(0, dot - 64), dot));
+                const mod = before && p.includes.find((x) => x.alias === before[1]);
+                const mf = mod && resolveInclude(mod.name, file), mp = mf && parsePath(mf);
+                if (mp) return dedupe(mp.symbols.filter((x) => x.kind !== 'field' && !/^_(?!_\w*__$)/.test(x.name))
+                    .map((x) => completionFor(x, mp, '0')));
                 const t = receiverType(p, dot, file);
                 const st = t && findStruct(t, file);
                 if (st && st[0].kind === 'struct') for (const f of st[0].children) items.push(completionFor(f, st[1], '0'));

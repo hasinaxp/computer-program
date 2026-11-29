@@ -1,5 +1,5 @@
 // four threads allocating and freeing at once: the heap lock keeps it sane
-include "thread"
+import "thread"
 
 int results[4]
 
@@ -20,9 +20,9 @@ void worker(int id)
 
 int main()
 {
-    thread_t t[4]
-    for (let i = 0; i < 4; i++) t[i] = spawn(worker, i)
-    for (let i = 0; i < 4; i++) join(t[i])
+    thread.thread_t t[4]
+    for (let i = 0; i < 4; i++) t[i] = thread.spawn(worker, i)
+    for (let i = 0; i < 4; i++) thread.join(t[i])
     print(f"{results[0]} {results[1]} {results[2]} {results[3]}")
     return 0
 }

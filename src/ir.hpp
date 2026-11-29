@@ -959,6 +959,7 @@ static void gen_function(sema_t & sema, func_inst_t * inst)
 {
     if (inst->generated) return;
     inst->generated = true;
+    ctx_scope_t ctx(inst->node->pos.file);
     genfn_t g = {};
     gen_body(g, sema, inst, sema.ir->funcs[inst->index]);
 
@@ -1096,6 +1097,7 @@ static ir_t * generate_ir(ast_node_t * program)
                      || (tn->kind == AST_TYPE_CONST && is_int_family(resolve_type(sema, tn, no_bindings)));
         if (!is_const) continue;
         bool ok;
+        ctx_scope_t ctx(decl->pos.file);
         int64_t v = fold_const(sema, decl->children[1], &ok);
         if (!ok) continue;
         if (find_constant(sema, decl->name) || find_global(sema, decl->name))

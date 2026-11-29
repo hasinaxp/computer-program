@@ -9,7 +9,6 @@
 //  GetSystemTimeAsFileTime / GetTickCount64 by the compiler's syscall shim.
 // ============================================================================
 
-include "std"
 
 // ---- clocks -------------------------------------------------------------------
 
@@ -90,7 +89,7 @@ int unix_from_datetime(datetime_t & dt)
 
 datetime_t now_utc() => datetime_from_unix(time_unix())
 
-char * to_str(datetime_t & dt)   // "2026-09-18 12:30:00" - f-strings use this
+char * __str__(datetime_t & dt)  // "2026-09-18 12:30:00" - print and f-strings use this
 {
     return f"{dt.year}-{dt.month:02}-{dt.day:02} {dt.hour:02}:{dt.minute:02}:{dt.second:02}"
 }

@@ -309,7 +309,14 @@ static bool looks_like_decl(parser_t & p)
 static ast_node_t * parse_expr_from_text(parser_t & p, const char * text, src_pos_t pos)
 {
     parser_t sub = {};
-    sub.tokens = lex_source(pos.file, text, pos);
+    list_t<token_t> raw = lex_source(pos.file, text, pos);
+    for (int i = 0; i < raw.count; i++) // module.name, as the preprocessor does
+    {
+        token_t t = raw[i];
+        i += pos.file ? pp_qualify(pos.file, raw, i, t) : 0;
+        push(sub.tokens, t);
+    }
+    free(raw.items);
     sub.paren_depth = 1; // ignore newlines
     ast_node_t * expr = parse_expr(sub);
     if (cur(sub).kind != TOK_EOF)
@@ -1393,6 +1400,22 @@ static ast_node_t * parse_program(list_t<token_t> & tokens)
             }
             end_statement(p);
         }
+    }
+
+    // a module's top-level names become "<module>.name" (operators and special
+    // functions like __len__ and _on_destroy stay global: found by type)
+    for (int i = 0; i < program->children.count; i++)
+    {
+        ast_node_t * d = program->children[i];
+        const char * mod = d->pos.file ? d->pos.file->module : 0;
+        if (!mod || !d->name) continue;
+        int len = (int)strlen(d->name);
+        bool special = strncmp(d->name, "operator", 8) == 0 || str_eq(d->name, "_on_destroy")
+                    || (len > 4 && d->name[0] == '_' && d->name[1] == '_' && d->name[len - 1] == '_' && d->name[len - 2] == '_');
+        if (d->kind != AST_FUNC || !special) d->name = str_format("%s.%s", mod, d->name);
+        bool members = d->kind == AST_ENUM || (d->kind == AST_STRUCT && d->op && str_eq(d->op, "union"));
+        for (int k = 0; members && k < d->children.count; k++) // enum members, union variants
+            d->children[k]->name = str_format("%s.%s", mod, d->children[k]->name);
     }
     return program;
 }

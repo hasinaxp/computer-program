@@ -8,7 +8,6 @@
 //  assembly part, everything else is ordinary code you can read right here.
 // ============================================================================
 
-include "std"
 
 struct thread_t
 {

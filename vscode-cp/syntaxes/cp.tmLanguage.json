@@ -28,7 +28,7 @@
     },
     "preprocessor": {
       "patterns": [
-        { "match": "^\\s*(include)\\s+(\"[^\"]*\")", "captures": { "1": { "name": "keyword.control.directive.include.cp" }, "2": { "name": "string.quoted.other.include.cp" } } },
+        { "match": "^\\s*(import|from)\\s+(\"[^\"]*\")(?:\\s+(import|as)\\b)?", "captures": { "1": { "name": "keyword.control.import.cp" }, "2": { "name": "string.quoted.other.include.cp" }, "3": { "name": "keyword.control.import.cp" } } },
         { "match": "^\\s*(define)\\s+([A-Za-z_]\\w*)", "captures": { "1": { "name": "keyword.control.directive.define.cp" }, "2": { "name": "entity.name.function.preprocessor.cp" } } }
       ]
     },

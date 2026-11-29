@@ -415,6 +415,10 @@ static local_t * add_local(genfn_t & g, const char * name, type_t * type, src_po
     for (int i = 0; i < g.scope->locals.count; i++)
         if (str_eq(g.scope->locals[i].name, name))
             error_at(pos, "redefinition of '%s'", name);
+    for (int i = 0; !hidden && pos.file && i < pos.file->imports.count; i++)
+        if (str_eq(pos.file->imports[i].a, name))
+            error_at(pos, "'%s' names a module imported in this file: pick another name, "
+                          "or import it as something else (import \"...\" as m)", name);
     if (!hidden) g.scope_version++; // names resolve differently from here on
     int size  = type_size(type) < 8 ? 8 : type_size(type);
     size = (size + 7) & ~7;
@@ -481,9 +485,94 @@ static void emit_addr(genfn_t & g, addr_t t)
     if (t.offset) { emit(g, IR_PUSH_INT, t.offset); emit(g, IR_ADD); }
 }
 
+// ---- modules: which declaration a bare name means ----------------------------
+// code in a module sees its own names first ("geometry.dist"), then the names
+// it took with `from ... import`, then the global ones (std, the main file).
+
+static source_file_t * g_ctx; // the file whose code is being compiled
+
+template<typename F> static auto in_scope(const char * name, F find) -> decltype(find(name))
+{
+    if (g_ctx && !strchr(name, '.'))
+    {
+        char buf[256];
+        if (g_ctx->module && snprintf(buf, sizeof(buf), "%s.%s", g_ctx->module, name) < (int)sizeof(buf))
+            if (auto r = find(buf)) return r;
+        for (int i = 0; i < g_ctx->froms.count; i++)
+            if (str_eq(g_ctx->froms[i].a, name))
+                if (auto r = find(g_ctx->froms[i].b)) return r;
+    }
+    return find(name);
+}
+
+// "geometry.circle" -> "circle" (a union member is matched by either)
+static const char * bare_name(const char * n)
+{
+    const char * dot = strchr(n, '.');
+    return dot && (!strchr(n, '<') || dot < strchr(n, '<')) ? dot + 1 : n;
+}
+
+struct ctx_scope_t // compile with `file`'s names until the end of this scope
+{
+    source_file_t * saved;
+    ctx_scope_t(source_file_t * file) : saved(g_ctx) { if (file) g_ctx = file; }
+    ~ctx_scope_t() { g_ctx = saved; }
+};
+
+// the overload chains `name` can mean here: every visible one (a module's
+// own print() overloads std's rather than hiding it). `ufcs` adds the chain
+// in the module that declares the object's struct: p.norm() finds geometry.norm.
+static int func_heads(sema_t & sema, const char * name, int heads[4], type_t * ufcs = 0)
+{
+    int n = 0;
+    auto add = [&](const char * q) {
+        int * h = strmap_find(sema.func_by_name, q);
+        for (int k = 0; h && k < n; k++) if (heads[k] == *h) h = 0;
+        if (h && n < 4) heads[n++] = *h;
+    };
+    if (g_ctx && !strchr(name, '.'))
+    {
+        if (g_ctx->module) add(str_format("%s.%s", g_ctx->module, name));
+        for (int i = 0; i < g_ctx->froms.count; i++)
+            if (str_eq(g_ctx->froms[i].a, name)) add(g_ctx->froms[i].b);
+    }
+    add(name);
+    while (ufcs && (ufcs->kind == TYPE_REF || ufcs->kind == TYPE_PTR)) ufcs = ufcs->inner;
+    if (ufcs && ufcs->kind == TYPE_STRUCT && !strchr(name, '.'))
+    {
+        const char * sn = ufcs->strct->name;
+        const char * dot = strchr(sn, '.'), * lt = strchr(sn, '<');
+        if (dot && (!lt || dot < lt)) add(str_format("%.*s.%s", (int)(dot - sn), sn, name));
+    }
+    return n;
+}
+
+// " (did you mean geometry.dist? ...)" when only a module declares `name`
+static const char * module_hint(sema_t & sema, const char * name)
+{
+    strmap_t * maps[] = { &sema.func_by_name, &sema.struct_src_by_name, &sema.global_by_name,
+                          &sema.constant_by_name, &sema.variant_by_name };
+    int n = (int)strlen(name);
+    for (strmap_t * m : maps)
+        for (int i = 0; i < m->cap; i++)
+        {
+            const char * k = m->keys[i];
+            int kn = k ? (int)strlen(k) : 0;
+            if (kn > n + 1 && k[kn - n - 1] == '.' && str_eq(k + kn - n, name) && !is_private_name(name))
+                return str_format(" (did you mean %s? import its module, then write it that way)", k);
+        }
+    return "";
+}
+
+static bool has_func(sema_t & sema, const char * name)
+{
+    int heads[4];
+    return func_heads(sema, name, heads) > 0;
+}
+
 static global_var_t * find_global(sema_t & sema, const char * name)
 {
-    int * i = strmap_find(sema.global_by_name, name);
+    int * i = in_scope(name, [&](const char * n) { return strmap_find(sema.global_by_name, n); });
     return i ? &sema.globals[*i] : 0;
 }
 
@@ -503,13 +592,13 @@ static type_t * var_type(genfn_t & g, const char * name)
 
 static constant_t * find_constant(sema_t & sema, const char * name)
 {
-    int * i = strmap_find(sema.constant_by_name, name);
+    int * i = in_scope(name, [&](const char * n) { return strmap_find(sema.constant_by_name, n); });
     return i ? &sema.constants[*i] : 0;
 }
 
 static bool is_enum_name(sema_t & sema, const char * name)
 {
-    return strmap_find(sema.enum_by_name, name) != 0;
+    return in_scope(name, [&](const char * n) { return strmap_find(sema.enum_by_name, n); }) != 0;
 }
 
 // a string literal's offset in the data segment (each distinct one stored once)
@@ -552,13 +641,13 @@ static type_t * resolve_type(sema_t & sema, ast_node_t * node, list_t<binding_t>
 
 static ast_node_t * find_alias(sema_t & sema, const char * name)
 {
-    int * i = strmap_find(sema.alias_by_name, name);
+    int * i = in_scope(name, [&](const char * n) { return strmap_find(sema.alias_by_name, n); });
     return i ? sema.aliases[*i] : 0;
 }
 
 static ast_node_t * find_struct_src(sema_t & sema, const char * name)
 {
-    int * i = strmap_find(sema.struct_src_by_name, name);
+    int * i = in_scope(name, [&](const char * n) { return strmap_find(sema.struct_src_by_name, n); });
     return i ? sema.struct_srcs[*i] : 0;
 }
 
@@ -785,6 +874,7 @@ static type_t * resolve_type(sema_t & sema, ast_node_t * node, list_t<binding_t>
         }
         case AST_TYPE_NAME:
         {
+            ctx_scope_t ctx(node->pos.file); // a module's types name its own structs
             const char * n = node->name;
             if (node->children.count == 0)
             {
@@ -811,7 +901,7 @@ static type_t * resolve_type(sema_t & sema, ast_node_t * node, list_t<binding_t>
                 return t;
             }
             ast_node_t * src = find_struct_src(sema, n);
-            if (!src) error_at(node->pos, "unknown type '%s'", n);
+            if (!src) error_at(node->pos, "unknown type '%s'%s", n, module_hint(sema, n));
             list_t<type_t*> args = {};
             for (int i = 0; i < node->children.count; i++)
                 push(args, resolve_type(sema, node->children[i], bindings));
@@ -1170,11 +1260,12 @@ static bool resolve_overload(sema_t & sema, const char * name,
     int seen = 0;              // functions with this name, for a precise error
     const char * why = 0;      // why the only one didn't fit
     candidate_t best = {};
-    best.cost = 1 << 30;
+    int best_key = 1 << 30;    // the cost, then the nearest scope breaks a tie
     int best_count = 0;
 
-    int * head = strmap_find(sema.func_by_name, name);
-    for (int i = head ? *head : -1; i >= 0; i = sema.func_next[i])
+    int heads[4];
+    int nh = func_heads(sema, name, heads, ufcs_obj && arg_types.count ? arg_types[0] : 0);
+    for (int h = 0, i = nh ? heads[0] : -1; i >= 0; i = sema.func_next[i] >= 0 ? sema.func_next[i] : (++h < nh ? heads[h] : -1))
     {
         ast_node_t * fn = sema.func_srcs[i];
         int np = func_params_node(fn)->children.count;
@@ -1213,8 +1304,9 @@ static bool resolve_overload(sema_t & sema, const char * name,
             push(cand.bindings, b);
         }
         if (!ok) continue;
-        if (cand.cost < best.cost) { best = cand; best_count = 1; }
-        else if (cand.cost == best.cost) best_count++;
+        int key = cand.cost * 8 + h; // own module, from-imports, global, the object's module
+        if (key < best_key) { best = cand; best_key = key; best_count = 1; }
+        else if (key == best_key) best_count++;
     }
 
     if (best_count == 0)
@@ -1231,7 +1323,7 @@ static bool resolve_overload(sema_t & sema, const char * name,
         bool any_const = false;
         for (int i = 0; i < arg_types.count; i++)
             any_const |= arg_types[i]->is_const || pointee_const(arg_types[i]);
-        error_at(pos, "no matching function '%s(%s)'%s", name, sb_finish(sb),
+ error_at(pos, "no matching function '%s(%s)'%s%s", name, sb_finish(sb), seen ? "" : module_hint(sema, name),
                  any_const ? " (const data can't be passed to a T* or T& parameter that "
                              "isn't const: make the parameter const, or pass a copy)" : "");
     }
@@ -1273,10 +1365,11 @@ static int callee_keeps(sema_t & sema, const char * name, int k, const char * pn
     if (str_eq(name, "syscall") || str_eq(name, "__memcpy") || str_eq(name, "__memset")
         || str_eq(name, "__sb_hole")) return 0;
     if (str_eq(name, "free") || str_eq(name, "realloc")) return 2; // takes ownership
-    int * head = strmap_find(sema.func_by_name, name);
-    if (!head) return 1;
+    int heads[4];
+    int nh = func_heads(sema, name, heads);
+    if (!nh) return 1;
     int worst = 0;
-    for (int i = *head; i >= 0; i = sema.func_next[i])
+    for (int h = 0, i = heads[0]; i >= 0; i = sema.func_next[i] >= 0 ? sema.func_next[i] : (++h < nh ? heads[h] : -1))
     {
         ast_node_t * fn = sema.func_srcs[i];
         ast_node_t * params = func_params_node(fn);
@@ -1567,6 +1660,7 @@ static type_t * infer_type(genfn_t & g, ast_node_t * node)
 
 static type_t * gen_expr(genfn_t & g, ast_node_t * node)
 {
+    ctx_scope_t ctx(node->pos.file);
     infer_entry_t * e = infer_slot(g, node, false);
     if (infer_current(g, e) && e->pending) // generated while inferring: splice it
     {
@@ -1604,7 +1698,7 @@ static ast_node_t * synth_op(ast_kind_t kind, const char * op, src_pos_t pos, as
 // would `name(a)` / `name(a, b)` resolve? (special functions: __len__, __iter__, ...)
 static bool resolves(genfn_t & g, const char * name, ast_node_t * a, ast_node_t * b = 0)
 {
-    if (!strmap_find(g.sema->func_by_name, name)) return false;
+    if (!has_func(*g.sema, name)) return false;
     list_t<type_t*> ts = {};
     list_t<bool> lv = {};
     push(ts, infer_type(g, a)); push(lv, is_lvalue_node(g, a));

@@ -15,5 +15,6 @@
   "defer": { "prefix": "defer", "body": ["defer ${0:free(p)}"] },
   "lambda": { "prefix": "lambda", "body": ["(${1:int a}) => ${0:a}"] },
   "print f-string": { "prefix": "pf", "body": ["print(f\"${1:x} = {${2:x}}\")"] },
-  "include": { "prefix": "include", "body": ["include \"${1:std}\""] }
+  "import": { "prefix": "import", "body": ["import \"${1:module}\""] },
+  "from": { "prefix": "from", "body": ["from \"${1:module}\" import ${2:name}"] }
 }

@@ -24,7 +24,7 @@ Rules for using this document:
 Contents
 
 1. Source text and lexing
-2. Preprocessing
+2. Modules and macros
 3. Program structure
 4. Types and memory representation
 5. Conversions
@@ -46,10 +46,12 @@ Contents
 **Comments:** `// line` and `/* block */`.
 
 **Keywords:** `if else while for return break continue struct let switch case
-default sizeof true false null template operator fn include define defer enum
+default sizeof true false null template operator fn define defer enum
 const typedef int uint float char byte bool void bytes`.
 `in` is *not* a keyword: it is recognized in `for (x in ...)` and as the
-binary operator `x in c` (8.9), and stays usable as a name.
+binary operator `x in c` (8.9), and stays usable as a name. `import`, `from`
+and `as` aren't either: they only mean something at the start of a line
+followed by a string (2.1).
 
 **Integer literals:**
 - decimal `42`, hex `0xff`;
@@ -106,24 +108,98 @@ let j = f"one long line, \
 split in the source"   // the trailing \ drops the newline
 ```
 
-## 2. Preprocessing
+## 2. Modules and macros
 
-Preprocessing works on tokens, before parsing.
+### 2.1 Modules
 
-- `include "name"` splices the tokens of `name.cp` (or of `name` if it already
-  ends in `.cp`) in place. Each file is included at most once. The search path
-  is the including file's directory, then `--lib` (default `lib/`).
-- `lib/std.cp` is spliced in **before** the user file unless `--no-std` is
-  given. So std's globals come before user globals in source order (this
-  matters for 9.3).
-- `define NAME tokens...` is an object-like macro. The body runs to the end of
-  the line. Every later `NAME` token is replaced. There are no function-like
-  macros.
+Every `.cp` file is a module. `import` loads one; its top-level names are then
+reached as `module.name`.
 
 ```c
-include "thread"         // lib/thread.cp, spliced in once however often included
-include "geometry"       // geometry.cp next to this file, else in --lib
+// geometry.cp
+struct point_t { float x; float y }
+enum shape_t { circle(float r), square(float side), empty }
+int made = 0                                   // module state: geometry.made
+define UNIT 1.0                                // geometry.UNIT
 
+point_t point(float x, float y) { made++; return point_t{x, y} }
+float dist(point_t a, point_t b) => sqrt(_sq(b.x - a.x) + _sq(b.y - a.y))
+float norm(point_t p) => dist(point_t{0.0, 0.0}, p)
+point_t operator+(point_t a, point_t b) => point(a.x + b.x, a.y + b.y)
+char * __str__(point_t p) => f"({p.x:.1}, {p.y:.1})"
+float _sq(float v) => v * v                    // _name: private to geometry
+```
+
+```c
+// main.cp
+import "geometry"                  // geometry.cp next to this file, else in --lib
+import "net/http" as web           // net/http.cp, called web here (default: http)
+from "geometry" import point_t, dist   // these two also without the prefix
+
+int main()
+{
+    let a = geometry.point(3.0, 4.0)
+    point_t b = {6.0, 8.0}
+    geometry.point_t c = a + b     // operator+ is found by type: no prefix
+    print(c)                       // (9.0, 12.0): __str__ too
+    print(a.norm())                // 5.000000: UFCS also searches a's struct's module
+    print(dist(a, b))              // the from-import
+    let s = geometry.circle(1.0)   // union members, enum members: geometry.<name>
+    let u = geometry.UNIT          // defines too
+    geometry._sq(2.0)              // error: '_sq' is private to module 'geometry'
+    norm(a)                        // error: ... (did you mean geometry.norm? ...)
+    let geometry = 1               // error: 'geometry' names a module imported in this file
+}
+```
+
+- **Where:** `import "x"` looks for `x.cp` next to the importing file, then in
+  `--lib` (default `lib/`), then in `<compiler>/lib`. The `.cp` is optional and
+  a path may have folders (`"../shared/util"`). Imports belong at the top
+  level of a file, at the start of a line.
+- **Once:** each file loads once however often it is imported. Import cycles
+  are fine (declaration order never matters, 3.1).
+- **Names:** `import "x"` binds the name `x` (the file's name, which must be an
+  identifier); `as y` picks another. Every top-level name of the module is
+  `x.name`: functions, structs, enums and their members, union members,
+  globals, typedefs, `define`s. `x.name` also works in f-string holes.
+- **`from "x" import a, b`** loads `x` the same way and makes `a`, `b` usable
+  without the prefix in this file (they stay `x.a` / `x.b` too).
+- **Private:** a name starting with `_` can't be reached from another file
+  (`x._helper`, `from "x" import _helper` are errors). Special functions
+  (`__len__`, `__str__`, ... 8.9) and `_on_destroy` are not private.
+- **Inside a module** a bare name means, in order: the module's own, a name
+  from a `from` import, then a global one (std, and the main file's).
+  Overloads from all of these join; on a tie the nearer one wins, so a
+  module's private `_sq` never clashes with another file's `_sq`.
+- **Found by type, no prefix needed:** operators and special functions stay
+  global, so `a + b`, `for (x in v)`, `print(v)`, `len(v)` work on a module's
+  types anywhere. A UFCS call `p.norm()` also searches the module that declares
+  `p`'s struct; a plain call `norm(p)` does not.
+- **`match`** arms name union members bare or qualified:
+  `circle(r) =>` and `geometry.circle(r) =>` both work.
+- **std** is always loaded and unprefixed (`print`, `len`, `vec_t`, ...).
+  `lib/thread.cp`, `lib/net.cp`, `lib/time.cp` are ordinary modules:
+  `import "thread"` then `thread.spawn(f, 1)`, `m.lock()`.
+- **Locals** can't take the name of a module imported in their file: pick
+  another name or import it `as` something else.
+- Error messages and `--emit-ast` show a module's names qualified:
+  `geometry.point_t`.
+
+`include` is gone: it pasted a file's text in. A program that still uses it
+gets an error pointing at `import`.
+
+### 2.2 Macros
+
+Macros work on tokens, before parsing.
+
+- `define NAME tokens...` is an object-like macro. The body runs to the end of
+  the line. Every later `NAME` token is replaced. There are no function-like
+  macros. A module's defines are `module.NAME` elsewhere.
+- `lib/std.cp` is loaded **before** the user file unless `--no-std` is given,
+  so std's globals come before user globals in source order (this matters
+  for 9.3).
+
+```c
 define BUF_SIZE 4096     // every later BUF_SIZE token becomes 4096
 define GREETING "hello"  // any tokens up to the end of the line
 
@@ -1289,7 +1365,7 @@ log<3>("disk almost full")
 
 ### 8.7 Core functions (shipped with the language)
 
-These are available in every program without an include. Most are plain
+These are available in every program without an import. Most are plain
 `.cp` code in the automatically loaded `lib/std.cp`; `sizeof`, `min` and
 `max` are compiled in.
 
