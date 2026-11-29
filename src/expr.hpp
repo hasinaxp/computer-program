@@ -193,6 +193,15 @@ static int find_variant(genfn_t & g, const char * name);
 static type_t * gen_call_named(genfn_t & g, const char * name,
                                list_t<ast_node_t*> & args, bool ufcs_obj, src_pos_t pos, addr_t * into = 0)
 {
+    // python style builtins call a type's special function when it has one:
+    // len(x) -> __len__(x), hash -> __hash__, to_str (print, f-strings) ->
+    // __str__, iter -> __iter__, next -> __next__
+    static const char * specials[][2] = { { "len", "__len__" }, { "hash", "__hash__" },
+        { "to_str", "__str__" }, { "iter", "__iter__" }, { "next", "__next__" } };
+    if (args.count == 1)
+        for (size_t i = 0; i < sizeof(specials) / sizeof(specials[0]); i++)
+            if (str_eq(name, specials[i][0]) && resolves(g, specials[i][1], args[0])) { name = specials[i][1]; break; }
+
     // ---- builtins ----
     if (str_eq(name, "syscall"))
     {
@@ -646,15 +655,42 @@ static void check_mutable(genfn_t & g, ast_node_t * lhs, src_pos_t pos)
 
 // generate lhs/rhs with promotion, then the op. handles pointer arithmetic
 // and struct operator overloading.
+// a[5] on an int[3]: a literal index outside a fixed size array is an error
+static void check_const_index(ast_node_t * idx, int n)
+{
+    long long v;
+    if (idx->kind == AST_INT_LIT) v = idx->int_val;
+    else if (idx->kind == AST_UNOP && str_eq(idx->op, "-") && idx->children[0]->kind == AST_INT_LIT) v = -idx->children[0]->int_val;
+    else return;
+    if (n > 0 && (v < 0 || v >= n)) error_at(idx->pos, "index %lld is out of bounds for an array of %d", v, n);
+}
+
+// `x / 0`, `x % 0` on integers (a literal zero): a compile error, not a crash
+static void check_int_div_zero(genfn_t & g, const char * op, ast_node_t * lhs, ast_node_t * rhs)
+{
+    if (op[0] != '/' && op[0] != '%') return;
+    if (rhs->kind != AST_INT_LIT || rhs->int_val != 0) return;
+    type_t * lt = infer_type(g, lhs);
+    if (lt->kind == TYPE_FLOAT || lt->kind == TYPE_STRUCT) return; // 1.0 / 0 is inf; operators are user code
+    error_at(rhs->pos, "integer division by zero");
+}
+
 static type_t * gen_binop(genfn_t & g, ast_node_t * node)
 {
     const char * op = node->op;
     ast_node_t * lhs = node->children[0];
     ast_node_t * rhs = node->children[1];
+    check_int_div_zero(g, op, lhs, rhs);
 
     // short circuit && / || as a value (on structs: an overload, both sides evaluated)
-    if ((str_eq(op, "&&") || str_eq(op, "||"))
-        && infer_type(g, lhs)->kind != TYPE_STRUCT && infer_type(g, rhs)->kind != TYPE_STRUCT)
+    if (str_eq(op, "in")) // x in c -> __contains__(c, x)
+    {
+        if (!resolves(g, "__contains__", rhs, lhs))
+            error_at(node->pos, "'in' needs bool __contains__(%s, %s)", type_to_string(infer_type(g, rhs)),
+                     type_to_string(infer_type(g, lhs)));
+        return gen_call(g, synth_call("__contains__", node->pos, rhs, lhs));
+    }
+    if ((str_eq(op, "&&") || str_eq(op, "||")) && logical_plain(g, op, lhs, rhs))
     {
         int l_false = new_label(g), l_end = new_label(g);
         gen_branch(g, node, l_false, false);
@@ -826,6 +862,7 @@ static type_t * gen_assign(genfn_t & g, ast_node_t * node)
     // struct targets: operator=(a, b) / operator+=(a, b) when declared
     // (they take the target as T&). a missing operator+= falls back to
     // a = a + b, through operator+.
+    if (!str_eq(node->op, "=")) check_int_div_zero(g, node->op, lhs, rhs);
     type_t * tt = rhs->kind != AST_INIT_LIST ? target_type(g, lhs) : 0;
     if (tt && tt->kind == TYPE_STRUCT)
     {
@@ -1170,6 +1207,7 @@ static type_t * gen_addr(genfn_t & g, ast_node_t * node)
                 gen_addr(g, base);
                 type_t * it = gen_expr(g, node->children[1]);
                 if (!is_int_family(it)) error_at(node->children[1]->pos, "index must be an integer");
+                check_const_index(node->children[1], bt->strct->bytes_n);
                 emit_bounds_check(g, bt->strct->bytes_n, node->pos);
                 emit(g, IR_ADD);
                 return bt->is_const ? type_const(type_prim(TYPE_BYTE)) : type_prim(TYPE_BYTE);
@@ -1191,6 +1229,7 @@ static type_t * gen_addr(genfn_t & g, ast_node_t * node)
             }
             type_t * it = gen_expr(g, node->children[1]);
             if (!is_int_family(it)) error_at(node->children[1]->pos, "index must be an integer");
+            if (bt->kind == TYPE_ARRAY) check_const_index(node->children[1], bt->array_size);
             if (bt->kind == TYPE_ARRAY) emit_bounds_check(g, bt->array_size, node->pos);
             int es = type_size(elem);
             if (es > 1) { emit(g, IR_PUSH_INT, es); emit(g, IR_MUL); }
@@ -1782,6 +1821,12 @@ static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
             }
             if (str_eq(op, "++") || str_eq(op, "--"))
                 return gen_incdec(g, node, false);
+            if (str_eq(op, "!") && is_struct_node(g, node->children[0]) && logical_plain(g, "!", node->children[0], 0))
+            {
+                gen_expr(g, truth_of(g, node->children[0])); // !v: not __bool__(v) / __len__(v) == 0
+                emit(g, IR_LNOT);
+                return type_prim(TYPE_BOOL);
+            }
             if (infer_type(g, node->children[0])->kind == TYPE_STRUCT) // -v -> operator-(v)
                 return gen_operator_call(g, op, node->children[0], 0, node->pos);
 

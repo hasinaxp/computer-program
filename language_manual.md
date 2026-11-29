@@ -48,7 +48,8 @@ Contents
 **Keywords:** `if else while for return break continue struct let switch case
 default sizeof true false null template operator fn include define defer enum
 const typedef int uint float char byte bool void bytes`.
-`in` is *not* a keyword. It is only recognized inside `for (x in ...)`.
+`in` is *not* a keyword: it is recognized in `for (x in ...)` and as the
+binary operator `x in c` (8.9), and stays usable as a name.
 
 **Integer literals:**
 - decimal `42`, hex `0xff`;
@@ -549,8 +550,9 @@ print(q - p)                 // 3
 - Floats: `==` is false on NaN, `!=` is true on NaN, and `< <= > >=` are false
   if either side is NaN.
 - **Truth test** (in `if`, `while`, `for`, `?:`, `!`, `&&`, `||`): a float is
-  true iff `!= 0.0` (so NaN is true). Everything else is true iff any of its
-  64 bits is non-zero.
+  true iff `!= 0.0` (so NaN is true). A struct is true by `__bool__(x)`, else
+  `__len__(x) != 0` (8.9), and is an error with neither. Everything else is
+  true iff any of its 64 bits is non-zero.
 - `!x` gives 0 or 1. `a && b` and `a || b` give 0 or 1, never the operand's
   value.
 
@@ -840,9 +842,11 @@ an error; shadowing a name from an outer scope is allowed.
 - assigning to `i` in the body affects the iteration.
 
 **`for (x in arr)`:**
-- `arr` must be a fixed-size array; its address is evaluated once;
-- `x` is a **reference** to `arr[k]` for k = 0..n-1;
-- n is the compile-time length.
+- on a fixed-size array: its address is evaluated once, `x` is a
+  **reference** to `arr[k]` for k = 0..n-1, n is the compile-time length;
+- on anything else, the iteration protocol of 8.9 (`__iter__` / `__next__`,
+  or `__len__` + `operator[]`). `x` is again a reference.
+- A temporary (`for (p in split(s, " "))`) is kept alive until the loop ends.
 
 **`switch (e)`:**
 - `e` must be an integer kind or a pointer. A `char*` scrutinee compares with
@@ -877,7 +881,18 @@ innermost switch). Using them outside one is an error.
   into the caller's buffer) **before** pending defers run. So
   `int x = 1; defer x = 99; return x` returns 1. This is verified for scalar,
   struct and tuple returns.
-- Falling off the end of a non-`void` function returns 0 (Q4).
+- A non-`void` function whose end is reachable is a compile error: `'f' can
+  reach its end without returning a value`. Reachability follows the IR's
+  jumps, so `if/else` that both return, `while (true)` / `for (;;)` without a
+  `break`, a `switch` with `default`, an exhaustive `match`, and a call to
+  `exit` / `process_exit` / `__panic` all end a path. `main` is exempt: its
+  end returns 0, as in C. (This was quirk Q4.)
+
+**Constant checks:** an integer `/` or `%` (or `/=`, `%=`) by a literal `0`
+is a compile error (`integer division by zero`); a float one is `inf` / `nan`
+as usual. A literal index outside a fixed size array (`int a[3]; a[3]`,
+`a[-1]`) or a `bytes<N>` is an error too. Run time indexes are checked only
+under `--safe`.
 
 **`defer stmt`:**
 - `stmt` runs when control leaves the enclosing block, in LIFO order (the most
@@ -1160,6 +1175,7 @@ template<T> void push(vec_t<T> & v, T item)
 
 vec_t<float> v = {0}
 v.push(2.5)                  // T = float, unified through vec_t<T>
+let w = vec_t<int>{}         // a template struct value: its arguments written out
 ```
 
 ### 8.5 Function values and lambdas
@@ -1296,6 +1312,17 @@ These are available in every program without an include. Most are plain
 | `process_terminate(pid)` | send SIGTERM; 0 when sent |
 | `process_id()` | this process's pid |
 | `process_exit(code)` | flush output and exit (all threads) |
+| `read_line()` | the next line of stdin without its `\n` / `\r\n`, a fresh string; `null` at the end of input |
+| `floor ceil trunc round fmod` | `round` rounds halves away from zero |
+| `exp log log2 log10 pow(x, y)` | `pow(float, int)` multiplies by squaring; `pow(float, float)` is `exp(y log x)` |
+| `sin cos tan atan atan2 asin acos` · `PI` | about 1 ulp; `sin` / `cos` lose precision past \|x\| ~ 1e6 |
+| `is_nan(x)` / `is_inf(x)` | |
+| `parse_float(s)` | `"1.5e3"`, `"-0.25"`; leading spaces skipped, stops at the first bad character |
+| `trim to_upper to_lower replace(s, from, to)` | fresh strings |
+| `ends_with contains index_of(s, sub, from = 0)` | |
+| `split(s, sep)` → `vec_t<char *>` · `join(parts, sep)` · `free_all(parts)` | `split` allocates each part: `free_all` frees them |
+| `vec_t<T>` | growable array: `push pop last insert remove_at clear reserve sort(v)` / `sort(v, less)`; `v[i]` is bounds checked (a panic with a trace); `v.count`; frees its buffer at scope exit |
+| `map_t<K, V>` | hash map: `set get(k)` (a `V*`, `null` when missing) `get(k, fallback) has remove`; `m[k]` inserts a zero value when missing (`m[w] += 1`); `char *` keys are copied in; other key types need `uint hash(K)` and `==` (or `key_eq`); frees everything at scope exit |
 
 ```c
 print("x =", x, "pt =", p, 2.5)          // x = 3 pt = (1, 2) 2.500000
@@ -1344,6 +1371,55 @@ let pid = syscall(39)                   // getpid
 let old = __atomic_xchg(&flag, 1)       // set flag to 1, get what it was
 let r = __sqrt(2.0)                     // 1.414214
 __memcpy(dst, src, 4096)                // std's memcpy uses this from 64 bytes up
+```
+
+### 8.9 Special functions (python style)
+
+A type takes part in the language's syntax through **special functions**:
+plain free functions with reserved names, declared like any other (they can
+be templates, overloaded, take `T&`). The compiler calls them; nothing is
+virtual and a call that the optimizer inlines costs what the body costs.
+
+| written | calls | notes |
+|---|---|---|
+| `for (x in c)` | `it = __iter__(c)`, then `__next__(it)` until null | `__next__` returns a **pointer** to the next element, `null` at the end; `x` is a reference to it. Without `__iter__`, a `c` with `__next__` is the iterator and is advanced in place. |
+| `for (x in c)` (no `__iter__` / `__next__`) | `__len__(c)` once, then `c[i]` for i = 0..len-1 | the sequence protocol: `operator[]` must return a pointer |
+| `x in c` | `__contains__(c, x)` | at the precedence of `<`. `c` is evaluated first. Not on a new line (that starts a statement). |
+| `if (c)`, `while (c)`, `!c`, `c && d`, `c ? a : b` | `__bool__(c)`, else `__len__(c) != 0` | `&&` / `\|\|` short circuit. A declared `operator&&` / `operator!` wins. A struct with neither is an error. |
+| `len(c)` | `__len__(c)` | |
+| `print(c)`, `f"{c}"`, `to_str(c)` | `__str__(c)` | returns a fresh string. Before `__str__`, a `to_str` overload of your own does the same. |
+| `hash(k)` | `__hash__(k)` | `map_t` keys use it (with `==` or `key_eq`) |
+| `iter(c)`, `next(it)` | `__iter__(c)`, `__next__(it)` | manual iteration |
+
+The rest of python's list already has a form: `a[i]` is `operator[]`, `f(x)`
+on a struct is `operator()`, `==` / `<` / `+` ... are `operator==` ... (6.8),
+and the destructor is `_on_destroy` (9.7).
+
+std gives strings (`for (c in s)` walks the chars, `"ab" in s`, `'a' in s`),
+`vec_t` (iterate, `in`, `len`, truth, prints as `[1, 2]`) and `map_t`
+(iterates its keys, `in`, `len`, truth, prints as `{"a": 1}`) these.
+
+```c
+struct deck_t { int cards[52]; int n }
+int    __len__(deck_t & d) => d.n
+int *  operator[](deck_t & d, int i) => &d.cards[i]          // with __len__: for-in works
+bool   __contains__(deck_t & d, int c) { for (x in d) if (x == c) return true; return false }
+char * __str__(deck_t & d) => f"deck of {d.n}"
+
+struct countdown_t { int at; int cur }                       // an iterator: values it makes itself
+int * __next__(countdown_t & c) { if (c.at <= 0) return null; c.cur = c.at; c.at--; return &c.cur }
+
+deck_t d = {{5, 3, 9}, 3}
+for (c in d) c *= 10          // c is a reference: d.cards is {50, 30, 90, ...}
+print(30 in d, len(d), d)     // true 3 deck of 3
+if (d) print("not empty")     // __len__(d) != 0
+for (v in countdown_t{3, 0}) print(v)   // 3 2 1
+
+let v = vec_t<int>{}
+v.push(1); v.push(4)
+for (x in v) x += 1           // [2, 5]
+print(v, 5 in v, len(v))      // [2, 5] true 2
+for (ch in "hello") if (ch == 'l') print("l")
 ```
 
 ## 9. Initialization and storage
@@ -1944,7 +2020,7 @@ fn clamp0  (frame 0, arg words 1)
     load         8
   L1:                        ; one value on the stack along both paths
     ret
-    push_int     0           ; falling off the end returns 0 (Q4); unreachable here
+    push_int     0           ; the end (unreachable: an error if it weren't, 7)
     ret
 ```
 
@@ -1988,9 +2064,6 @@ Current behavior. Keep it unless you change it on purpose.
 - **Q3** — `IR_STORE` pushes back the value before truncation. The frontend
   always converts first (`& 0xff` for `char`, `!= 0` for `bool`), so this is
   only visible to someone writing new IR.
-- **Q4** — Falling off the end of a non-void function returns 0. For a
-  struct-returning function this returns a **null** result address, and the
-  caller then reads through it (a crash).
 - **Q6** — Arithmetic on two `char`s is done in `int`. The result is `int`
   until it is stored back.
 - **Q7** — Pointer comparisons and `ptr - ptr` mix kinds: comparisons are

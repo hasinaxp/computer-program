@@ -170,6 +170,33 @@ leave it. (Not allowed to `return` from inside a defer.)
 ```c
 for (i in 0..n)  print(i)      // half open range
 for (x in arr)   x *= 2        // fixed arrays; x is a REFERENCE to the element
+for (x in v)     x *= 2        // anything with __iter__ / __next__ (vec_t, map_t keys, strings)
+```
+
+### Special functions (python style)
+
+Like operator overloading, plain functions with reserved names hook a type
+into the syntax: `for (x in c)` → `__iter__` / `__next__` (or `__len__` +
+`operator[]`), `x in c` → `__contains__`, `if (c)` / `!c` / `&&` →
+`__bool__` (or `__len__ != 0`), `len(c)` → `__len__`, `print(c)` / `f"{c}"` →
+`__str__`, `hash(k)` → `__hash__`. They inline like any call.
+
+```c
+struct range_t { int at; int end; int cur }
+int * __next__(range_t & r) { if (r.at >= r.end) return null; r.cur = r.at; r.at += 2; return &r.cur }
+
+struct bag_t { int items[8]; int n }
+int    __len__(bag_t & b) => b.n
+int *  operator[](bag_t & b, int i) => &b.items[i]
+bool   __contains__(bag_t & b, int x) { for (y in b) if (y == x) return true; return false }
+char * __str__(bag_t & b) => f"bag of {b.n}"
+
+for (e in range_t{0, 7, 0}) print(e)        // 0 2 4 6
+bag_t b = {{4, 8}, 2}
+print(8 in b, len(b), b, b ? "full" : "empty")   // true 2 bag of 2 full
+let names = vec_t<char *>{}
+names.push("ada")
+print(names, "ada" in names)                 // ["ada"] true
 ```
 
 ### Enums and default parameters
@@ -383,7 +410,26 @@ numbers only) `clamp swap abs sqrt pow` · `allocate alloc realloc free alloc_pa
 memcpy memset mem_eq` · `open(path, "w") read write write<fd> flush close read_file
 write_file` · `now sleep_ms time_ms` · `process_spawn process_wait
 process_terminate process_id process_exit` · `rand rand_range` · `argc arg exit
-assert` · `syscall(n, ...)` for anything else · `load_dynamic_lib load_dynamic_func`.
+assert` · `syscall(n, ...)` for anything else · `load_dynamic_lib load_dynamic_func`
+· `read_line` · `floor ceil round trunc fmod exp log log2 log10 pow sin cos tan
+atan atan2 asin acos is_nan is_inf PI` · `parse_float trim to_upper to_lower
+replace ends_with contains index_of(s, sub) split join` · `vec_t<T>` and
+`map_t<K, V>`:
+
+```c
+let counts = map_t<char *, int>{}
+let line = read_line()                   // null at the end of input
+defer free(line)
+let words = split(line, " ")             // a vec_t<char *>
+for (i in 0..words.count) counts[words[i]] += 1
+words.free_all()                         // split's strings; the vec frees itself
+print(counts.get("the", 0))
+
+let v = vec_t<float>{}
+v.push(2.5); v.push(-1.0)
+v.sort()                                 // or v.sort((float a, float b) => a > b)
+print(v[0], v.count, sqrt(abs(v[0])) * PI)
+```
 
 ### Variadic functions
 
@@ -592,15 +638,21 @@ time, and f-strings work identically on both targets.
 
 - `int`/`uint` are 64-bit; `float` is a double. `char` is an unsigned byte.
 - Everything is zero initialized, including `alloc`'d memory.
-- Lambdas don't capture (they compile to plain hoisted functions), and can't
-  return structs.
+- Lambdas capture enclosing locals by reference, so a capturing lambda can't
+  escape its scope (the ownership checks refuse it).
 - Macros don't expand inside f-string `{holes}` (holes are parsed after
   preprocessing), and ternaries in a hole need parens (`{(a ? b : c)}`) since
   `:` starts a format spec.
 - A line beginning with a binary operator starts a NEW statement (that's the
   price of optional semicolons) - wrap multi-line expressions in parens.
-- `enum` members are plain int constants; switches over them are not
-  exhaustiveness-checked.
+- Plain `enum` members are int constants and `switch` over them is not
+  exhaustiveness-checked (`match` over a tagged union is).
+- A non-`void` function that can reach its end without `return` is a compile
+  error (`main` returns 0). Integer division by a literal 0 and a literal index
+  outside a fixed array are compile errors; other indexes are checked at run
+  time for `vec_t` always, for arrays under `--safe`.
+- `vec_t` / `map_t` copy elements as plain bytes: elements with
+  `_on_destroy` are not destroyed with the container.
 - Directly called functions take up to 6 arguments in registers; calls through
   function values (and `-O0` builds) push them. There is no auto-vectorization.
 - Threads, sockets, crash traces and the dynamic loader are Linux-only; on

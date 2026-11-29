@@ -1,0 +1,14 @@
+50 30 90 3 true false deck of 3
+deck of 3! empty? false
+non-empty deck
+3
+2
+1
+true true false on
+[1, 2, 5, 10, 17] 5 false true full
+["a", "b"] true
+e is empty []
+3 2 true false true
+true false 7 true
+2 true false true
+8

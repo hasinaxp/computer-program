@@ -236,6 +236,7 @@ struct constant_t { const char * name; int64_t value; }; // enum members
 // --safe: insert bounds / null checks at every risky access
 static bool g_safe_mode = false;
 static bool g_check_only = false; // --check: a file without main (a library) is fine
+static const char * g_main_path = ""; // the file named on the command line
 
 struct sema_t
 {
@@ -1597,6 +1598,54 @@ static bool is_lvalue_node(genfn_t & g, ast_node_t * node)
     }
 }
 
+static ast_node_t * synth_ident(const char * name, src_pos_t pos);
+static ast_node_t * synth_op(ast_kind_t kind, const char * op, src_pos_t pos, ast_node_t * a, ast_node_t * b);
+
+// would `name(a)` / `name(a, b)` resolve? (special functions: __len__, __iter__, ...)
+static bool resolves(genfn_t & g, const char * name, ast_node_t * a, ast_node_t * b = 0)
+{
+    if (!strmap_find(g.sema->func_by_name, name)) return false;
+    list_t<type_t*> ts = {};
+    list_t<bool> lv = {};
+    push(ts, infer_type(g, a)); push(lv, is_lvalue_node(g, a));
+    if (b) { push(ts, infer_type(g, b)); push(lv, is_lvalue_node(g, b)); }
+    candidate_t cand;
+    bool ok = resolve_overload(*g.sema, name, ts, lv, false, a->pos, false, &cand);
+    free(ts.items); free(lv.items);
+    return ok;
+}
+
+static bool is_struct_node(genfn_t & g, ast_node_t * n)
+{
+    type_t * t = infer_type(g, n);
+    if (t->kind == TYPE_REF) t = t->inner;
+    return unconst(t)->kind == TYPE_STRUCT;
+}
+
+// a struct as a truth value, python style: __bool__(x), else __len__(x) != 0.
+// null when it has neither (or isn't a struct).
+static ast_node_t * truth_of(genfn_t & g, ast_node_t * n)
+{
+    if (!is_struct_node(g, n)) return 0;
+    if (resolves(g, "__bool__", n)) return synth_call("__bool__", n->pos, n);
+    if (resolves(g, "__len__", n))
+    {
+        ast_node_t * zero = make_node(AST_INT_LIT, n->pos);
+        return synth_op(AST_BINOP, "!=", n->pos, synth_call("__len__", n->pos, n), zero);
+    }
+    return 0;
+}
+
+// do `a && b`, `a || b`, `!a` (b null) mean truth tests? (no struct operand, or
+// struct operands with __bool__ / __len__ and no operator&& / || / ! of their own)
+static bool logical_plain(genfn_t & g, const char * op, ast_node_t * a, ast_node_t * b)
+{
+    bool sa = is_struct_node(g, a), sb = b && is_struct_node(g, b);
+    if (!sa && !sb) return true;
+    if (resolves(g, str_format("operator%s", op), a, b)) return false;
+    return (!sa || truth_of(g, a)) && (!sb || truth_of(g, b));
+}
+
 // value is on the stack; make sure it is a clean 0/1 style truth value where
 // needed (floats compare against 0.0, everything else tests raw bits).
 static void gen_truthy(genfn_t & g, type_t * t)
@@ -1614,8 +1663,7 @@ static void gen_truthy(genfn_t & g, type_t * t)
 static void gen_branch(genfn_t & g, ast_node_t * node, int label, bool when)
 {
     if (node->kind == AST_BINOP && (str_eq(node->op, "&&") || str_eq(node->op, "||"))
-        && infer_type(g, node->children[0])->kind != TYPE_STRUCT
-        && infer_type(g, node->children[1])->kind != TYPE_STRUCT)
+        && logical_plain(g, node->op, node->children[0], node->children[1]))
     {
         bool is_and = str_eq(node->op, "&&");
         if (is_and != when) // either side alone decides the jump
@@ -1633,11 +1681,15 @@ static void gen_branch(genfn_t & g, ast_node_t * node, int label, bool when)
         return;
     }
     if (node->kind == AST_UNOP && str_eq(node->op, "!")
-        && infer_type(g, node->children[0])->kind != TYPE_STRUCT)
+        && logical_plain(g, "!", node->children[0], 0))
     {
         gen_branch(g, node->children[0], label, !when);
         return;
     }
+    if (ast_node_t * truth = truth_of(g, node)) node = truth; // if (v): __bool__ / __len__
+    else if (is_struct_node(g, node))
+        error_at(node->pos, "'%s' is not a truth value: give it bool __bool__(%s) or int __len__(%s)",
+                 type_to_string(infer_type(g, node)), type_to_string(infer_type(g, node)), type_to_string(infer_type(g, node)));
     type_t * t = gen_expr(g, node);
     gen_truthy(g, t);
     emit(g, when ? IR_JNZ : IR_JZ, label);
@@ -1840,7 +1892,9 @@ static func_inst_t * dtor_of(sema_t & sema, type_t * t)
     push(ts, unconst(t)); push(lv, true);
     candidate_t cand;
     src_pos_t pos = {};
-    if (resolve_overload(sema, "_on_destroy", ts, lv, false, pos, false, &cand) && cand.cost == 0)
+    // an exact match (a template one costs 1: template<T> _on_destroy(vec_t<T> &) counts)
+    if (resolve_overload(sema, "_on_destroy", ts, lv, false, pos, false, &cand)
+        && cand.cost == (cand.node->template_params.count ? 1 : 0))
     {
         if (func_params_node(cand.node)->children[0]->children[0]->kind != AST_TYPE_REF)
             error_at(cand.node->pos, "_on_destroy takes its value by reference: _on_destroy(%s & x)", s->name);

@@ -86,6 +86,7 @@ int main(int argc, char ** argv)
         else in_path = argv[i];
     }
     if (!in_path) usage();
+    g_main_path = in_path;
     if (!out_path) out_path = windows ? "a.exe" : "a.out";
 
     // 1. preprocess (includes + macros) and lex

@@ -1,0 +1,23 @@
+int total(vec_t<int> & v) { let t = 0; for (x in v) t += x; return t }
+int first_big(vec_t<int> & v) { for (x in v) if (x > 2) return x; return -1 }
+int main()
+{
+    let v = vec_t<int>{}
+    for (i in 0..6) v.push(i)
+    let s = 0
+    for (x in v)
+    {
+        defer s += 100
+        if (x == 1) continue
+        if (x == 4) break
+        for (y in v) if (y < x) s += 1
+    }
+    print(s, total(v), first_big(v))
+    let n = 0
+    let in = 2
+    n = in
+    in = 7
+    print(n, in)
+    for (p in split("a b c", " ")) print(p)
+    return 0
+}

@@ -399,6 +399,100 @@ static void gen_switch(genfn_t & g, ast_node_t * node)
     free(body_labels.items);
 }
 
+// for (x in c) on anything but a range or a fixed array, python style:
+//   __iter__(c) gives an iterator (or c is one: it has __next__); each
+//   __next__(it) returns a pointer to the next element, null at the end, and
+//   x is a reference to it. no __iter__: __len__(c) and c[i] (operator[]
+//   returning a pointer), i from 0 to the length taken once.
+static void gen_for_iter(genfn_t & g, ast_node_t * node)
+{
+    ast_node_t * src = node->children[0], * body = node->children[1];
+    src_pos_t pos = node->pos;
+    push_scope(g);
+    int dbase = g.defers.count;
+    int l_next = new_label(g), l_end = new_label(g);
+    if (!is_lvalue_node(g, src)) // a temporary (for (p in split(s, " "))) lives through the loop
+    {
+        ast_node_t * keep = make_node(AST_VAR, pos);
+        keep->name = str_format("#src%d", l_next);
+        add_child(keep, make_node(AST_NOP, pos));
+        add_child(keep, src);
+        gen_stmt(g, keep);
+        src = synth_ident(keep->name, pos);
+    }
+    bool has_iter = resolves(g, "__iter__", src);
+    if (has_iter || resolves(g, "__next__", src))
+    {
+        ast_node_t * it = src;
+        if (has_iter) // let #itN = __iter__(c); an iterator itself is advanced in place
+        {
+            ast_node_t * var = make_node(AST_VAR, pos);
+            var->name = str_format("#it%d", l_next);
+            add_child(var, make_node(AST_NOP, pos));
+            add_child(var, synth_call("__iter__", pos, src));
+            gen_stmt(g, var);
+            it = synth_ident(var->name, pos);
+        }
+        if (!resolves(g, "__next__", it))
+            error_at(pos, "for-in: '%s' has no __next__ for the iterator __iter__ returned",
+                     type_to_string(infer_type(g, it)));
+        ast_node_t * next = synth_call("__next__", pos, it);
+        type_t * pt = infer_type(g, next);
+        if (pt->kind != TYPE_PTR)
+            error_at(pos, "for-in: __next__ must return a pointer to the next element (null ends the loop), "
+                     "not '%s'", type_to_string(pt));
+        local_t * var = add_local(g, node->name, type_ref(pt->inner), pos);
+        emit(g, IR_LABEL, l_next);
+        gen_expr(g, next);
+        emit_set_local(g, var->offset);
+        emit_get_local(g, var->offset);
+        emit(g, IR_JZ, l_end);
+        enter_loop(g, l_end, l_next);
+        gen_stmt(g, body);
+        leave_loop(g, true);
+        emit(g, IR_JMP, l_next);
+    }
+    else
+    {
+        ast_node_t * zero = make_node(AST_INT_LIT, pos);
+        if (!resolves(g, "__len__", src) || !resolves(g, "operator[]", src, zero))
+            error_at(pos, "can't iterate '%s': for-in takes a..b, a fixed size array, or a type "
+                     "with __iter__ / __next__ (or __len__ and operator[])", type_to_string(infer_type(g, src)));
+        local_t * idx = add_local(g, str_format("#i%d", l_next), type_prim(TYPE_INT), pos, true);
+        int end_tmp = alloc_temp(g, 8);
+        type_t * nt = gen_expr(g, synth_call("__len__", pos, src));
+        if (!is_int_family(nt)) error_at(pos, "for-in: __len__ must return an integer");
+        emit_set_local(g, end_tmp);
+        emit(g, IR_PUSH_INT, 0);
+        emit_set_local(g, idx->offset);
+        int l_cond = new_label(g);
+        ast_node_t * elem = synth_op(AST_INDEX, 0, pos, src, synth_ident(idx->name, pos));
+        type_t * et = infer_type(g, elem);
+        local_t * var = add_local(g, node->name, type_ref(et), pos);
+        emit(g, IR_JMP, l_cond);
+        int l_body = new_label(g);
+        emit(g, IR_LABEL, l_body);
+        gen_addr(g, elem);
+        emit_set_local(g, var->offset);
+        enter_loop(g, l_end, l_next);
+        gen_stmt(g, body);
+        leave_loop(g, true);
+        emit(g, IR_LABEL, l_next);
+        emit_get_local(g, idx->offset);
+        emit(g, IR_PUSH_INT, 1);
+        emit(g, IR_ADD);
+        emit_set_local(g, idx->offset);
+        emit(g, IR_LABEL, l_cond);
+        emit_get_local(g, idx->offset);
+        emit_get_local(g, end_tmp);
+        emit(g, IR_LT);
+        emit(g, IR_JNZ, l_body);
+    }
+    emit(g, IR_LABEL, l_end);
+    end_defers(g, dbase);
+    pop_scope(g);
+}
+
 static void gen_stmt(genfn_t & g, ast_node_t * node)
 {
     switch (node->kind)
@@ -535,6 +629,12 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             {
                 gen_pack_for(g, node);
                 return;
+            }
+            if (!str_eq(node->op, "range"))
+            {
+                type_t * at = infer_type(g, node->children[0]);
+                if (at->kind == TYPE_REF) at = at->inner;
+                if (unconst(at)->kind != TYPE_ARRAY && !is_bytes(at)) { gen_for_iter(g, node); return; }
             }
             push_scope(g);
             int dbase = g.defers.count;
@@ -818,6 +918,43 @@ static type_t * infer_return(sema_t & sema, func_inst_t * inst)
     return t;
 }
 
+// can execution reach code[at]? labels are program wide, so they are
+// offset by the function's smallest one. calls to exit / process_exit / __panic end the path.
+static bool ir_reaches(ir_t * ir, ir_func_t * fn, int at)
+{
+    auto is_label_ref = [](ir_op_t op) { return op == IR_LABEL || op == IR_JMP || op == IR_JZ || op == IR_JNZ || op == IR_CASE; };
+    int lo = INT32_MAX, hi = -1;
+    for (int i = 0; i < fn->code.count; i++)
+        if (is_label_ref(fn->code[i].op)) { int l = (int)fn->code[i].a; if (l < lo) lo = l; if (l > hi) hi = l; }
+    bool * reach = (bool *)calloc((size_t)(hi >= lo ? hi - lo + 1 : 1), 1);
+    bool live = true;
+    for (bool changed = true; changed; )
+    {
+        changed = false;
+        live = true;
+        bool table = false; // inside the entries after a reached jump table
+        for (int i = 0; i < at; i++)
+        {
+            ir_ins_t & ins = fn->code[i];
+            bool * r = is_label_ref(ins.op) ? &reach[ins.a - lo] : 0;
+            if (ins.op == IR_CASE) { if (table && !*r) *r = changed = true; continue; }
+            table = false;
+            if (ins.op == IR_LABEL) { live = live || *r; continue; }
+            if (!live) continue;
+            if (ins.op == IR_JMP || ins.op == IR_JZ || ins.op == IR_JNZ) { if (!*r) *r = changed = true; }
+            if (ins.op == IR_JMP || ins.op == IR_RET || ins.op == IR_RET_VOID) live = false;
+            if (ins.op == IR_JTABLE) { table = true; live = false; }
+            if (ins.op == IR_CALL)
+            {
+                const char * name = ir->funcs[ins.a]->name;
+                if (name && (str_eq(name, "exit") || str_eq(name, "process_exit") || str_eq(name, "__panic"))) live = false;
+            }
+        }
+    }
+    free(reach);
+    return live;
+}
+
 static void gen_function(sema_t & sema, func_inst_t * inst)
 {
     if (inst->generated) return;
@@ -831,7 +968,14 @@ static void gen_function(sema_t & sema, func_inst_t * inst)
     // falling off the end (the parameters' destruction first)
     gen_defers(g, 0);
     if (!g.ret || g.ret->kind == TYPE_VOID) emit(g, IR_RET_VOID);
-    else { emit(g, IR_PUSH_INT, 0); emit(g, IR_RET); }
+    else
+    {
+        // a value result: reaching the end is an error (main returns 0, as in C)
+        if (!str_eq(inst->node->name, "main") && ir_reaches(sema.ir, g.out, g.out->code.count))
+            error_at(inst->node->pos, "'%s' can reach its end without returning a value (add a return)",
+                     g.is_lambda ? "lambda" : inst->node->name);
+        emit(g, IR_PUSH_INT, 0); emit(g, IR_RET);
+    }
     finish_function(g);
 }
 
@@ -1052,7 +1196,8 @@ static ir_t * generate_ir(ast_node_t * program)
         if (fn->template_params.count || fn->is_lambda || fn->kind != AST_FUNC) continue;
         if (is_variadic(fn)) continue; // like a template: compiled per call shape
         const char * path = fn->pos.file ? fn->pos.file->path : "";
-        if (strncmp(path, g_lib_dir, libn) == 0 && path[libn] == '/') continue;
+        bool checked = g_check_only && str_eq(path, g_main_path); // --check of a lib file
+        if (!checked && strncmp(path, g_lib_dir, libn) == 0 && path[libn] == '/') continue;
         if (fn->children.count < 3) continue; // a declaration without a body
         get_instance(sema, fn, no_bindings, fn->pos);
     }

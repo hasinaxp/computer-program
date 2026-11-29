@@ -102,6 +102,26 @@ static bool tok_starts_type(token_t & t)
     return false;
 }
 
+// at `name < types > {` on one line (types: names, *, &, [n], commas)?
+static bool generic_value_ahead(parser_t & p)
+{
+    if (!tok_is_punct(peek(p, 1), "<")) return false;
+    int depth = 0;
+    for (int i = 1; ; i++)
+    {
+        token_t & t = peek(p, i);
+        if (t.kind == TOK_EOF) return false;
+        if (tok_is_punct(t, "<")) depth++;
+        else if (tok_is_punct(t, ">")) depth--;
+        else if (tok_is_punct(t, ">>")) depth -= 2;
+        else if (!(t.kind == TOK_IDENT || t.kind == TOK_INT || (t.kind == TOK_KEYWORD && (is_type_keyword(t.text) || str_eq(t.text, "const")))
+                   || tok_is_punct(t, "*") || tok_is_punct(t, "&") || tok_is_punct(t, ",") || tok_is_punct(t, "[") || tok_is_punct(t, "]")))
+            return false;
+        if (depth < 0) return false;
+        if (depth == 0) { token_t & n = peek(p, i + 1); return tok_is_punct(n, "{") && !n.newline_before; }
+    }
+}
+
 static ast_node_t * parse_type(parser_t & p)
 {
     src_pos_t pos = cur(p).pos;
@@ -596,6 +616,13 @@ static ast_node_t * parse_primary(parser_t & p)
                 advance(p);                    // >
                 return n;
             }
+            if (generic_value_ahead(p)) // vec_t<int>{...}: a value of a template struct
+            {
+                ast_node_t * lit = make_node(AST_CAST, pos);
+                add_child(lit, parse_type(p));
+                add_child(lit, parse_initializer(p));
+                return lit;
+            }
             advance(p);
             if (is_punct(p, "{") && !cur(p).newline_before) // pt_t{1, 2}: a value of that type
             {
@@ -786,6 +813,7 @@ static binop_level_t g_binop_levels[] = {
     {{ "*", "/", "%", "@", 0 }}, // @ has no built-in meaning: only overloads
 };
 static const int g_binop_level_count = sizeof(g_binop_levels) / sizeof(g_binop_levels[0]);
+static const int g_compare_level = 6; // < <= > >= (and `in`)
 
 static ast_node_t * parse_binary(parser_t & p, int level)
 {
@@ -798,6 +826,8 @@ static ast_node_t * parse_binary(parser_t & p, int level)
         const char * matched = 0;
         for (int i = 0; g_binop_levels[level].ops[i]; i++)
             if (tok_is_punct(tok, g_binop_levels[level].ops[i])) { matched = g_binop_levels[level].ops[i]; break; }
+        if (!matched && level == g_compare_level && tok.kind == TOK_IDENT && str_eq(tok.text, "in"))
+            matched = "in"; // x in c: __contains__(c, x)
         if (!matched) break;
         advance(p);
         ast_node_t * bin = make_node(AST_BINOP, tok.pos);

@@ -865,6 +865,151 @@ void assert(bool cond, const char * msg)
     }
 }
 
+// ---- math ----------------------------------------------------------------------
+// written here over + - * / and sqrtsd; accurate to about 1 ulp on the usual
+// ranges (sin / cos lose precision past |x| ~ 1e6, like most fast libms).
+
+define PI 3.141592653589793
+
+int   __fbits(float f) => *(int *)&f        // a float's bits as an int
+float __bitsf(int b)   => *(float *)&b
+bool  is_nan(float x) => x != x
+bool  is_inf(float x) => x == x && x - x != x - x
+float __inf() { float z = 0.0; return 1.0 / z }
+float __nan() { float z = 0.0; return z / z }
+
+float floor(float x)
+{
+    if (!(abs(x) < 4503599627370496.0)) return x   // 2^52 and up, inf, nan: already whole
+    let t = (float)(int)x
+    return t > x ? t - 1.0 : t
+}
+float ceil(float x)  => -floor(-x)
+float trunc(float x) => x < 0.0 ? ceil(x) : floor(x)
+float round(float x) => x < 0.0 ? -floor(0.5 - x) : floor(x + 0.5)   // halves away from zero
+float fmod(float a, float b) => a - b * trunc(a / b)
+
+float __scale2(float x, int k)   // x * 2^k
+{
+    while (k > 1023)  { x = x * 8.98846567431158e307; k -= 1023 }
+    while (k < -1022) { x = x * 2.2250738585072014e-308; k += 1022 }
+    return x * __bitsf((k + 1023) << 52)
+}
+
+float exp(float x)
+{
+    if (x != x) return x
+    if (x > 709.782712893384) return __inf()
+    if (x < -745.1332191019411) return 0.0
+    let k = (int)floor(x * 1.4426950408889634 + 0.5)
+    let fk = (float)k
+    let r = x - fk * 0.6931471803691238 - fk * 1.9082149292705877e-10   // |r| <= ln2 / 2
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0
+          + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * (1.0 / 362880.0
+          + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0))))))))))))
+    return __scale2(p, k)
+}
+
+float log(float x)   // natural log
+{
+    if (x != x || x < 0.0) return __nan()
+    if (x == 0.0) return -__inf()
+    if (is_inf(x)) return x
+    let adj = 0
+    if (x < 2.2250738585072014e-308) { x = x * 18014398509481984.0; adj = 54 }   // subnormal
+    let b = __fbits(x)
+    let e = ((b >> 52) & 2047) - 1023 - adj
+    let m = __bitsf((b & 4503599627370495) | (1023 << 52))   // [1, 2)
+    if (m > 1.4142135623730951) { m = m * 0.5; e++ }
+    let f = (m - 1.0) / (m + 1.0)
+    let s = f * f
+    let t = s * (1.0 / 3.0 + s * (1.0 / 5.0 + s * (1.0 / 7.0 + s * (1.0 / 9.0 + s * (1.0 / 11.0
+          + s * (1.0 / 13.0 + s * (1.0 / 15.0 + s * (1.0 / 17.0 + s * (1.0 / 19.0)))))))))
+    return (float)e * 0.6931471805599453 + 2.0 * f * (1.0 + t)
+}
+float log2(float x)  => log(x) * 1.4426950408889634
+float log10(float x) => log(x) * 0.4342944819032518
+
+float pow(float x, float y)
+{
+    if (abs(y) < 9007199254740992.0 && (float)(int)y == y) return pow(x, (int)y)
+    if (x < 0.0) return __nan()
+    if (x == 0.0) return y > 0.0 ? 0.0 : __inf()
+    return exp(y * log(x))
+}
+
+// |r| <= pi/4
+float __sin_k(float r)
+{
+    let s = r * r
+    return r + r * s * (-1.0 / 6.0 + s * (1.0 / 120.0 + s * (-1.0 / 5040.0 + s * (1.0 / 362880.0
+         + s * (-1.0 / 39916800.0 + s * (1.0 / 6227020800.0 + s * (-1.0 / 1307674368000.0)))))))
+}
+float __cos_k(float r)
+{
+    let s = r * r
+    return 1.0 + s * (-0.5 + s * (1.0 / 24.0 + s * (-1.0 / 720.0 + s * (1.0 / 40320.0
+         + s * (-1.0 / 3628800.0 + s * (1.0 / 479001600.0 + s * (-1.0 / 87178291200.0
+         + s * (1.0 / 20922789888000.0))))))))
+}
+// x = k pi/2 + r: returns r, and k's quadrant (0..3) in q
+float __reduce(float x, int & q)
+{
+    let k = (int)floor(x * 0.6366197723675814 + 0.5)
+    let fk = (float)k
+    q = k & 3
+    return ((x - fk * 1.5707963267341256) - fk * 6.077100506303966e-11) - fk * 2.0222662487111665e-21
+}
+float sin(float x)
+{
+    if (!(abs(x) < 1e15)) return __nan()
+    int q
+    let r = __reduce(x, q)
+    if (q == 0) return __sin_k(r)
+    if (q == 1) return __cos_k(r)
+    if (q == 2) return -__sin_k(r)
+    return -__cos_k(r)
+}
+float cos(float x)
+{
+    if (!(abs(x) < 1e15)) return __nan()
+    int q
+    let r = __reduce(x, q)
+    if (q == 0) return __cos_k(r)
+    if (q == 1) return -__sin_k(r)
+    if (q == 2) return -__cos_k(r)
+    return __sin_k(r)
+}
+float tan(float x) => sin(x) / cos(x)
+
+float atan(float x)
+{
+    if (x != x) return x
+    let neg = x < 0.0
+    if (neg) x = -x
+    let big = x > 1.0
+    if (big) x = 1.0 / x
+    x = x / (1.0 + sqrt(1.0 + x * x))   // atan(x) = 2 atan(x / (1 + sqrt(1 + x^2))), twice:
+    x = x / (1.0 + sqrt(1.0 + x * x))   // |x| <= tan(pi/16)
+    let s = x * x
+    let r = 4.0 * x * (1.0 + s * (-1.0 / 3.0 + s * (1.0 / 5.0 + s * (-1.0 / 7.0 + s * (1.0 / 9.0
+          + s * (-1.0 / 11.0 + s * (1.0 / 13.0 + s * (-1.0 / 15.0 + s * (1.0 / 17.0
+          + s * (-1.0 / 19.0 + s * (1.0 / 21.0 + s * (-1.0 / 23.0))))))))))))
+    if (big) r = 1.5707963267948966 - r
+    return neg ? -r : r
+}
+float atan2(float y, float x)
+{
+    if (x != x || y != y) return __nan()
+    if (x > 0.0) return atan(y / x)
+    if (x < 0.0) return y < 0.0 ? atan(y / x) - PI : atan(y / x) + PI
+    if (y > 0.0) return PI / 2.0
+    if (y < 0.0) return -PI / 2.0
+    return 0.0
+}
+float asin(float x) => abs(x) > 1.0 ? __nan() : atan2(x, sqrt(1.0 - x * x))
+float acos(float x) => abs(x) > 1.0 ? __nan() : atan2(sqrt(1.0 - x * x), x)
+
 // ---- time ----------------------------------------------------------------------
 
 void sleep_ms(int ms)
@@ -936,6 +1081,442 @@ bool write_file(const char * path, const char * content)
     write(fd, content, len(content))
     close(fd)
     return true
+}
+
+// ---- input -----------------------------------------------------------------------
+
+char __in_buf[4096]
+int  __in_at
+int  __in_len
+
+// the next line of stdin without its line break; null at the end of input.
+// the line is a fresh string: free it (or `defer free(line)`).
+char * read_line()
+{
+    __sb_t b = {0}
+    let any = false
+    for (;;)
+    {
+        if (__in_at == __in_len)
+        {
+            __out_sync()   // a prompt printed without a newline shows first
+            __in_at = 0
+            __in_len = read(0, __in_buf, 4096)
+            if (__in_len <= 0) { __in_len = 0; break }
+        }
+        let c = __in_buf[__in_at]
+        __in_at++
+        any = true
+        if (c == '\n') break
+        __sb_char(b, c)
+    }
+    if (!any) { __sb_drop(b); return null }
+    let out = __sb_finish(b)
+    let n = len(out)
+    if (n > 0 && out[n - 1] == '\r') out[n - 1] = '\0'
+    return out
+}
+
+// ---- more strings: each one that returns a string returns a fresh one --------------
+
+bool __is_space(int c) => c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12
+
+bool ends_with(const char * s, const char * suffix)
+{
+    let a = len(s), b = len(suffix)
+    return b <= a && mem_eq(s + a - b, suffix, b)
+}
+
+int index_of(const char * s, const char * sub, int from = 0)   // -1 when absent
+{
+    let n = len(s), m = len(sub)
+    for (let i = from; i + m <= n; i++)
+        if (mem_eq(s + i, sub, m)) return i
+    return -1
+}
+bool contains(const char * s, const char * sub) => index_of(s, sub) >= 0
+
+char * trim(const char * s)
+{
+    let a = 0, b = len(s)
+    while (a < b && __is_space(s[a])) a++
+    while (b > a && __is_space(s[b - 1])) b--
+    return substr(s, a, b - a)
+}
+
+char * to_upper(const char * s)
+{
+    let out = to_str(s)
+    for (let i = 0; out[i]; i++) if (out[i] >= 'a' && out[i] <= 'z') out[i] = out[i] - 32
+    return out
+}
+char * to_lower(const char * s)
+{
+    let out = to_str(s)
+    for (let i = 0; out[i]; i++) if (out[i] >= 'A' && out[i] <= 'Z') out[i] = out[i] + 32
+    return out
+}
+
+char * replace(const char * s, const char * from, const char * to)   // every occurrence
+{
+    let m = len(from)
+    if (m == 0) return to_str(s)
+    __sb_t b = {0}
+    let i = 0
+    for (;;)
+    {
+        let j = index_of(s, from, i)
+        if (j < 0) break
+        __sb_put(b, s + i, j - i)
+        __sb_add(b, to)
+        i = j + m
+    }
+    __sb_add(b, s + i)
+    return __sb_finish(b)
+}
+
+// "1.5e3", "-0.25", "  42": leading spaces skipped, stops at the first bad character
+float parse_float(const char * s)
+{
+    let i = 0
+    while (__is_space(s[i])) i++
+    let neg = s[i] == '-'
+    if (s[i] == '-' || s[i] == '+') i++
+    let mant = 0u
+    let digits = 0, exp10 = 0
+    while (s[i] >= '0' && s[i] <= '9')
+    {
+        if (digits < 19) { mant = mant * 10u + (uint)(s[i] - '0'); if (mant != 0u) digits++ }
+        else exp10++
+        i++
+    }
+    if (s[i] == '.')
+    {
+        i++
+        while (s[i] >= '0' && s[i] <= '9')
+        {
+            if (digits < 19) { mant = mant * 10u + (uint)(s[i] - '0'); if (mant != 0u) digits++; exp10-- }
+            i++
+        }
+    }
+    if (s[i] == 'e' || s[i] == 'E')
+    {
+        i++
+        let eneg = s[i] == '-'
+        if (s[i] == '-' || s[i] == '+') i++
+        let e = 0
+        while (s[i] >= '0' && s[i] <= '9') { if (e < 100000) e = e * 10 + (s[i] - '0'); i++ }
+        exp10 += eneg ? -e : e
+    }
+    let r = (float)mant
+    if (exp10 > 0) r = r * pow(10.0, exp10)
+    else if (exp10 < 0)
+    {
+        if (exp10 < -300) { r = r / 1e300; exp10 += 300 }
+        r = r / pow(10.0, -exp10)
+    }
+    return neg ? -r : r
+}
+
+// ---- vec_t<T>: a growable array ----------------------------------------------------
+//     let v = vec_t<int>{}       v.push(3)    v[0] = 4    v.count    v.pop()
+//     for (x in v) x *= 2         `3 in v`     len(v)     if (v)     print(v)
+// it frees its buffer when it goes out of scope (it has _on_destroy, so a copy
+// out of a local moves it). elements are copied in and out as plain bytes:
+// they are not destroyed with it (free strings with free_all).
+
+template<T> struct vec_t { T * items; int count; int cap }
+
+template<T> void _on_destroy(vec_t<T> & v) { free((char *)v.items) }
+
+template<T> void reserve(vec_t<T> & v, int n)
+{
+    if (n <= v.cap) return
+    v.items = (T *)realloc((char *)v.items, n * sizeof(T))
+    memset((char *)(v.items + v.cap), 0, (n - v.cap) * sizeof(T))
+    v.cap = n
+}
+template<T> void push(vec_t<T> & v, T item)
+{
+    if (v.count == v.cap) reserve(v, v.cap ? v.cap * 2 : 8)
+    v.items[v.count] = item
+    v.count++
+}
+template<T> T pop(vec_t<T> & v)
+{
+    if (v.count == 0) __panic("pop: the vec is empty")
+    v.count--
+    return v.items[v.count]
+}
+template<T> T * operator[](vec_t<T> & v, int i)
+{
+    if ((uint)i >= (uint)v.count) __panic(f"vec index {i} out of range (count {v.count})")
+    return &v.items[i]
+}
+template<T> T last(vec_t<T> & v) => v[v.count - 1]
+template<T> void clear(vec_t<T> & v) { v.count = 0 }
+template<T> void insert(vec_t<T> & v, int i, T item)
+{
+    if (i < 0 || i > v.count) __panic(f"insert at {i}: out of range (count {v.count})")
+    push(v, item)
+    for (let k = v.count - 1; k > i; k--) v.items[k] = v.items[k - 1]
+    v.items[i] = item
+}
+template<T> T remove_at(vec_t<T> & v, int i)   // keeps the order
+{
+    let item = v[i]
+    for (let k = i; k < v.count - 1; k++) v.items[k] = v.items[k + 1]
+    v.count--
+    return item
+}
+template<T> void sort(vec_t<T> & v, fn(T, T) -> bool less) { __sort(v.items, 0, v.count - 1, less) }
+template<T> void sort(vec_t<T> & v) { __sort(v.items, 0, v.count - 1, (T a, T b) => a < b) }
+template<T> void __sort(T * a, int lo, int hi, fn(T, T) -> bool less)   // quicksort, insertion sort below 16
+{
+    while (hi - lo >= 16)
+    {
+        let mid = lo + (hi - lo) / 2
+        if (less(a[mid], a[lo])) swap(a[mid], a[lo])
+        if (less(a[hi], a[lo]))  swap(a[hi], a[lo])
+        if (less(a[hi], a[mid])) swap(a[hi], a[mid])
+        let p = a[mid]
+        let i = lo, j = hi
+        while (i <= j)
+        {
+            while (less(a[i], p)) i++
+            while (less(p, a[j])) j--
+            if (i <= j) { swap(a[i], a[j]); i++; j-- }
+        }
+        if (j - lo < hi - i) { __sort(a, lo, j, less); lo = i }   // recurse into the smaller half
+        else { __sort(a, i, hi, less); hi = j }
+    }
+    for (let i = lo + 1; i <= hi; i++)
+    {
+        let x = a[i]
+        let k = i - 1
+        while (k >= lo && less(x, a[k])) { a[k + 1] = a[k]; k-- }
+        a[k + 1] = x
+    }
+}
+
+void free_all(vec_t<char *> & v)   // free every string in v, then empty it
+{
+    for (let i = 0; i < v.count; i++) free(v.items[i])
+    v.count = 0
+}
+
+vec_t<char *> split(const char * s, const char * sep)   // free the parts with free_all
+{
+    vec_t<char *> parts
+    let m = len(sep), i = 0
+    if (m > 0)
+        for (;;)
+        {
+            let j = index_of(s, sep, i)
+            if (j < 0) break
+            parts.push(substr(s, i, j - i))
+            i = j + m
+        }
+    parts.push(to_str(s + i))
+    return parts
+}
+
+char * join(vec_t<char *> & parts, const char * sep)
+{
+    __sb_t b = {0}
+    for (let i = 0; i < parts.count; i++)
+    {
+        if (i > 0) __sb_add(b, sep)
+        __sb_add(b, parts.items[i])
+    }
+    return __sb_finish(b)
+}
+
+// ---- map_t<K, V>: a hash map ---------------------------------------------------------
+//     let m = map_t<char *, int>{}    m.set("a", 1)    m["b"] += 2    m.get("a") (a V*, null
+//     when missing)    m.has("a")    m.remove("a")    m.count
+//     for (k in m) print(k, m[k])     `k in m`    len(m)    if (m)    print(m)
+// string keys are copied in (and freed with the map). other key types work when
+// they have `uint __hash__(K)` and `==` (or `bool key_eq(K, K)`).
+
+uint __hash__(int k) { let x = (uint)k * 11400714819323198485u; return x ^ (x >> 29) }
+uint __hash__(const char * s)   // fnv-1a
+{
+    let h = 14695981039346656037u
+    for (let i = 0; s[i]; i++) h = (h ^ (uint)s[i]) * 1099511628211u
+    return h
+}
+template<T> bool key_eq(T a, T b) => a == b
+bool key_eq(char * a, char * b) => str_eq(a, b)
+template<T> T __key_own(T k) => k
+char * __key_own(char * k) => to_str(k)
+template<T> void __key_drop(T k) {}
+void __key_drop(char * k) { free(k) }
+
+template<K, V> struct map_t { K * keys; V * vals; byte * used; int count; int cap }
+
+template<K, V> void _on_destroy(map_t<K, V> & m)
+{
+    for (let i = 0; i < m.cap; i++) if (m.used[i]) __key_drop(m.keys[i])
+    free((char *)m.keys); free((char *)m.vals); free((char *)m.used)
+}
+template<K, V> int __slot(map_t<K, V> & m, K key)   // where key is, or the free slot it goes in
+{
+    let mask = m.cap - 1
+    let i = (int)(__hash__(key) & (uint)mask)
+    while (m.used[i] && !key_eq(m.keys[i], key)) i = (i + 1) & mask
+    return i
+}
+template<K, V> void __grow(map_t<K, V> & m)
+{
+    let ok = m.keys, ov = m.vals, ou = m.used, oc = m.cap
+    m.cap = oc ? oc * 2 : 16
+    m.keys = (K *)alloc(m.cap * sizeof(K))
+    m.vals = (V *)alloc(m.cap * sizeof(V))
+    m.used = (byte *)alloc(m.cap)
+    for (let i = 0; i < oc; i++)
+        if (ou[i])
+        {
+            let j = __slot(m, ok[i])
+            m.used[j] = 1
+            m.keys[j] = ok[i]
+            m.vals[j] = ov[i]
+        }
+    free((char *)ok); free((char *)ov); free((char *)ou)
+}
+template<K, V> void set(map_t<K, V> & m, K key, V val)
+{
+    if ((m.count + 1) * 4 > m.cap * 3) __grow(m)
+    let i = __slot(m, key)
+    if (!m.used[i]) { m.used[i] = 1; m.keys[i] = __key_own(key); m.count++ }
+    m.vals[i] = val
+}
+template<K, V> V * get(map_t<K, V> & m, K key)
+{
+    if (m.count == 0) return null
+    let i = __slot(m, key)
+    if (m.used[i]) return &m.vals[i]
+    return null
+}
+template<K, V> V get(map_t<K, V> & m, K key, V fallback)
+{
+    let p = get(m, key)
+    if (p) return *p
+    return fallback
+}
+template<K, V> bool has(map_t<K, V> & m, K key) => get(m, key) != null
+template<K, V> V * operator[](map_t<K, V> & m, K key)   // inserts a zero value when missing
+{
+    if (!has(m, key)) { V zero; set(m, key, zero) }
+    return &m.vals[__slot(m, key)]
+}
+template<K, V> bool remove(map_t<K, V> & m, K key)
+{
+    if (m.count == 0) return false
+    let mask = m.cap - 1
+    let i = __slot(m, key)
+    if (!m.used[i]) return false
+    __key_drop(m.keys[i])
+    m.used[i] = 0
+    m.count--
+    let j = i
+    for (;;)   // shift the rest of the run back over the hole
+    {
+        j = (j + 1) & mask
+        if (!m.used[j]) break
+        let h = (int)(__hash__(m.keys[j]) & (uint)mask)
+        if (j > i ? (h <= i || h > j) : (h <= i && h > j))
+        {
+            m.keys[i] = m.keys[j]
+            m.vals[i] = m.vals[j]
+            m.used[i] = 1
+            m.used[j] = 0
+            i = j
+        }
+    }
+    return true
+}
+
+// ---- special functions of the std types -------------------------------------------
+// the python style protocol (manual 8.9): for-in calls __iter__ / __next__,
+// len() __len__, `x in c` __contains__, print and f-strings __str__, and a
+// struct in a condition __bool__ (or __len__ != 0).
+
+// strings: for (c in s) gives each char; "ab" in s and 'a' in s search s
+struct __str_iter_t { const char * at }
+__str_iter_t __iter__(const char * s) => __str_iter_t{s}
+const char * __next__(__str_iter_t & it)
+{
+    if (*it.at == '\0') return null
+    let p = it.at
+    it.at++
+    return p
+}
+bool __contains__(const char * s, const char * sub) => index_of(s, sub) >= 0
+bool __contains__(const char * s, char c) => index_of(s, c) >= 0
+
+// how an element looks inside a printed container: strings quoted
+void __repr_add(__sb_t & b, char * s) { __sb_char(b, '"'); __sb_add(b, s); __sb_char(b, '"') }
+template<T> void __repr_add(__sb_t & b, T x) { let s = to_str(x); __sb_add(b, s); free(s) }
+
+template<T> int __len__(vec_t<T> & v) => v.count
+template<T> struct __vec_iter_t { T * at; T * end }
+template<T> __vec_iter_t<T> __iter__(vec_t<T> & v) => __vec_iter_t<T>{v.items, v.items + v.count}
+template<T> T * __next__(__vec_iter_t<T> & it)
+{
+    if (it.at == it.end) return null
+    let p = it.at
+    it.at++
+    return p
+}
+template<T> bool __contains__(vec_t<T> & v, T x)
+{
+    for (let i = 0; i < v.count; i++) if (key_eq(v.items[i], x)) return true
+    return false
+}
+template<T> char * __str__(vec_t<T> & v)   // [1, 2, 3]
+{
+    __sb_t b = {0}
+    __sb_char(b, '[')
+    for (let i = 0; i < v.count; i++)
+    {
+        if (i > 0) __sb_add(b, ", ")
+        __repr_add(b, v.items[i])
+    }
+    __sb_char(b, ']')
+    return __sb_finish(b)
+}
+
+template<K, V> int __len__(map_t<K, V> & m) => m.count
+template<K, V> bool __contains__(map_t<K, V> & m, K key) => has(m, key)
+template<K, V> struct __map_iter_t { map_t<K, V> * m; int i }
+template<K, V> __map_iter_t<K, V> __iter__(map_t<K, V> & m) => __map_iter_t<K, V>{&m, 0}
+template<K, V> K * __next__(__map_iter_t<K, V> & it)   // the keys, in table order
+{
+    while (it.i < it.m->cap)
+    {
+        let i = it.i
+        it.i++
+        if (it.m->used[i]) return &it.m->keys[i]
+    }
+    return null
+}
+template<K, V> char * __str__(map_t<K, V> & m)   // {"a": 1, "b": 2}
+{
+    __sb_t b = {0}
+    __sb_char(b, '{')
+    let first = true
+    for (let i = 0; i < m.cap; i++)
+        if (m.used[i])
+        {
+            if (!first) __sb_add(b, ", ")
+            first = false
+            __repr_add(b, m.keys[i])
+            __sb_add(b, ": ")
+            __repr_add(b, m.vals[i])
+        }
+    __sb_char(b, '}')
+    return __sb_finish(b)
 }
 
 // ---- dynamic libraries ------------------------------------------------------------

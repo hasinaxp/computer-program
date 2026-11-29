@@ -1,0 +1,13 @@
+[hi there] true true 5
+MIXED 1 mixed 1 a::b::c
+3.2500 -1500.000000 0.000125 true 12345678901234567741440.000000
+4 [a] [] [ccc]
+a | bb |  | ccc
+100 0 1 100 100 100 99
+-5 0 -5 0
+1 2 99 3
+apple fig pear
+5 the=3 and=2 dog=-1 true false
+4 false 1
+5000 true
+panic: vec index 500 out of range (count 99)

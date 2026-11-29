@@ -46,6 +46,19 @@ for src in examples/*.cp tests/programs/*.cp; do
 done
 done
 
+# tests/errors/: programs that must not compile. the first line says what the
+# error must contain:  // expect: <text>
+for src in tests/errors/*.cp; do
+    want=$(head -1 "$src" | sed 's|^// expect: ||')
+    if ./cpc "$src" -o build/err_test 2> build/err.txt; then
+        echo "FAIL $src (compiled, expected: $want)"; fail=$((fail + 1))
+    elif grep -qF "$want" build/err.txt; then
+        echo "PASS $src"; pass=$((pass + 1))
+    else
+        echo "FAIL $src"; cat build/err.txt; fail=$((fail + 1))
+    fi
+done
+
 echo "----"
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

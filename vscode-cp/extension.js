@@ -270,6 +270,7 @@ function parseDoc(doc) {
     if (cached && cached.version === doc.version && cached.fromDoc) return cached;
     const p = parseFile(doc.getText());
     p.version = doc.version; p.fromDoc = true; p.uri = doc.uri;
+    if (!cached || cached.includes.map((x) => x.name).join() !== p.includes.map((x) => x.name).join()) scopeCache.clear();
     index.set(key, p);
     return p;
 }
@@ -322,7 +323,16 @@ function resolveInclude(name, fromPath) {
 }
 
 // the files visible from `file`: itself, its includes (transitively), and std
+const scopeCache = new Map(); // file -> { at, files }
 function scopeFiles(file) {
+    const hit = scopeCache.get(file);
+    if (hit && Date.now() - hit.at < 2000) return hit.files;
+    const files = computeScope(file);
+    scopeCache.set(file, { at: Date.now(), files });
+    return files;
+}
+
+function computeScope(file) {
     const seen = new Set(), order = [];
     const visit = (f) => {
         if (!f || seen.has(f)) return;
@@ -380,13 +390,10 @@ function enclosing(p, offset) {
     return null;
 }
 
-function findLocal(p, offset, name) {
-    const fn = enclosing(p, offset);
-    if (!fn) return null;
-    const s = p.s, re = new RegExp(`\\b${name}\\b`, 'g');
-    re.lastIndex = fn.range[0];
-    let best = null, m;
-    while ((m = re.exec(s)) && m.index < offset) {
+// is the identifier `name` at `at` a declaration? -> { name, type, at, line }
+function declAt(s, at, name) {
+    {
+        const m = { index: at };
         const ls = s.lastIndexOf('\n', m.index) + 1;
         const before = s.slice(ls, m.index), after = s.slice(m.index + name.length, m.index + name.length + 80);
         let type = null, mm;
@@ -399,8 +406,21 @@ function findLocal(p, offset, name) {
             && !NOT_TYPES.has(mm[1].trim().split(/\s/)[0]) && !/[.\w]$/.test(before.slice(0, mm.index).trimEnd())) {
             type = mm[1].trim();
         }
-        if (type !== null && !(m.index === fn.sel[0])) best = { name, type, at: m.index, line: s.slice(ls, s.indexOf('\n', m.index) >>> 0).trim() };
+        if (type === null) return null;
+        const le = s.indexOf('\n', at);
+        return { name, type, at, line: s.slice(ls, le < 0 ? s.length : le).trim() };
     }
+}
+
+function findLocal(p, offset, name) {
+    if (!/^[A-Za-z_]\w*$/.test(name)) return null; // operator+ etc.
+    const fn = enclosing(p, offset);
+    if (!fn) return null;
+    const re = new RegExp(`\\b${name}\\b`, 'g');
+    re.lastIndex = fn.range[0];
+    let best = null, m;
+    while ((m = re.exec(p.s)) && m.index < offset)
+        if (m.index !== fn.sel[0]) best = declAt(p.s, m.index, name) || best;
     return best;
 }
 
@@ -601,9 +621,9 @@ const providers = {
                 re.lastIndex = fn.range[0];
                 let m;
                 while ((m = re.exec(p.s)) && m.index < offset) {
-                    if (seen.has(m[1])) continue;
-                    const l = findLocal(p, m.index + m[1].length, m[1]);
-                    if (l && l.at === m.index) {
+                    if (seen.has(m[1]) || m.index === fn.sel[0]) continue;
+                    const l = declAt(p.s, m.index, m[1]);
+                    if (l) {
                         seen.add(m[1]);
                         const t = typeof l.type === 'object' ? '' : l.type;
                         const it = new vscode.CompletionItem({ label: m[1], description: t }, vscode.CompletionItemKind.Variable);
@@ -715,11 +735,14 @@ function check(doc, diagnostics) {
         running.delete(file);
         if (e.code === 'ENOENT') warnMissing();
     });
+    let killed = false;
+    child.kill = ((kill) => (...a) => { killed = true; return kill.apply(child, a); })(child.kill);
     const timer = setTimeout(() => child.kill(), 10000);
     child.on('close', (code, signal) => {
         clearTimeout(timer);
         if (running.get(file) === child) running.delete(file);
-        if (signal || doc.version !== version) return; // superseded
+        if (killed || doc.isClosed || doc.version !== version) return; // superseded
+        if (signal) err = `error: cpc crashed (${signal}) while checking this file`;
         for (const u of foreign.get(file) || []) diagnostics.delete(u);
         foreign.set(file, []);
         const mine = [];
@@ -727,6 +750,10 @@ function check(doc, diagnostics) {
             let m = /^(.*?):(\d+):(\d+): error: (.*)$/.exec(line);
             let target = file, l = 0, c = 0, msg;
             if (m) { target = path.resolve(path.dirname(file), m[1]); l = +m[2] - 1; c = Math.max(0, +m[3] - 1); msg = m[4]; }
+            if (target === file && l < doc.lineCount) { // cpc counts bytes; vscode counts utf-16 units
+                const bytes = Buffer.from(doc.lineAt(l).text, 'utf8');
+                if (bytes.length !== doc.lineAt(l).text.length) c = bytes.subarray(0, c).toString('utf8').length;
+            }
             else if ((m = /^error: (.*)$/.exec(line))) msg = m[1];
             else continue;
             const pos = new vscode.Position(l, c);
@@ -821,6 +848,11 @@ function activate(context) {
         if (vscode.workspace.getConfiguration('cp').get('checkOnType')) schedule(e.document, vscode.workspace.getConfiguration('cp').get('checkDelay'));
     }));
     sub(vscode.workspace.onDidCloseTextDocument((d) => {
+        clearTimeout(timers.get(d.uri.fsPath));
+        const c = running.get(d.uri.fsPath);
+        if (c) c.kill();
+        for (const u of foreign.get(d.uri.fsPath) || []) diagnostics.delete(u);
+        foreign.delete(d.uri.fsPath);
         diagnostics.delete(d.uri);
         index.delete(d.uri.fsPath); // re-read from disk next time
     }));
@@ -834,7 +866,7 @@ function activate(context) {
     const watcher = vscode.workspace.createFileSystemWatcher('**/*.cp');
     watcher.onDidCreate((u) => parsePath(u.fsPath));
     watcher.onDidChange((u) => parsePath(u.fsPath));
-    watcher.onDidDelete((u) => index.delete(u.fsPath));
+    watcher.onDidDelete((u) => { index.delete(u.fsPath); scopeCache.clear(); });
     sub(watcher);
 }
 
