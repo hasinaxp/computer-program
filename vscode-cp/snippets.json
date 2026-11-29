@@ -1,0 +1,19 @@
+{
+  "main": { "prefix": "main", "body": ["int main()", "{", "\t$0", "\treturn 0", "}"] },
+  "function": { "prefix": "fn", "body": ["${1:int} ${2:name}(${3:int x})", "{", "\t$0", "}"] },
+  "expression function": { "prefix": "fne", "body": ["${1:name}(${2:int x}) => ${0:x}"] },
+  "struct": { "prefix": "struct", "body": ["struct ${1:name}_t", "{", "\t${2:int} ${3:field}", "}"] },
+  "tagged union": { "prefix": "union", "body": ["enum ${1:name} { ${2:a}(${3:int v}), ${4:b} }"] },
+  "template": { "prefix": "template", "body": ["template<${1:T}> ${2:T} ${3:name}(${1:T} ${4:x})", "{", "\t$0", "}"] },
+  "if": { "prefix": "if", "body": ["if (${1:cond})", "{", "\t$0", "}"] },
+  "if else": { "prefix": "ife", "body": ["if (${1:cond})", "{", "\t$2", "}", "else", "{", "\t$0", "}"] },
+  "while": { "prefix": "while", "body": ["while (${1:cond})", "{", "\t$0", "}"] },
+  "for": { "prefix": "for", "body": ["for (let ${1:i} = 0; $1 < ${2:n}; $1++)", "{", "\t$0", "}"] },
+  "for in": { "prefix": "forin", "body": ["for (${1:x} in ${2:xs})", "{", "\t$0", "}"] },
+  "match": { "prefix": "match", "body": ["match (${1:value})", "{", "\t${2:member}(${3:v}) => $4", "\telse => $0", "}"] },
+  "switch": { "prefix": "switch", "body": ["switch (${1:value})", "{", "\tcase ${2:0}:", "\t\t$0", "\t\tbreak", "\tdefault:", "\t\tbreak", "}"] },
+  "defer": { "prefix": "defer", "body": ["defer ${0:free(p)}"] },
+  "lambda": { "prefix": "lambda", "body": ["(${1:int a}) => ${0:a}"] },
+  "print f-string": { "prefix": "pf", "body": ["print(f\"${1:x} = {${2:x}}\")"] },
+  "include": { "prefix": "include", "body": ["include \"${1:std}\""] }
+}

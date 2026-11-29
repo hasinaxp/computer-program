@@ -68,6 +68,12 @@ Beyond the kernels above:
 Debugging the compiler itself: `--emit-tokens`, `--emit-ast`, `--emit-ir` print
 each stage and stop. `--safe` compiles in runtime bounds and null checks.
 
+**Editor support:** `vscode-cp/` is a VS Code extension (highlighting, live
+errors, outline, go to definition, hover, completion, signature help, F5 to
+run). It checks with `cpc file.cp --check --stdin` (type check only, the text
+of the main file comes from stdin). Install:
+`cd vscode-cp && npx @vscode/vsce package && code --install-extension cp-language-0.1.0.vsix`.
+
 ---
 
 ## The language in five minutes

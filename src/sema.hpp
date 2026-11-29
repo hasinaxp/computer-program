@@ -235,6 +235,7 @@ struct constant_t { const char * name; int64_t value; }; // enum members
 
 // --safe: insert bounds / null checks at every risky access
 static bool g_safe_mode = false;
+static bool g_check_only = false; // --check: a file without main (a library) is fine
 
 struct sema_t
 {

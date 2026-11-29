@@ -1,0 +1,44 @@
+{
+  "name": "cp-language",
+  "displayName": "computer program (.cp)",
+  "description": "Syntax highlighting, live diagnostics, outline, go to definition, hover, completion and signature help for the computer program language",
+  "version": "0.1.0",
+  "publisher": "computer-program",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://example.invalid/computer-program" },
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages", "Snippets", "Linters"],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "languages": [{
+      "id": "cp",
+      "aliases": ["computer program", "cp"],
+      "extensions": [".cp"],
+      "configuration": "./language-configuration.json"
+    }],
+    "grammars": [{
+      "language": "cp",
+      "scopeName": "source.cp",
+      "path": "./syntaxes/cp.tmLanguage.json"
+    }],
+    "snippets": [{ "language": "cp", "path": "./snippets.json" }],
+    "commands": [
+      { "command": "cp.run", "title": "cp: Compile and Run Current File", "icon": "$(play)" },
+      { "command": "cp.showIR", "title": "cp: Show IR of Current File" }
+    ],
+    "menus": {
+      "editor/title": [{ "command": "cp.run", "when": "editorLangId == cp", "group": "navigation" }]
+    },
+    "keybindings": [{ "command": "cp.run", "key": "f5", "when": "editorLangId == cp && !inDebugMode" }],
+    "configuration": {
+      "title": "computer program",
+      "properties": {
+        "cp.compilerPath": { "type": "string", "default": "", "description": "Path to cpc. Empty: look for cpc in the workspace roots, then next to the file and upward, then on PATH." },
+        "cp.checkOnType": { "type": "boolean", "default": true, "description": "Check the file with cpc --check while typing (otherwise only on open/save)." },
+        "cp.checkDelay": { "type": "number", "default": 400, "description": "Milliseconds to wait after typing before checking." },
+        "cp.extraArgs": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Extra cpc arguments for checking and running (e.g. --safe, --lib dir)." }
+      }
+    }
+  }
+}

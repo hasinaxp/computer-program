@@ -3,7 +3,7 @@
 //
 //  usage:
 //      cpc file.cp [-o out] [-O0] [--emit-tokens] [--emit-ast] [--emit-ir]
-//                  [--lib dir] [--no-std]
+//                  [--lib dir] [--no-std] [--check] [--stdin]
 //
 //  pipeline (one header per stage, see src/):
 //      preprocess -> lex -> ast -> ir -> compile_linux (x86-64 ELF)
@@ -34,7 +34,19 @@ static void usage()
     printf("  --emit-ir          print the intermediate representation and stop\n");
     printf("  --lib <dir>        extra directory to search for includes\n");
     printf("  --no-std           do not preload the standard library\n");
+    printf("  --check            stop after type checking (no output file)\n");
+    printf("  --stdin            read the main file's text from stdin (editors)\n");
     exit(1);
+}
+
+static char * read_stdin()
+{
+    size_t cap = 1 << 16, n = 0, got;
+    char * buf = (char *)malloc(cap);
+    while ((got = fread(buf + n, 1, cap - n - 1, stdin)) > 0)
+        if ((n += got) + 1 == cap) buf = (char *)realloc(buf, cap *= 2);
+    buf[n] = 0;
+    return buf;
 }
 
 int main(int argc, char ** argv)
@@ -47,7 +59,8 @@ int main(int argc, char ** argv)
 #else
     bool windows = false;
 #endif
-    bool emit_tokens = false, emit_ast = false, emit_ir = false, no_std = false;
+    bool emit_tokens = false, emit_ast = false, emit_ir = false, no_std = false,
+         check = false, from_stdin = false;
 
     for (int i = 1; i < argc; i++)
     {
@@ -67,6 +80,8 @@ int main(int argc, char ** argv)
         else if (str_eq(argv[i], "--emit-ast"))    emit_ast = true;
         else if (str_eq(argv[i], "--emit-ir"))     emit_ir = true;
         else if (str_eq(argv[i], "--no-std"))      no_std = true;
+        else if (str_eq(argv[i], "--check"))       check = g_check_only = true;
+        else if (str_eq(argv[i], "--stdin"))       from_stdin = true;
         else if (argv[i][0] == '-') usage();
         else in_path = argv[i];
     }
@@ -78,6 +93,7 @@ int main(int argc, char ** argv)
     pp.lib_dir = lib_dir;
     g_lib_dir  = lib_dir;
     pp.no_std  = no_std;
+    if (from_stdin) pp.main_src = read_stdin();
     list_t<token_t> tokens = preprocess_file(pp, in_path);
 
     if (emit_tokens)
@@ -99,6 +115,7 @@ int main(int argc, char ** argv)
 
     // 3. semantic analysis + ir
     ir_t * ir = generate_ir(program);
+    if (check) return 0;
     if (g_optimize) inline_program(ir);
     renumber_labels(ir); // dense label ids per function from here on
     if (g_optimize) optimize_program(ir);

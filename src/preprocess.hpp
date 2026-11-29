@@ -37,6 +37,7 @@ struct preprocessor_t
     list_t<macro_t>      macros;
     const char *         lib_dir;     // where std.cp / thread.cp live
     bool                 no_std;
+    char *               main_src;    // --stdin: the main file's text (editors)
 };
 
 // entry point: load `path`, preprocess it (with the std prelude), and return
@@ -170,7 +171,8 @@ static void pp_process(preprocessor_t & pp, const char * path, list_t<token_t> &
     if (pp_already_included(pp, path)) return;
     push(pp.included, (const char *)str_dup(path));
 
-    char * src = read_entire_file(path);
+    char * src = pp.main_src ? pp.main_src : read_entire_file(path);
+    pp.main_src = 0; // std is preprocessed first, so steer it past std
     if (!src) fatal("cannot read file '%s'", path);
 
     source_file_t * file = allocate<source_file_t>(g_arena);
@@ -180,6 +182,17 @@ static void pp_process(preprocessor_t & pp, const char * path, list_t<token_t> &
     list_t<token_t> tokens = lex_file(file);
     pp_process_tokens(pp, tokens, path, out);
     free(tokens.items);
+}
+
+static bool same_file(const char * a, const char * b)
+{
+#ifdef _WIN32
+    char ra[1024], rb[1024];
+    return _fullpath(ra, a, sizeof(ra)) && _fullpath(rb, b, sizeof(rb)) && _stricmp(ra, rb) == 0;
+#else
+    char ra[4096], rb[4096];
+    return realpath(a, ra) && realpath(b, rb) && strcmp(ra, rb) == 0;
+#endif
 }
 
 static list_t<token_t> preprocess_file(preprocessor_t & pp, const char * path)
@@ -192,7 +205,10 @@ static list_t<token_t> preprocess_file(preprocessor_t & pp, const char * path)
         char * std_path = pp_resolve_path(pp, "std", dir_of(path));
         if (!std_path) fatal("cannot find standard library 'std.cp' (searched next to "
                              "your file, in --lib dir, and in <compiler>/lib)");
-        pp_process(pp, std_path, out);
+        char * main_src = pp.main_src;
+        pp.main_src = 0;
+        if (!same_file(std_path, path)) pp_process(pp, std_path, out); // editing std itself
+        pp.main_src = main_src;
     }
 
     pp_process(pp, path, out);

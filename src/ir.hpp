@@ -1026,10 +1026,8 @@ static ir_t * generate_ir(ast_node_t * program)
     for (int i = 0; i < sema.func_srcs.count; i++)
         if (str_eq(sema.func_srcs[i]->name, "main") && !sema.func_srcs[i]->template_params.count)
             main_src = sema.func_srcs[i];
-    if (!main_src) fatal("no 'main' function found");
-
-    func_inst_t * main_inst = get_instance(sema, main_src, no_bindings, main_src->pos);
-    sema.ir->main_index = main_inst->index;
+    if (!main_src && !g_check_only) fatal("no 'main' function found");
+    if (main_src) sema.ir->main_index = get_instance(sema, main_src, no_bindings, main_src->pos)->index;
 
     // std's runtime hooks: __runtime_init installs the crash handler at startup,
     // __on_crash prints the stack trace (both optional, both plain .cp code)

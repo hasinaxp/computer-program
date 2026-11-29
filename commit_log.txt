@@ -1,22 +1,15 @@
-language: tagged unions + match + ?, closures, inferred result types, T{...}, _on_destroy
+tooling: VS Code extension (vscode-cp/), cpc --check / --stdin
 
-- tagged unions: `enum shape { circle(float r), rect(float w, float h), empty }`
-  (also templates: `template<T> enum result { ok(T v), err(char * m) }`); members
-  built by name, template args from the values or the destination type
-- match (expression or statement): arms bind references, exhaustiveness checked,
-  jump table from 4 members; `x?` unwraps the first member or returns the
-  same-named member of the function's result type (defers run)
-- closures: lambdas capture enclosing locals by reference; function values are
-  records [code, captures...] (plain functions: 8 bytes before their code),
-  CALL_PTR passes the record in r11 (PUSH_RT 3 reads it); capturing lambdas
-  can't escape (ownership checks); fn(...) -> T fits fn(...) -> void
-- inferred result types: `square(int x) => x * x` / block bodies (scratch
-  generation; self-recursion needs a written type)
-- `T{...}` values anywhere; `{...}` as a struct argument and in `return {...}`
-- _on_destroy(T&): locals / by-value params destroyed at every scope exit,
-  structs destroy fields, arrays elements; copies out of locals move (alive
-  flags); errors for moving out of fields/refs/globals, moves in loops, use
-  after move, temporaries used in place; zero cost for other types
-- codegen: function entries 16 byte aligned (the record sits in the padding)
-- tests: less_types, closures, unions, destroy
-- docs: manual (8.1, 8.5, 11.3, IR table, tagged unions, 9.7), README
+- cpc --check: stops after semantic analysis (no output file); a file
+  without main (a library such as lib/net.cp) is fine in this mode
+- checking std.cp itself skips the std prelude (else the buffer was ignored)
+- cpc --stdin: the main file's text comes from stdin, its path still names
+  it (errors, include search), so editors can check unsaved buffers
+- vscode-cp/: grammar (f-string holes, unions, templates, lambdas), language
+  config, snippets; extension.js: live diagnostics via cpc --check --stdin
+  (errors in included files point at the include), outline, workspace
+  symbols, go to definition (overloads, fields, enum members, locals,
+  include "x"), references, hover with // docs, completion (locals, scope
+  through includes + std, struct fields + UFCS after `.`), signature help,
+  F5 compile + run, "cp: Show IR"
+- README: editor support
