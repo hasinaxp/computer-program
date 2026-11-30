@@ -178,7 +178,7 @@ int main()
 - **`match`** arms name union members bare or qualified:
   `circle(r) =>` and `geometry.circle(r) =>` both work.
 - **std** is always loaded and unprefixed (`print`, `len`, `alloc`, ...).
-  `lib/ds.cp`, `lib/math.cp`, `lib/thread.cp`, `lib/net.cp`, `lib/time.cp` are ordinary modules:
+  `lib/ds.cp`, `lib/math.cp`, `lib/regex.cp`, `lib/thread.cp`, `lib/net.cp`, `lib/time.cp` are ordinary modules:
   `import "thread"` then `thread.spawn(f, 1)`, `m.lock()`.
 - **Locals** can't take the name of a module imported in their file: pick
   another name or import it `as` something else.
@@ -1547,6 +1547,43 @@ print(math.pow(math.big(2), 100) % 1000007)  // temporaries are fine: a + b * c
 | `ds.set<T>` | hash set: `add(x)` (`true` when new) `has remove clear union_with intersect_with subtract is_subset`; keys as in `ds.map`; frees everything at scope exit |
 | `ds.data_view<T>` | a borrowed slice `{items, count}`: `ds.view(p, n)`, `ds.view(v)` (a vector), `ds.view("text")`, `slice(lo, hi)` (on a view or a vector) `find starts_with ends_with sort reverse binary_search to_vector`, `==`; `d[i]` is bounds checked. Owns nothing: valid while its owner lives and isn't resized. `data_view<char>` is a string view: prints as its text, `to_str(d)` copies it, `ds.split_view(s, sep)` cuts `s` (a string or a view) into views without allocating |
 | `ds.deque<T>` | ring buffer, O(1) at both ends and by index: `push_back push_front pop_back pop_front front back` (pointers) `clear`; `d[i]` is bounds checked; frees its buffer at scope exit |
+
+`import "regex"` (lib/regex.cp) adds regular expressions with Python's `re`
+syntax:
+- characters and classes: `.`, `[abc]`, `[^a-z]`, `\d \w \s \D \W \S`;
+- anchors: `\b \B ^ $`;
+- groups and alternatives: `( )`, `(?: )`, `|`;
+- repeats: `* + ? {n} {n,} {,m} {n,m}`, and their lazy forms with `?` after;
+- `(?i)` at the very start ignores case.
+
+There are no backreferences, and `^` / `$` mean the start and end of the
+whole string. Matching takes at most (pattern size × text length) steps, so a
+pattern like `(a+)+$` can't hang the way it does in Python or Perl. The
+engine keeps a visited set over a backtracking instruction list (RE2's
+"bit state").
+
+| function | notes |
+|---|---|
+| `regex.compile(pat)` → `regex.pattern` | a bad pattern stops the program with what is wrong; `regex.is_valid(pat)` checks first; frees itself |
+| `re.search(s)` / `re.search(s, from)` → `regex.found` | the leftmost match: `if (m)`, `m.group(i)` (a fresh string, `""` for a group that didn't take part), `m.start(i)` `m.end(i)` (-1 for none), `m.count` (groups + 1), `print(m)` |
+| `re.test(s)` · `re.full(s)` | a match anywhere · the whole string matches |
+| `re.matches(s)` | every match, for `for (let m in ...)` |
+| `re.find_all(s)` · `re.count(s)` | the matched texts (a `ds.vector<char *>`, `free_all`) · how many |
+| `re.replace(s, with)` | a fresh string; `\1` .. `\9` (`\0`: the whole match) in `with` insert groups |
+| `re.split(s)` | the text between matches (`free_all`) |
+| `regex.test(pat, s)` · `regex.replace(pat, s, with)` | one-off: compile, use, free |
+
+```c
+import "regex"
+
+let re = regex.compile("(\\w+)@(\\w+)\\.com")
+let m = re.search("mail bob@example.com today")
+if (m) print(m.group(1), m.group(2), m.start(), m.end())   // bob example 5 20
+print(regex.compile("-?\\d+").find_all("x=10, y=-3"))       // ["10", "-3"]
+print(regex.replace("(\\w+)=(\\w+)", "a=1 b=2", "\\2=\\1"))  // 1=a 2=b
+for (let w in regex.compile("\\b\\w").matches("the quick fox")) print(w.start(), w)   // 0 t, 4 q, 10 f
+regex.compile("a(b")                                       // panic: regex: missing ) at 3 in 'a(b'
+```
 
 ```c
 print("x =", x, "pt =", p, 2.5)          // x = 3 pt = (1, 2) 2.500000

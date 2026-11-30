@@ -1,7 +1,7 @@
 # Library cheatsheet
 
 Every public function in `lib/`. `std` is in every program automatically; the
-others are modules: `ds` (data structures), `thread`, `net`, `time`. `import
+others are modules: `ds` (data structures), `math`, `regex`, `thread`, `net`, `time`. `import
 "time"` and call `time.now_utc()` (or `from "time" import now_utc`). Any function can be called UFCS style:
 `v.push(3)` is `push(v, 3)`.
 
@@ -511,6 +511,34 @@ print(q, q[1], *q.back())             // [1, 2] 2 2
 ```
 
 ---
+
+## import "regex"
+
+Python's `re` syntax: `. [a-z] [^0-9] \d \w \s \b ^ $ ( ) (?: ) | * + ? {n,m}`,
+lazy `*? +? ??`, `(?i)` first to ignore case. No backreferences. Never
+exponential: at most pattern × text steps.
+
+| function | what |
+|---|---|
+| `regex.compile(pat)` | a `regex.pattern`; a bad pattern stops the program |
+| `regex.is_valid(pat)` | check a pattern from a user first |
+| `re.search(s)` / `re.search(s, from)` | a `regex.found`: `if (m)` `m.group(i)` `m.start(i)` `m.end(i)` `print(m)` |
+| `re.test(s)` / `re.full(s)` | matches somewhere / matches all of `s` |
+| `for (let m in re.matches(s))` | every match |
+| `re.find_all(s)` / `re.count(s)` | matched texts (`free_all`) / how many |
+| `re.replace(s, with)` | `\1`..`\9`, `\0` in `with` insert groups |
+| `re.split(s)` | the text between matches (`free_all`) |
+| `regex.test(pat, s)` / `regex.replace(pat, s, with)` | one-off |
+
+```c
+import "regex"
+
+let email = regex.compile("(\\w+)@(\\w+)\\.com")
+let m = email.search("mail bob@example.com")
+if (m) print(m.group(1), m.start())               // bob 5
+print(regex.replace("\\s+", "a   b  c", " "))        // a b c
+print(regex.compile("[,;]\\s*").split("a, b;c"))     // ["a", "b", "c"]
+```
 
 ## import "thread"
 

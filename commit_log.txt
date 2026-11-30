@@ -1,29 +1,24 @@
-packages: a folder with _package.cp, python style; README front page
+regex: lib/regex.cp, python's re syntax, never exponential
 
-- preprocess: a folder holding _package.cp is a package. import "geo" loads
-  geo/_package.cp (a package wins over geo.cp); its files are geo.<file>, nested
-  packages geo.solid.<file>. loading any module of a package loads _package.cp
-  first (and a parent package before a child one).
-- dotted access walks modules: geo.shapes.area; a submodule nobody imported
-  loads on first use (its tokens go after everything, not mid-statement).
-- re-exports: a module's `from` imports are visible through it (_package.cp's
-  from "shapes" import area -> geo.area, from "geo" import area).
-  from "geo" import shapes binds a submodule. "geo.shapes" == "geo/shapes".
-- relative imports: "." this package, ".shapes", "..", "..util" (next to the
-  file only). import binds the module's last name (import "." -> geo).
-- _names are private to the package (every file in it and in nested packages),
-  not just the file. "cannot find module" says when a folder lacks _package.cp.
-- module registry (g_modules: path, prefix, package, folder, file) replaces
-  pp.modules; sema's bare_name / ufcs module lookup use the last dot
-  (geo.shapes.point_t).
-- fixes: macros now expand in f-string holes; a spliced file's first token
-  starts a line (a module starting with a declaration after an import failed to
-  parse); `return` restoring moved-state read past its saved list when the
-  return added a hidden local (crash).
-- tests: tests/programs/packages.cp + tests/programs/geo/ (re-exports, nested
-  package, first-use loading, relative imports, package-private names);
-  errors/package_private.cp, errors/package_missing.cp.
-- docs: manual 2.2 Packages (macros now 2.3), cheatsheet "Modules and packages",
-  README rewritten front page (pitch, badges, showcase program, highlights,
-  quick start, contents), packages in its modules section, std RESULT in the
-  tagged union example, stale f-string macro limit removed.
+- lib/regex.cp (import "regex"): . [abc] [^a-z] \d \w \s \D \W \S \b \B ^ $
+  ( ) (?: ) | * + ? {n} {n,} {,m} {n,m}, lazy forms, (?i), escapes. no
+  backreferences; ^ $ are the whole string's ends.
+- engine: the pattern compiles to a small instruction list (char, any, set,
+  split, jmp, save, ...; relative jumps so a{n,m} just copies the atom), run by
+  backtracking with an explicit stack and a visited bitset over (instruction,
+  position) - re2's "bit state": python's leftmost-first answer, at most
+  pattern * text steps ((a+)+$ is instant; python hangs). one bitset per
+  string, reused across a find_all / replace / split.
+- api: regex.compile(pat) (a bad pattern panics with what and where;
+  regex.is_valid first for user input), re.search(s[, from]) -> regex.found
+  (if (m), m.group(i), m.start(i), m.end(i), print(m)), re.test, re.full,
+  for (let m in re.matches(s)), re.find_all, re.count, re.replace (\0-\9),
+  re.split, one-off regex.test(pat, s) / regex.replace(pat, s, with).
+  the matches() iterator owns a copy of the pattern, so
+  regex.compile(p).matches(s) is safe.
+- preprocess: `import "x"` that finds the importing file itself is an error
+  naming the problem (a test called regex.cp imported itself and got a
+  baffling overload error).
+- tests: tests/programs/regexes.cp (cases checked against python's re).
+- docs: manual (after the ds table), cheatsheet `import "regex"`, README
+  section + highlights + project structure.

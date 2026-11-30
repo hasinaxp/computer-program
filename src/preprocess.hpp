@@ -379,6 +379,9 @@ static void pp_process_tokens(preprocessor_t & pp, list_t<token_t> & tokens,
                 error_at(arg.pos, "cannot find module '%s'%s", arg.str_val,
                          f ? " (the folder is not a package: add a _package.cp to it)" : "");
             }
+            if (str_eq(canon_path(full), canon_path(file->path)))
+                error_at(arg.pos, "import \"%s\" finds this file itself: rename the file (it hides "
+                                  "any module of that name in lib/)", arg.str_val);
             module_t * mod = pp_module(pp, full, out, arg.pos);
             const char * prefix = mod->prefix;
             i += 2;

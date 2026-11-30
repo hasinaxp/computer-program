@@ -1,0 +1,35 @@
+(\w+)@(\w+)\.com | mail bob@example.com today -> 5..20 bob@example.com [5,8] [9,16]
+a|ab | xab -> 1..2 a
+(a|ab)(c|bcd)(d*) | abcd -> 0..4 abcd [0,1] [1,4] [4,4]
+<.+?> | <a><b> -> 0..3 <a>
+<.+> | <a><b> -> 0..6 <a><b>
+a{2,3} | aaaa -> 0..3 aaa
+a{2,3}? | aaaa -> 0..2 aa
+x{2}y{1,} | xxxyy -> 1..5 xxyy
+[^a-c]+ | abcdefabc -> 3..6 def
+[\d.]+ | pi is 3.14! -> 6..10 3.14
+[a\-z]+ | b-az -> 1..4 -az
+^\s*(\S+)\s*$ |    word   -> 0..9    word   [3,7]
+\bfox\b | foxes fox -> 6..9 fox
+\Bo\B | on top -> 4..5 o
+(?i)HELLO (w)orld | say hello World -> 4..15 hello World [10,11]
+(a)|(b) | b -> 0..1 b [-1,-1] [0,1]
+(?:ab)+c | ababc -> 0..5 ababc
+a{,2} | a{,2} -> 0..1 a
+ | abc -> 0..0 
+$ | abc -> 3..3 
+(a+)+$ | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab -> none
+colou?r | the color -> 4..9 color
+\t\n | a	
+b -> 1..3 	
+
+["10", "-3", "42"] 4
+true false true
+1=a 2=b -a-b-c-
+["a", "b", "c", "d"] ["", "lead"]
+0 t
+4 q
+10 f
+false false false true
+true false
+panic: regex: missing ) at 3 in 'a(b'

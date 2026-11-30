@@ -69,7 +69,8 @@ fib(30) = 832040
 - **Modules and packages** the Python way: `import "geo"`, `geo.shapes.area`,
   `_package.cp`, relative imports, `_private` names.
 - **The library is written in the language itself:**
-  - core: strings, files, processes, data structures, bigint math and time;
+  - core: strings, files, processes, data structures, regular expressions,
+    bigint math and time;
   - concurrency: TCP sockets and real kernel threads;
   - runtime: a dynamic library loader and crash stack traces.
 - **Two targets from any host:** static Linux ELF over raw syscalls, and
@@ -100,7 +101,7 @@ sh scripts/compile.sh                 # builds ./cpc (any C++14 compiler)
 - [Building the compiler](#building-the-compiler) · [Performance](#performance)
 - [The language in five minutes](#the-language-in-five-minutes)
 - [Modules and packages](#modules-and-packages) · [Errors without ceremony](#errors-without-ceremony)
-- [The standard library](#the-standard-library-libstdcp)
+- [The standard library](#the-standard-library-libstdcp) · [Regular expressions](#regular-expressions-libregexcp)
 - [Project structure](#project-structure) · [How the backend works](#how-the-backend-works)
 - [Design notes & limits](#design-notes--limits-honest-section)
 
@@ -624,6 +625,22 @@ v.sort()                                 // or v.sort((float a, float b) => a > 
 print(v[0], v.count, v.binary_search(2.5))
 ```
 
+### Regular expressions (lib/regex.cp)
+
+Python's `re` syntax, without the exponential blowup: matching takes at most
+pattern × text steps, so `(a+)+$` answers at once where Python never finishes.
+
+```c
+import "regex"
+
+let re = regex.compile("(\\w+)@(\\w+)\\.com")
+let m = re.search("mail bob@example.com today")
+if (m) print(m.group(1), m.group(2), m.start())             // bob example 5
+print(regex.compile("-?\\d+").find_all("x=10, y=-3"))         // ["10", "-3"]
+print(regex.replace("(\\w+)=(\\w+)", "a=1 b=2", "\\2=\\1"))    // 1=a 2=b
+for (let w in regex.compile("\\b\\w").matches("the fox")) print(w)   // t, f
+```
+
 ### Variadic functions
 
 ```c
@@ -791,6 +808,7 @@ lib/
     thread.cp            threads + mutexes (in .cp)
     time.cp              dates, clocks, timers (in .cp)
     net.cp               tcp/ip sockets (in .cp)
+    regex.cp             regular expressions, python syntax, never exponential (in .cp)
 examples/                eighteen programs covering every feature
 tests/run_tests.sh       golden-output test suite (both builds)
 tests/programs/          programs pinning down semantics the optimizer must keep
