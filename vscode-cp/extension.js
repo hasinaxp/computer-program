@@ -14,8 +14,9 @@ const os = require('os');
 
 const KEYWORDS = ['if', 'else', 'while', 'for', 'in', 'return', 'break', 'continue', 'struct', 'let',
     'switch', 'case', 'default', 'sizeof', 'match', 'true', 'false', 'null', 'template', 'operator',
-    'fn', 'import', 'from', 'as', 'define', 'defer', 'enum', 'const', 'typedef'];
-const TYPES = ['int', 'uint', 'float', 'char', 'bool', 'void', 'byte', 'bytes'];
+    'fn', 'import', 'from', 'as', 'define', 'defer', 'enum', 'const', 'typedef', 'extern'];
+const TYPES = ['int', 'uint', 'float', 'char', 'bool', 'void', 'byte', 'bytes',
+               'int8', 'int16', 'int32', 'uint16', 'uint32', 'float32'];
 const NOT_TYPES = new Set(['return', 'else', 'case', 'if', 'while', 'for', 'in', 'match', 'defer',
     'switch', 'default', 'break', 'continue', 'sizeof', 'true', 'false', 'null', 'import', 'from', 'define']);
 const KEYWORD_DOCS = {
@@ -35,6 +36,9 @@ const KEYWORD_DOCS = {
     int: '64 bit signed integer.', uint: '64 bit unsigned integer.', float: '64 bit double.',
     char: '8 bit character (note: `\'a\'` literals are int).', byte: '8 bit unsigned.', bool: 'true / false.',
     bytes: 'Byte buffer type.', void: 'No value.',
+    int8: '8 bit signed (C\'s signed char).', int16: '16 bit signed (C\'s short).', int32: '32 bit signed (C\'s int).',
+    uint16: '16 bit unsigned.', uint32: '32 bit unsigned (C\'s unsigned).', float32: '32 bit float (C\'s float).',
+    extern: '`extern "lib" { ... }`: C functions from a library; `extern fn(...) -> T`: a C function pointer.',
 };
 
 // ---------------------------------------------------------------------------

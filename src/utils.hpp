@@ -107,6 +107,7 @@ struct source_file_t
     const char * module;               // its names' prefix ("geometry"), 0 for the main file and std
     list_t<name_pair_t> imports;       // import "x" [as a]: alias -> module prefix ("" = main file)
     list_t<name_pair_t> froms;         // from "x" import n: n -> qualified name
+    bool         is_lib;               // in a library directory: its functions compile only when used
 };
 
 // where a token came from. every token / ast node keeps one of these so any

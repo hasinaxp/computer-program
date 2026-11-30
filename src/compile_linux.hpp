@@ -26,6 +26,7 @@
 
 #include "ir.hpp"
 #include "x64.hpp"
+#include "link.hpp"
 
 #ifdef __linux__
 #include <sys/stat.h>
@@ -49,6 +50,10 @@ struct fixup_t
         RT_SIGRET_ABS64, // address of the sigreturn trampoline
         DATA_REL32,      // rip relative data reference (disp32 ends the instruction)
         RT_THREAD_ABS64, // windows only: address of the thread entry trampoline
+        C_ENTRY_ABS64,   // address of C entry ir->c_entries[target] (a callback)
+        C_INIT_REL32,    // linux: the linked C code's constructor runner (link.hpp)
+        C_IMPORT_ABS64,  // address of the slot holding C function ir->c_imports[target]
+                         //   (linux: its GOT entry; windows: its IAT entry)
     } kind;
     int     pos;    // where in the code buffer to patch
     int64_t target; // function index / data offset / bss offset / label id
@@ -71,7 +76,21 @@ struct codegen_t
     list_t<int>     inl_end;
     list_t<int>     inl_func;            // ... and which function (innermost first)
     bool *          regcall;             // optimized: functions taking arguments in registers
+    bool *          import_live;         // per ir->c_imports: bound (a weak one may not be)
+    int *           entry_offsets;       // per ir->c_entries: its code
 };
+
+#define NO_REG         (-1)
+// a memory operand: [base + idx * scale + disp]; base / idx may be NO_REG
+struct mem_t
+{
+    int     base;
+    int     idx;
+    int     scale;
+    int32_t disp;
+};
+
+static mem_t M(int base, int32_t disp) { mem_t m = { base, NO_REG, 1, disp }; return m; }
 
 static void b1(codegen_t & cg, uint8_t v) { push(cg.code, v); }
 static void b4(codegen_t & cg, uint32_t v) { for (int i = 0; i < 4; i++) b1(cg, (uint8_t)(v >> (i * 8))); }
@@ -127,18 +146,6 @@ static void x_lea_rax_rbp(codegen_t & cg, int32_t disp)
     b4(cg, (uint32_t)disp);
 }
 
-static void x_load_rax_from_rax(codegen_t & cg, int size)
-{
-    if (size == 1) B(REX_W, OP_ESC, OP2_MOVZX8, MODRM(MOD_IND, RAX, RAX)); // movzx rax, byte [rax]
-    else           B(REX_W, OP_MOV_LOAD, MODRM(MOD_IND, RAX, RAX));        // mov rax, [rax]
-}
-
-static void x_store_rax_to_rcx(codegen_t & cg, int size)
-{
-    if (size == 1) B(OP_MOV8_STORE, MODRM(MOD_IND, RAX, RCX));       // mov [rcx], al
-    else           B(REX_W, OP_MOV_STORE, MODRM(MOD_IND, RAX, RCX)); // mov [rcx], rax
-}
-
 static void x_test_rax(codegen_t & cg)      { B(REX_W, OP_TEST, MODRM_RR(RAX, RAX)); }
 static void x_movzx_eax_al(codegen_t & cg)  { B(OP_ESC, OP2_MOVZX8, MODRM_RR(RAX, RAX)); }
 static void x_setcc_al(codegen_t & cg, int cc) { B(OP_ESC, (uint8_t)(OP2_SETCC + cc), MODRM_RR(0, RAX)); }
@@ -148,8 +155,14 @@ static void x_sub_rsp(codegen_t & cg, int32_t n) { B(REX_W, OP_GRP1_IMM32, MODRM
 
 // windows emitters, defined in compile_windows.hpp
 static void w_stack_probe(codegen_t & cg, int frame);
-static void w_call_ms_abi(codegen_t & cg, int nargs);
-static void w_push_import(codegen_t & cg, int index);
+static void gen_call_c(codegen_t & cg, ir_ins_t & ins);
+static void gen_c_entries(codegen_t & cg);
+static void o_load(codegen_t & cg, int size, int dst, mem_t m, bool sign = false);
+static void o_store(codegen_t & cg, int size, int src, mem_t m);
+static void o_sext(codegen_t & cg, int bits, int r);
+static void o_load_f32(codegen_t & cg, int x, mem_t m);
+static void o_store_f32(codegen_t & cg, int tmp, int x, mem_t m);
+static void o_round_f32(codegen_t & cg, int xd, int xs);
 
 // sub rsp, frame - on windows a frame of a page or more is probed page by page
 static void x_alloc_frame(codegen_t & cg, int frame)
@@ -402,14 +415,30 @@ static void gen_ins(codegen_t & cg, ir_func_t * fn, ir_ins_t & ins,
 
         case IR_LOAD:
             x_pop_rax(cg);
-            x_load_rax_from_rax(cg, (int)ins.a);
+            if (ins.b & LD_F32) { o_load_f32(cg, XMM0, M(RAX, 0)); x_movq_rax_xmm0(cg); }
+            else o_load(cg, (int)ins.a, RAX, M(RAX, 0), (ins.b & LD_SIGNED) != 0);
             x_push_rax(cg);
             break;
 
         case IR_STORE:
             x_pop_rcx(cg); // address
             x_pop_rax(cg); // value
-            x_store_rax_to_rcx(cg, (int)ins.a);
+            if (ins.b & LD_F32) { x_movq_xmm0_rax(cg); o_store_f32(cg, XMM1, XMM0, M(RCX, 0)); }
+            else o_store(cg, (int)ins.a, RAX, M(RCX, 0));
+            x_push_rax(cg);
+            break;
+
+        case IR_SEXT:
+            x_pop_rax(cg);
+            o_sext(cg, (int)ins.a, RAX);
+            x_push_rax(cg);
+            break;
+
+        case IR_F32:
+            x_pop_rax(cg);
+            x_movq_xmm0_rax(cg);
+            o_round_f32(cg, XMM0, XMM0);
+            x_movq_rax_xmm0(cg);
             x_push_rax(cg);
             break;
 
@@ -551,7 +580,24 @@ static void gen_ins(codegen_t & cg, ir_func_t * fn, ir_ins_t & ins,
         case IR_PUSH_RT: // runtime anchor address, or 0 when this target lacks it
         {
             if (ins.a == 3) { x_push(cg, R11); break; } // a closure's record (r11 on entry)
-            if (ins.a == 4) { w_push_import(cg, (int)ins.b); break; } // only emitted for windows
+            if (ins.a == 6) // a C entry (a callback's address)
+            {
+                B(REX_W, OP_MOV_IMM + RAX);
+                add_fixup(cg, fixup_t::C_ENTRY_ABS64, ins.b);
+                b8(cg, 0);
+                x_push_rax(cg);
+                break;
+            }
+            if (ins.a == 4) // a C function's address (0: a weak import this program doesn't bind)
+            {
+                if (!cg.import_live[ins.b]) { B(OP_XOR, MODRM_RR(RAX, RAX)); x_push_rax(cg); break; }
+                B(REX_W, OP_MOV_IMM + RAX);
+                add_fixup(cg, fixup_t::C_IMPORT_ABS64, ins.b);
+                b8(cg, 0);
+                B(REX_W, OP_MOV_LOAD, MODRM(MOD_IND, RAX, RAX)); // mov rax, [rax]
+                x_push_rax(cg);
+                break;
+            }
             if (ins.a == 5)                                           // the windows thread entry
             {
                 if (!cg.windows) { B(OP_XOR, MODRM_RR(RAX, RAX)); x_push_rax(cg); break; }
@@ -610,23 +656,7 @@ static void gen_ins(codegen_t & cg, ir_func_t * fn, ir_ins_t & ins,
             B(PFX_REP, OP_STOSB);          // rep stosb
             break;
 
-        case IR_CALL_ABI: // call C code: args into sysv registers, aligned stack
-        {
-            if (cg.windows) { w_call_ms_abi(cg, (int)ins.a); break; }
-            x_pop_rax(cg); // function address
-            static const int arg_regs[6] = { RDI, RSI, RDX, RCX, R8, R9 };
-            for (int i = (int)ins.a - 1; i >= 0; i--)
-                x_pop(cg, arg_regs[i]);
-            B(REX_W | REX_B, OP_MOV_STORE, MODRM_RR(RSP, R10));    // mov r10, rsp
-            B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_AND, RSP), (uint8_t)-16); // and rsp, -16
-            x_push(cg, R10);                                       // push r10
-            B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_SUB, RSP), 8);     // sub rsp, 8    (keep 16 alignment)
-            B(OP_GRP5, MODRM_RR(EXT_CALL, RAX));                   // call rax
-            B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_ADD, RSP), 8);     // add rsp, 8
-            x_pop(cg, RSP);                                        // pop rsp       (restore)
-            x_push_rax(cg);
-            break;
-        }
+        case IR_CALL_C: gen_call_c(cg, ins); break;
     }
 }
 
@@ -668,9 +698,29 @@ static void gen_func_code(codegen_t & cg, int index)
 // _start and the elf container
 // ============================================================================
 
-static void gen_start(codegen_t & cg)
+// call C function ir->c_imports[i] (arguments already in registers, rsp aligned)
+static void x_call_import(codegen_t & cg, int i)
+{
+    B(REX_W, OP_MOV_IMM + RAX);
+    add_fixup(cg, fixup_t::C_IMPORT_ABS64, i);
+    b8(cg, 0);                                                  // mov rax, &slot
+    B(OP_GRP5, MODRM(MOD_IND, EXT_CALL, RAX));                  // call [rax]
+}
+
+// the program entry. a dynamic program (one using shared libraries) is
+// entered by the system loader after it has loaded and started them, with rdx
+// = its cleanup function: registered with libc, and the program ends through
+// libc's exit, so C's buffered output is flushed and library destructors run.
+static void gen_start(codegen_t & cg, int c_exit, int c_atexit, bool c_inits)
 {
     ir_t * ir = cg.ir;
+    if (c_atexit >= 0)
+    {
+        B(REX_W, OP_MOV_STORE, MODRM_RR(RDX, RDI));             // mov rdi, rdx
+        B(OP_XOR, MODRM_RR(RSI, RSI));                          // xor esi, esi
+        B(OP_XOR, MODRM_RR(RDX, RDX));                          // xor edx, edx
+        x_call_import(cg, c_atexit);                            // __cxa_atexit(rtld_fini, 0, 0)
+    }
     B(OP_XOR, MODRM_RR(RBP, RBP));                              // xor ebp, ebp
     B(REX_W, OP_MOV_LOAD, MODRM(MOD_IND, RAX, RSP), SIB_RSP);   // mov rax, [rsp]      (argc)
     B(REX_W, OP_LEA, MODRM(MOD_DISP8, RCX, RSP), SIB_RSP, 8);   // lea rcx, [rsp+8]    (argv)
@@ -692,6 +742,13 @@ static void gen_start(codegen_t & cg)
 
     x_push(cg, RAX);                 // push rax (argc)
     x_push(cg, RCX);                 // push rcx (argv)   -> main(argc, argv)
+
+    if (c_inits)                     // linked C code's constructors (.init_array) first
+    {
+        B(OP_CALL_REL32);
+        add_fixup(cg, fixup_t::C_INIT_REL32, 0);
+        b4(cg, 0);
+    }
 
     B(OP_CALL_REL32);
     add_fixup(cg, fixup_t::FUNC_REL32, ir->init_index);
@@ -718,8 +775,176 @@ static void gen_start(codegen_t & cg)
         x_pop(cg, RAX);
     }
     B(REX_W, OP_MOV_STORE, MODRM_RR(RAX, RDI)); // mov rdi, rax  (exit code = main's return)
+    if (c_exit >= 0) { x_call_import(cg, c_exit); return; } // libc's exit(code): rsp is as on entry
     x_mov_r32_imm(cg, RAX, SYS_EXIT_GROUP);     // mov eax, SYS_exit_group (ends every thread)
     B(OP_ESC, OP2_SYSCALL);                     // syscall
+}
+
+// which C imports the program binds: every strong one; a weak one when the C
+// runtime is there anyway (linux: in every dynamic program, the system's
+// libraries are always there to bind; windows: from kernel32, in every program,
+// or a dll the program imports from itself)
+static bool * c_imports_live(ir_t * ir, bool windows)
+{
+    int n = ir->c_imports.count;
+    bool * live = allocate<bool>(g_arena, n + 1);
+    bool dynamic = false;
+    for (int i = 0; i < n; i++)
+        if (!ir->c_imports[i].weak) { live[i] = true; dynamic |= !c_is_static_lib(ir->c_imports[i].lib); }
+    for (int i = 0; i < n; i++)
+    {
+        const c_import_t & w = ir->c_imports[i];
+        if (!w.weak) continue;
+        live[i] = windows ? str_eq(w.lib, "kernel32.dll") : dynamic;
+        for (int j = 0; j < n && !live[i]; j++) live[i] = !ir->c_imports[j].weak && str_eq(ir->c_imports[j].lib, w.lib);
+    }
+    return live;
+}
+
+// ---- dynamic linking --------------------------------------------------------
+// what the system loader (ld-linux) reads: the libraries to load, the symbols
+// to look up, and where to write their addresses (one GOT slot per import,
+// bound when the program starts). all of it lives in the data segment.
+
+struct elf_dynamic_t
+{
+    list_t<uint8_t> bytes;    // the block, placed at `vaddr`
+    uint64_t        vaddr;
+    uint64_t        interp, interp_size, dynamic, dynamic_size;
+    uint64_t *      slot;     // per c_import: its GOT slot's address (0: not bound)
+};
+
+static void put_u(list_t<uint8_t> & b, uint64_t v, int n) { for (int k = 0; k < n; k++) push(b, (uint8_t)(v >> (8 * k))); }
+
+// "$ORIGIN/../lib": `to_dir` as seen from the executable's directory
+static const char * origin_path(const char * out_path, const char * to_dir)
+{
+    char from[4096], to[4096];
+    const char * slash = strrchr(out_path, '/');
+    const char * od = slash ? str_dup(out_path, (int)(slash - out_path)) : ".";
+    if (!realpath(*od ? od : "/", from) || !realpath(to_dir, to)) return to_dir;
+    size_t common = 0;
+    for (size_t i = 0; from[i] && from[i] == to[i]; i++)
+        if (from[i + 1] == 0 ? (to[i + 1] == 0 || to[i + 1] == '/') : from[i + 1] == '/' && (to[i + 1] == '/' || to[i + 1] == 0)) common = i + 1;
+    if (str_eq(from, "/")) common = 0;
+    sb_t sb = {};
+    sb_append(sb, "$ORIGIN");
+    for (const char * c = from + common; *c; c++) if (*c == '/') sb_append(sb, "/..");
+    sb_append(sb, to + common);
+    return sb_finish(sb);
+}
+
+// copy: per c_import, where a data object the loader copies into the
+// executable lives (0: a function, bound through its GOT slot)
+static elf_dynamic_t build_elf_dynamic(ir_t * ir, bool * live, const uint64_t * copy, const uint64_t * copy_size,
+                                       uint64_t vaddr, const char * out_path)
+{
+    elf_dynamic_t d = {};
+    d.vaddr = vaddr;
+    d.slot = allocate<uint64_t>(g_arena, ir->c_imports.count + 1);
+    list_t<uint8_t> & b = d.bytes;
+    const char * interp = "/lib64/ld-linux-x86-64.so.2"; // the x86-64 ABI's loader path
+
+    // the string table: libraries, symbols, the run path
+    sb_t str = {};
+    sb_append_char(str, 0);
+    list_t<int> needed = {};
+    list_t<const char *> libs = {};
+    int * name_at = allocate<int>(g_arena, ir->c_imports.count + 1);
+    int nsym = 1; // symbol 0 is the null symbol
+    int * sym_of = allocate<int>(g_arena, ir->c_imports.count + 1);
+    for (int i = 0; i < ir->c_imports.count; i++)
+    {
+        if (!live[i] || c_is_static_lib(ir->c_imports[i].lib)) continue;
+        const c_import_t & c = ir->c_imports[i];
+        bool seen = false;
+        for (int k = 0; k < libs.count; k++) seen |= str_eq(libs[k], c.lib);
+        if (!seen) { push(libs, c.lib); push(needed, str.len); sb_append(str, c.lib); sb_append_char(str, 0); }
+        name_at[i] = str.len;
+        sb_append(str, c.name); sb_append_char(str, 0);
+        sym_of[i] = nsym++;
+    }
+    int runpath = 0;
+    if (ir->c_runpath.count)
+    {
+        runpath = str.len;
+        for (int k = 0; k < ir->c_runpath.count; k++)
+        {
+            if (k) sb_append_char(str, ':');
+            sb_append(str, origin_path(out_path, ir->c_runpath[k]));
+        }
+        sb_append_char(str, 0);
+    }
+
+    // layout: interp, strings, symbols, hash, relocations, GOT, dynamic
+    #define ALIGN8() while (b.count % 8) push(b, (uint8_t)0)
+    d.interp = vaddr + (uint64_t)b.count; d.interp_size = strlen(interp) + 1;
+    for (const char * c = interp; ; c++) { push(b, (uint8_t)*c); if (!*c) break; }
+    uint64_t strtab = vaddr + (uint64_t)b.count;
+    for (int i = 0; i < str.len; i++) push(b, (uint8_t)str.data[i]);
+    ALIGN8();
+    uint64_t symtab = vaddr + (uint64_t)b.count;
+    put_u(b, 0, 24);                                     // the null symbol
+    for (int i = 0; i < ir->c_imports.count; i++)
+    {
+        if (!sym_of[i]) continue;
+        put_u(b, (uint64_t)name_at[i], 4);               // st_name
+        if (copy && copy[i]) // defined here: the loader copies the library's data to it, and binds everyone to it
+        {
+            push(b, (uint8_t)0x11); push(b, (uint8_t)0);  // global object
+            put_u(b, 0xfff1, 2);                          // SHN_ABS
+            put_u(b, copy[i], 8); put_u(b, copy_size[i], 8);
+            continue;
+        }
+        push(b, (uint8_t)(ir->c_imports[i].weak ? 0x22 : 0x12)); // st_info: (weak|global) << 4 | func
+        push(b, (uint8_t)0);                             // st_other
+        put_u(b, 0, 2);                                  // st_shndx: undefined
+        put_u(b, 0, 8); put_u(b, 0, 8);                  // st_value, st_size
+    }
+    uint64_t hash = vaddr + (uint64_t)b.count;           // one bucket: a chain through every symbol
+    put_u(b, 1, 4); put_u(b, (uint64_t)nsym, 4);
+    put_u(b, (uint64_t)(nsym - 1), 4);
+    for (int k = 0; k < nsym; k++) put_u(b, (uint64_t)(k ? k - 1 : 0), 4);
+    ALIGN8();
+    uint64_t rela = vaddr + (uint64_t)b.count;
+    int ncopies = 0;
+    for (int i = 0; i < ir->c_imports.count; i++) ncopies += sym_of[i] && copy && copy[i] ? 1 : 0;
+    uint64_t got = rela + 24 * (uint64_t)(nsym - 1 + ncopies);
+    for (int i = 0, k = 0; i < ir->c_imports.count; i++)
+    {
+        if (!sym_of[i]) continue;
+        d.slot[i] = got + 8 * (uint64_t)k++;
+        put_u(b, d.slot[i], 8);                          // r_offset
+        put_u(b, (uint64_t)sym_of[i] << 32 | 6, 8);      // r_info: R_X86_64_GLOB_DAT
+        put_u(b, 0, 8);                                  // r_addend
+    }
+    int ncopy = 0;
+    for (int i = 0; i < ir->c_imports.count; i++)
+    {
+        if (!sym_of[i] || !copy || !copy[i]) continue;
+        put_u(b, copy[i], 8);                            // r_offset: the copy
+        put_u(b, (uint64_t)sym_of[i] << 32 | 5, 8);      // R_X86_64_COPY
+        put_u(b, 0, 8);
+        ncopy++;
+    }
+    put_u(b, 0, 8 * (nsym - 1));                         // the GOT
+    d.dynamic = vaddr + (uint64_t)b.count;
+    #define DYN(tag, val) do { put_u(b, (uint64_t)(tag), 8); put_u(b, (uint64_t)(val), 8); } while (0)
+    for (int k = 0; k < needed.count; k++) DYN(1, needed[k]);   // DT_NEEDED
+    if (runpath) DYN(29, runpath);                              // DT_RUNPATH
+    DYN(4, hash);                                               // DT_HASH
+    DYN(5, strtab); DYN(10, str.len);                           // DT_STRTAB, DT_STRSZ
+    DYN(6, symtab); DYN(11, 24);                                // DT_SYMTAB, DT_SYMENT
+    DYN(7, rela); DYN(8, 24 * (nsym - 1 + ncopy)); DYN(9, 24); // DT_RELA, DT_RELASZ, DT_RELAENT
+    DYN(30, 8);                                                 // DT_FLAGS: DF_BIND_NOW
+    DYN(0x6ffffffb, 1);                                         // DT_FLAGS_1: DF_1_NOW
+    DYN(21, 0);                                                 // DT_DEBUG (the loader fills it)
+    DYN(0, 0);                                                  // DT_NULL
+    d.dynamic_size = vaddr + (uint64_t)b.count - d.dynamic;
+    #undef DYN
+    #undef ALIGN8
+    free(str.data); free(needed.items); free(libs.items);
+    return d;
 }
 
 // the kernel invokes signal handlers with the system v abi; this trampoline
@@ -811,8 +1036,26 @@ static void compile_to_elf(ir_t * ir, const char * out_path)
     cg.func_offsets  = allocate<int>(g_arena, ir->funcs.count);
     cg.label_offsets = allocate<int>(g_arena, ir->label_count ? ir->label_count : 1);
 
+    // C object files and archives: read and resolved now (they may need
+    // shared libraries: new imports), placed after the code is generated
+    link_t L = {};
+    link_load(L, ir);
+
+    // a program using shared libraries is dynamic: the loader binds them, and
+    // libc starts and ends it (see gen_start)
+    cg.import_live = c_imports_live(ir, false);
+    bool dynamic = false;
+    for (int i = 0; i < ir->c_imports.count; i++) dynamic |= cg.import_live[i] && !c_is_static_lib(ir->c_imports[i].lib);
+    int c_exit = -1, c_atexit = -1;
+    if (dynamic)
+    {
+        c_exit   = c_import_index(ir, "libc.so.6", "exit", false);
+        c_atexit = c_import_index(ir, "libc.so.6", "__cxa_atexit", false);
+        cg.import_live = c_imports_live(ir, false);
+    }
+
     // ---- code ----
-    gen_start(cg);
+    gen_start(cg, c_exit, c_atexit, L.inits.count > 0);
     for (int i = 0; i < ir->funcs.count; i++)
     {
         if (!ir->funcs[i]->is_defined)
@@ -820,18 +1063,53 @@ static void compile_to_elf(ir_t * ir, const char * out_path)
         gen_func_code(cg, i);
     }
     gen_crash_trampolines(cg);
+    gen_c_entries(cg);
 
     // ---- layout ----
-    int      code_size  = cg.code.count;
+    // code: ours, then the linked C code. data: strings, the function table,
+    // linked C data, the dynamic linking block. bss: our globals, then C's
+    int      funcs_end  = cg.code.count;
+    link_layout(L, ir);
+    int      ltext_off  = (cg.code.count + 15) & ~15;
+    int      code_size  = ltext_off + L.text.count;
     uint64_t data_off   = (uint64_t)((0x1000 + code_size + 0xfff) & ~0xfff);
     uint64_t data_vaddr = BASE + data_off;
 
     // ---- the function table (for stack traces): appended after string data ----
     int table_off = (ir->data.len + 15) & ~15;
-    list_t<uint8_t> table = build_func_table(cg, CODE_VADDR, data_vaddr + (uint64_t)table_off, code_size);
-    int      data_size  = table_off + table.count;
+    list_t<uint8_t> table = build_func_table(cg, CODE_VADDR, data_vaddr + (uint64_t)table_off, funcs_end);
+    int      ldata_off  = (table_off + table.count + 15) & ~15;
+    int      data_size  = ldata_off + L.data.count;
+    int      dyn_off    = (data_size + 15) & ~15;
+    uint64_t * copy = allocate<uint64_t>(g_arena, ir->c_imports.count + 1);
+    uint64_t * copy_size = allocate<uint64_t>(g_arena, ir->c_imports.count + 1);
+    elf_dynamic_t dyn = {};
+    if (dynamic) // (its size first: the bss comes after it)
+    {
+        for (int i = 0; i < L.syms.count; i++) if (L.syms[i].copy >= 0) copy[L.syms[i].import] = 1;
+        dyn = build_elf_dynamic(ir, cg.import_live, copy, copy_size, data_vaddr + (uint64_t)dyn_off, out_path);
+        data_size = dyn_off + dyn.bytes.count;
+    }
     uint64_t bss_vaddr  = (data_vaddr + data_size + 15) & ~15ull;
-    uint64_t bss_size   = (uint64_t)(ir->globals_size ? ir->globals_size : 8);
+    uint64_t globals    = (uint64_t)((ir->globals_size + 15) & ~15);
+    uint64_t bss_size   = globals + L.bss;
+    if (!bss_size) bss_size = 8;
+    if (L.any)
+    {
+        link_place(L, CODE_VADDR + (uint64_t)ltext_off, data_vaddr + (uint64_t)ldata_off, bss_vaddr + globals);
+        if (dynamic)
+        {
+            for (int i = 0; i < L.syms.count; i++)
+                if (L.syms[i].copy >= 0)
+                {
+                    copy[L.syms[i].import] = L.bss_vaddr + (uint64_t)L.syms[i].copy;
+                    copy_size[L.syms[i].import] = L.syms[i].size;
+                }
+            free(dyn.bytes.items);
+            dyn = build_elf_dynamic(ir, cg.import_live, copy, copy_size, data_vaddr + (uint64_t)dyn_off, out_path);
+        }
+        link_relocate(L, ir, dyn.slot);
+    }
 
     // ---- apply fixups ----
     for (int i = 0; i < cg.fixups.count; i++)
@@ -869,6 +1147,21 @@ static void compile_to_elf(ir_t * ir, const char * out_path)
                 patch32(cg, f.pos, (uint32_t)(addr - (CODE_VADDR + (uint64_t)f.pos + 4)));
                 break;
             }
+            case fixup_t::C_ENTRY_ABS64:
+            {
+                uint64_t addr = CODE_VADDR + (uint64_t)cg.entry_offsets[f.target];
+                for (int k = 0; k < 8; k++) cg.code[f.pos + k] = (uint8_t)(addr >> (k * 8));
+                break;
+            }
+            case fixup_t::C_INIT_REL32:
+                patch32(cg, f.pos, (uint32_t)(ltext_off + L.init_stub - (f.pos + 4)));
+                break;
+            case fixup_t::C_IMPORT_ABS64:
+            {
+                uint64_t addr = c_is_static_lib(ir->c_imports[f.target].lib) ? L.import_slot[f.target] : dyn.slot[f.target];
+                for (int k = 0; k < 8; k++) cg.code[f.pos + k] = (uint8_t)(addr >> (k * 8));
+                break;
+            }
             case fixup_t::RT_TABLE_ABS64:
             case fixup_t::RT_CRASH_ABS64:
             case fixup_t::RT_SIGRET_ABS64:
@@ -899,7 +1192,9 @@ static void compile_to_elf(ir_t * ir, const char * out_path)
 
     const int ELFCLASS64 = 2, ELFDATA2LSB = 1, EV_CURRENT = 1, ELFOSABI_SYSV = 0;
     const int ET_EXEC = 2, EM_X86_64 = 0x3e;
-    const int PT_LOAD = 1, PF_X = 1, PF_W = 2, PF_R = 4;
+    const int PT_LOAD = 1, PT_DYNAMIC = 2, PT_INTERP = 3, PF_X = 1, PF_W = 2, PF_R = 4;
+    const uint32_t PT_GNU_STACK = 0x6474e551;
+    int phnum = dynamic ? 5 : 3;
     const int EHDR_SIZE = 64, PHDR_SIZE = 56;
 
     // elf header (64 bytes)
@@ -913,8 +1208,15 @@ static void compile_to_elf(ir_t * ir, const char * out_path)
     W8(EHDR_SIZE);                         // phoff: right after this header
     W8(0);                                 // shoff (no sections)
     W4(0);                                 // flags
-    W2(EHDR_SIZE); W2(PHDR_SIZE); W2(2);   // ehsize, phentsize, phnum
+    W2(EHDR_SIZE); W2(PHDR_SIZE); W2(phnum); // ehsize, phentsize, phnum
     W2(0); W2(0); W2(0);                   // shentsize, shnum, shstrndx
+
+    if (dynamic) // the loader to run: it must come before the loadable segments
+    {
+        W4(PT_INTERP); W4(PF_R);
+        W8(data_off + (dyn.interp - data_vaddr)); W8(dyn.interp); W8(dyn.interp);
+        W8(dyn.interp_size); W8(dyn.interp_size); W8(1);
+    }
 
     // phdr 1: headers + code, R+X
     W4(PT_LOAD); W4(PF_R | PF_X);
@@ -930,12 +1232,33 @@ static void compile_to_elf(ir_t * ir, const char * out_path)
     W8((bss_vaddr + bss_size) - data_vaddr); // memsz includes bss
     W8(0x1000);
 
+    if (dynamic)
+    {
+        W4(PT_DYNAMIC); W4(PF_R | PF_W);
+        W8(data_off + (dyn.dynamic - data_vaddr)); W8(dyn.dynamic); W8(dyn.dynamic);
+        W8(dyn.dynamic_size); W8(dyn.dynamic_size); W8(8);
+    }
+
+    // a stack that is not executable
+    W4(PT_GNU_STACK); W4(PF_R | PF_W);
+    W8(0); W8(0); W8(0); W8(0); W8(0); W8(16);
+
     while (wr.code.count < 0x1000) W1(0);
     for (int i = 0; i < cg.code.count; i++) W1(cg.code[i]);
+    while (wr.code.count < 0x1000 + ltext_off) W1(0xCC);
+    for (int i = 0; i < L.text.count; i++) W1(L.text[i]);
     while ((uint64_t)wr.code.count < data_off) W1(0);
     for (int i = 0; i < ir->data.len; i++) W1((uint8_t)ir->data.data[i]);
     while ((uint64_t)wr.code.count < data_off + (uint64_t)table_off) W1(0);
     for (int i = 0; i < table.count; i++) W1(table[i]);
+    while ((uint64_t)wr.code.count < data_off + (uint64_t)ldata_off) W1(0);
+    for (int i = 0; i < L.data.count; i++) W1(L.data[i]);
+    if (dynamic)
+    {
+        while ((uint64_t)wr.code.count < data_off + (dyn.vaddr - data_vaddr)) W1(0);
+        for (int i = 0; i < dyn.bytes.count; i++) W1(dyn.bytes[i]);
+        free(dyn.bytes.items);
+    }
 
     write_file_bytes(out_path, wr.code);
     free(wr.code.items);
@@ -962,7 +1285,6 @@ static void compile_to_elf(ir_t * ir, const char * out_path)
 #define OP2_BT_IMM     0xBA  // bt/bts/btr/btc r/m, imm8 (/ext)
 #define EXT_XOR        6
 #define EXT_BTC        7
-#define NO_REG         (-1)
 
 #define SIB(ss, idx, base) ((uint8_t)(((ss) << 6) | (LO3(idx) << 3) | LO3(base)))
 #define TWO(op2) (0x0F00 | (op2))
@@ -972,16 +1294,6 @@ static uint32_t reg_bit(int r) { return r >= 0 ? 1u << r : 0; }
 static bool fits_i32(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
 static bool fits_i8(int64_t v)  { return v >= -128 && v <= 127; }
 
-// a memory operand: [base + idx * scale + disp]; base / idx may be NO_REG
-struct mem_t
-{
-    int     base;
-    int     idx;
-    int     scale;
-    int32_t disp;
-};
-
-static mem_t M(int base, int32_t disp) { mem_t m = { base, NO_REG, 1, disp }; return m; }
 
 // REX: w = 64-bit operand; reg / index / base extension bits. `byte_reg`
 // names a register used as 8 bits: spl/bpl/sil/dil need a REX prefix.
@@ -1054,22 +1366,46 @@ static void o_mov_ri(codegen_t & cg, int r, int64_t v, bool flags_ok)
     b8(cg, (uint64_t)v);
 }
 
-static void o_load(codegen_t & cg, int size, int dst, mem_t m)
+// load `size` bytes (1, 2, 4, 8) into dst, zero or sign extended to 64 bits
+static void o_load(codegen_t & cg, int size, int dst, mem_t m, bool sign)
 {
-    if (size == 1) e_rm(cg, TWO(OP2_MOVZX8), false, dst, m); // movzx r32, byte [m]
-    else           e_rm(cg, OP_MOV_LOAD, true, dst, m);
+    switch (size)
+    {
+        case 1:  e_rm(cg, TWO(sign ? OP2_MOVSX8 : OP2_MOVZX8), sign, dst, m); break;   // movsx r64 / movzx r32, byte
+        case 2:  e_rm(cg, TWO(sign ? OP2_MOVSX16 : OP2_MOVZX16), sign, dst, m); break; // ..., word
+        case 4:  e_rm(cg, sign ? OP_MOVSXD : OP_MOV_LOAD, sign, dst, m); break;        // movsxd / mov r32 (zero extends)
+        default: e_rm(cg, OP_MOV_LOAD, true, dst, m); break;
+    }
 }
 
 static void o_store(codegen_t & cg, int size, int src, mem_t m)
 {
-    if (size == 1) e_rm(cg, OP_MOV8_STORE, false, src, m, src);
-    else           e_rm(cg, OP_MOV_STORE, true, src, m);
+    switch (size)
+    {
+        case 1:  e_rm(cg, OP_MOV8_STORE, false, src, m, src); break;
+        case 2:  b1(cg, PFX_66); e_rm(cg, OP_MOV_STORE, false, src, m); break;
+        case 4:  e_rm(cg, OP_MOV_STORE, false, src, m); break;
+        default: e_rm(cg, OP_MOV_STORE, true, src, m); break;
+    }
 }
 
 static void o_store_imm(codegen_t & cg, int size, mem_t m, int32_t v)
 {
-    if (size == 1) { e_rm(cg, OP_MOV8_IMM, false, 0, m); b1(cg, (uint8_t)v); }
-    else           { e_rm(cg, OP_MOV_IMM32, true, 0, m); b4(cg, (uint32_t)v); }
+    switch (size)
+    {
+        case 1:  e_rm(cg, OP_MOV8_IMM, false, 0, m); b1(cg, (uint8_t)v); break;
+        case 2:  b1(cg, PFX_66); e_rm(cg, OP_MOV_IMM32, false, 0, m); b1(cg, (uint8_t)v); b1(cg, (uint8_t)(v >> 8)); break;
+        case 4:  e_rm(cg, OP_MOV_IMM32, false, 0, m); b4(cg, (uint32_t)v); break;
+        default: e_rm(cg, OP_MOV_IMM32, true, 0, m); b4(cg, (uint32_t)v); break;
+    }
+}
+
+// sign extend the low `bits` (8, 16, 32) of r to 64 bits, in place
+static void o_sext(codegen_t & cg, int bits, int r)
+{
+    if (bits == 8)       e_rr(cg, TWO(OP2_MOVSX8), true, r, r, r);
+    else if (bits == 16) e_rr(cg, TWO(OP2_MOVSX16), true, r, r);
+    else                 e_rr(cg, OP_MOVSXD, true, r, r);
 }
 
 // alu r, imm  (ext: EXT_ADD / EXT_OR / EXT_AND / EXT_SUB / EXT_XOR / EXT_CMP)
@@ -1138,6 +1474,19 @@ static void o_sse_rip(codegen_t & cg, int prefix, int op2, int x, int data_off)
 }
 
 static void o_movaps(codegen_t & cg, int xd, int xs) { if (xd != xs) o_sse_rr(cg, 0, OP2_MOVAPS, xd, xs); }
+
+// float32 in memory <-> a double in an xmm register
+static void o_load_f32(codegen_t & cg, int x, mem_t m) { o_sse_rm(cg, PFX_F3, OP2_CVTSS2SD, x, m); } // cvtss2sd x, [m]
+static void o_store_f32(codegen_t & cg, int tmp, int x, mem_t m) // tmp: a free xmm (may be x)
+{
+    o_sse_rr(cg, PFX_F2, OP2_CVTSS2SD, tmp, x);     // cvtsd2ss tmp, x
+    o_sse_rm(cg, PFX_F3, OP2_MOVSS_STORE, tmp, m);  // movss [m], tmp
+}
+static void o_round_f32(codegen_t & cg, int xd, int xs) // xd = (double)(float)xs
+{
+    o_sse_rr(cg, PFX_F2, OP2_CVTSS2SD, xd, xs);     // cvtsd2ss
+    o_sse_rr(cg, PFX_F3, OP2_CVTSS2SD, xd, xd);     // cvtss2sd
+}
 static void o_xzero(codegen_t & cg, int x)           { o_sse_rr(cg, 0, OP2_XORPS, x, x); } // flag safe
 
 // a 16 byte aligned, 16 byte long constant in the data segment (deduplicated)
@@ -1155,5 +1504,6 @@ static int const_pool(codegen_t & cg, int64_t bits)
     return off;
 }
 
+#include "c_call.hpp"
 #include "ir_util.hpp"
 #include "codegen_opt.hpp"

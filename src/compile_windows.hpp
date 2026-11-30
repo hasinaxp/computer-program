@@ -11,10 +11,10 @@
 //    1. the container: a hand-written PE/COFF file instead of ELF, with an
 //       import table (windows has no stable raw syscalls; programs talk to
 //       the system through dlls). kernel32 plus whatever dlls the program's
-//       __wincall targets name.
-//    2. __wincall("Name", args...) / __ccall: the Microsoft x64 calling
-//       convention (w_call_ms_abi). std.cp writes its windows code in .cp
-//       with these, guarded by __windows().
+//       C functions (extern blocks, __wincall) come from.
+//    2. IR_CALL_C uses the Microsoft x64 calling convention (c_call.hpp).
+//       std.cp writes its windows code in .cp with __wincall, guarded by
+//       __windows().
 //    3. IR_SYSCALL: instead of the `syscall` instruction, code calls a small
 //       shim (emitted below) that translates the linux syscall numbers that
 //       have a direct kernel32 equivalent:
@@ -341,53 +341,12 @@ static void w_stack_probe(codegen_t & cg, int frame)
     if (frame % 4096) x_sub_rsp(cg, frame % 4096);                // the rest: under a page
 }
 
-// IR_CALL_ABI: the stack holds the n arguments (pushed left to right) and the
-// function address on top. microsoft x64: arguments 1..4 in rcx, rdx, r8, r9,
-// the rest at [rsp + 32 + 8k], 32 bytes of shadow space below them, rsp 16
-// byte aligned at the call. rax, rcx, rdx, r8..r11 and xmm0..5 are clobbered;
-// everything our code keeps across a call (rbx, r12..r15, xmm8..15) survives.
-static void w_call_ms_abi(codegen_t & cg, int n)
-{
-    static const int regs[4] = { RCX, RDX, R8, R9 };
-    int stack_args = n > 4 ? n - 4 : 0;
-    int save = 32 + 8 * stack_args;                   // where the old rsp is kept
-    x_pop_rax(cg);                                    // the function
-    o_mov_rr(cg, R10, RSP);                           // argument i is at [r10 + 8 (n-1-i)]
-    o_lea(cg, R11, M(RSP, 8 * n));                    // rsp with the arguments consumed
-    o_alu_ri(cg, EXT_SUB, RSP, save + 8);
-    o_alu_ri(cg, EXT_AND, RSP, -16);
-    o_store(cg, 8, R11, M(RSP, save));
-    for (int i = 4; i < n; i++)
-    {
-        o_load(cg, 8, RCX, M(R10, 8 * (n - 1 - i)));
-        o_store(cg, 8, RCX, M(RSP, 32 + 8 * (i - 4)));
-    }
-    for (int i = 0; i < n && i < 4; i++)
-        o_load(cg, 8, regs[i], M(R10, 8 * (n - 1 - i)));
-    B(OP_GRP5, MODRM_RR(EXT_CALL, RAX));              // call rax
-    o_load(cg, 8, RSP, M(RSP, save));                 // mov rsp, [rsp + save]
-    x_push_rax(cg);
-}
-
-// push the address of ir->win_imports[index], read from its IAT slot (the
-// program's imports follow the shim's in the import list)
-static void w_push_import(codegen_t & cg, int index)
-{
-    B(REX_W, OP_MOV_IMM + RAX);
-    add_fixup(cg, fixup_t::IMPORT_ABS64, g_win_import_count + index);
-    b8(cg, 0);                                        // mov rax, &IAT[slot]
-    B(REX_W, OP_MOV_LOAD, MODRM(MOD_IND, RAX, RAX));  // mov rax, [rax]
-    x_push_rax(cg);
-}
-
 // ---- callbacks: windows calling into our code ------------------------------------
 // windows calls back with the microsoft abi, which expects rbx, rbp, rsi,
 // rdi, r12..r15 and xmm6..xmm15 kept. our code keeps rbx, rbp, r12..r15 and
 // the low halves of xmm8..15 (scalar floats) - so a callback saves the rest
 // around the call: everything general, and xmm6 / xmm7 whole.
 
-#define OP2_MOVUPS_LOAD  0x10  // 0F 10: xmm <- m128
-#define OP2_MOVUPS_STORE 0x11  // 0F 11: m128 <- xmm
 #define EXT_PUSH_RM      6     // grp5: push r/m64
 
 static const int g_ms_saved[8] = { RBX, RBP, RSI, RDI, R12, R13, R14, R15 };
@@ -463,7 +422,8 @@ static void w_push_global(codegen_t & cg, int offset)
 
 // windows entry point: build argc / argv, run global init and the runtime's,
 // call main(argc, argv), ExitProcess(result)
-static void gen_start_windows(codegen_t & cg)
+// c_exit: msvcrt's exit (the program uses the C runtime), else -1
+static void gen_start_windows(codegen_t & cg, int c_exit)
 {
     ir_t * ir = cg.ir;
     B(OP_XOR, MODRM_RR(RBP, RBP));   // xor ebp, ebp: the crash tracer's frame walk stops here
@@ -491,6 +451,13 @@ static void gen_start_windows(codegen_t & cg)
     B(REX_W, OP_MOV_STORE, MODRM_RR(RAX, RCX));                    // mov rcx, rax
     B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_AND, RSP), (uint8_t)-16);  // and rsp, -16
     B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_SUB, RSP), 0x20);          // sub rsp, 0x20 (shadow space)
+    if (c_exit >= 0) // the C runtime's exit: flushes C's buffered output, runs its atexit functions
+    {
+        B(REX_W, OP_MOV_IMM + RAX);
+        add_fixup(cg, fixup_t::C_IMPORT_ABS64, c_exit);
+        b8(cg, 0);
+        B(OP_GRP5, MODRM(MOD_IND, EXT_CALL, RAX));                  // call [rax]
+    }
     w_call_import(cg, IMP_EXIT_PROCESS);
 }
 
@@ -515,7 +482,7 @@ static uint32_t align_to(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1)
 //                     the functions' addresses, so all dlls' runs are one
 //                     contiguous block, named by data directory 12)
 //   dll names, then hint/name entries (2 byte hint, name, even padded)
-// imports are the shim's kernel32 functions (IMP_*), then ir->win_imports.
+// imports are the shim's kernel32 functions (IMP_*), then ir->c_imports (the bound ones).
 struct pe_imports_t
 {
     int        count;
@@ -525,33 +492,34 @@ struct pe_imports_t
     uint32_t   idt_size;
 };
 
-static pe_imports_t build_imports(ir_t * ir, uint32_t rdata_rva, list_t<uint8_t> & rdata)
+static pe_imports_t build_imports(ir_t * ir, bool * live, uint32_t rdata_rva, list_t<uint8_t> & rdata)
 {
     pe_imports_t im = {};
-    im.count = g_win_import_count + ir->win_imports.count;
+    im.count = g_win_import_count + ir->c_imports.count;
     const char ** dll_of  = allocate<const char *>(g_arena, im.count);
     const char ** name_of = allocate<const char *>(g_arena, im.count);
     for (int i = 0; i < im.count; i++)
     {
         if (i < g_win_import_count) { dll_of[i] = "kernel32.dll"; name_of[i] = g_win_imports[i]; continue; }
-        const char * spec = ir->win_imports[i - g_win_import_count]; // "dll!Name"
-        const char * bang = strchr(spec, '!');
-        dll_of[i]  = str_dup(spec, (int)(bang - spec));
-        name_of[i] = bang + 1;
+        const c_import_t & c = ir->c_imports[i - g_win_import_count];
+        dll_of[i]  = c.lib;  // lower case: the same dll named two ways is one dll
+        name_of[i] = c.name;
+        if (!live[i - g_win_import_count]) dll_of[i] = 0; // a weak import nothing binds: no slot
     }
     // a function the shim imports too (std's __wincall("CloseHandle")) shares its slot
     int * same_as = allocate<int>(g_arena, im.count);
     int unique = 0;
     for (int i = 0; i < im.count; i++)
     {
-        same_as[i] = -1;
-        for (int j = 0; j < i && same_as[i] < 0; j++)
-            if (same_as[j] < 0 && str_eq(dll_of[i], dll_of[j]) && str_eq(name_of[i], name_of[j])) same_as[i] = j;
-        if (same_as[i] < 0) unique++;
+        same_as[i] = dll_of[i] ? -1 : -2; // -2: not imported
+        for (int j = 0; j < i && same_as[i] == -1; j++)
+            if (same_as[j] == -1 && str_eq(dll_of[i], dll_of[j]) && str_eq(name_of[i], name_of[j])) same_as[i] = j;
+        if (same_as[i] == -1) unique++;
     }
     list_t<const char *> dlls = {};
     for (int i = 0; i < im.count; i++)
     {
+        if (!dll_of[i]) continue;
         bool seen = false;
         for (int d = 0; d < dlls.count; d++) if (str_eq(dlls[d], dll_of[i])) seen = true;
         if (!seen) push(dlls, dll_of[i]);
@@ -568,7 +536,7 @@ static pe_imports_t build_imports(ir_t * ir, uint32_t rdata_rva, list_t<uint8_t>
     for (int d = 0; d < dlls.count; d++) { dll_name_off[d] = at; at = (at + (uint32_t)strlen(dlls[d]) + 2) & ~1u; }
     uint32_t * hint_off = allocate<uint32_t>(g_arena, im.count);
     for (int i = 0; i < im.count; i++)
-        if (same_as[i] < 0) { hint_off[i] = at; at = (at + 2 + (uint32_t)strlen(name_of[i]) + 2) & ~1u; }
+        if (same_as[i] == -1) { hint_off[i] = at; at = (at + 2 + (uint32_t)strlen(name_of[i]) + 2) & ~1u; }
 
     // each dll's run of slots, in dll order; `order` lists the imports slot by slot (-1: null)
     int * order = allocate<int>(g_arena, slots);
@@ -579,7 +547,7 @@ static pe_imports_t build_imports(ir_t * ir, uint32_t rdata_rva, list_t<uint8_t>
     {
         first_slot[d] = k;
         for (int i = 0; i < im.count; i++)
-            if (same_as[i] < 0 && str_eq(dll_of[i], dlls[d])) { im.slot_off[i] = im.iat_off + (uint32_t)k * 8; order[k++] = i; }
+            if (same_as[i] == -1 && str_eq(dll_of[i], dlls[d])) { im.slot_off[i] = im.iat_off + (uint32_t)k * 8; order[k++] = i; }
         order[k++] = -1;
     }
     for (int i = 0; i < im.count; i++)
@@ -605,7 +573,7 @@ static pe_imports_t build_imports(ir_t * ir, uint32_t rdata_rva, list_t<uint8_t>
     }
     for (int i = 0; i < im.count; i++)
     {
-        if (same_as[i] >= 0) continue;
+        if (same_as[i] != -1) continue;
         opad(rdata, (int)hint_off[i]);
         o2(rdata, 0);                                                 // hint: none, look up by name
         for (const char * c = name_of[i]; *c; c++) o1(rdata, (uint8_t)*c);
@@ -626,21 +594,27 @@ static void compile_to_pe(ir_t * ir, const char * out_path)
     codegen_t cg = {};
     cg.ir = ir;
     cg.windows = true;
+    int c_exit = -1; // a program using the C runtime ends through it
+    for (int i = 0; i < ir->c_imports.count && c_exit < 0; i++)
+        if (!ir->c_imports[i].weak && str_eq(ir->c_imports[i].lib, "msvcrt.dll"))
+            c_exit = c_import_index(ir, "msvcrt.dll", "exit", false);
+    cg.import_live = c_imports_live(ir, true);
     cg.func_offsets  = allocate<int>(g_arena, ir->funcs.count);
     cg.label_offsets = allocate<int>(g_arena, ir->label_count ? ir->label_count : 1);
 
-    gen_start_windows(cg);
+    gen_start_windows(cg, c_exit);
     for (int i = 0; i < ir->funcs.count; i++)
         gen_func_code(cg, i);
     int funcs_end = cg.code.count;
     int shim_offset = gen_windows_shim(cg);
     w_gen_thread_entry(cg);
     w_gen_exception_entry(cg);
+    gen_c_entries(cg);
 
     // ---- .rdata: import tables, string data, then the function table ----
     list_t<uint8_t> rdata = {};
     uint32_t rdata_rva = align_to(TEXT_RVA + (uint32_t)cg.code.count, SECT_ALIGN);
-    pe_imports_t im = build_imports(ir, rdata_rva, rdata);
+    pe_imports_t im = build_imports(ir, cg.import_live, rdata_rva, rdata);
     uint32_t data_blob_off = align_to((uint32_t)rdata.count, 16);
     opad(rdata, (int)data_blob_off);
     for (int i = 0; i < ir->data.len; i++) o1(rdata, (uint8_t)ir->data.data[i]);
@@ -683,6 +657,8 @@ static void compile_to_pe(ir_t * ir, const char * out_path)
             case fixup_t::DATA_ABS64:   addr = BASE + rdata_rva + data_blob_off + (uint64_t)f.target; break;
             case fixup_t::BSS_ABS64:    addr = BASE + bss_rva + (uint64_t)f.target; break;
             case fixup_t::IMPORT_ABS64: addr = BASE + rdata_rva + im.slot_off[f.target]; break;
+            case fixup_t::C_IMPORT_ABS64: addr = BASE + rdata_rva + im.slot_off[g_win_import_count + f.target]; break;
+            case fixup_t::C_ENTRY_ABS64:  addr = BASE + TEXT_RVA + (uint64_t)cg.entry_offsets[f.target]; break;
             default: continue;
         }
         for (int k = 0; k < 8; k++) cg.code[f.pos + k] = (uint8_t)(addr >> (k * 8));

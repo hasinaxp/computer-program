@@ -139,7 +139,7 @@ struct opt_t
     int             nxsaved;     // preserved xmm registers used ...
     int             xsaved[8];
     int             xsave_off[8];// ... and where they are kept (rbp relative)
-    int             abi_save_off;// 64 bytes for xmm8..15 around __ccall, 0 if none
+    int             abi_save_off;// 64 bytes for xmm8..15 around C calls (system v), 0 if none
     int             frame;       // bytes below the saved registers
     list_t<int>     inl_open;    // code offsets of inlined bodies not closed yet
 };
@@ -531,7 +531,7 @@ static frame_plan_t plan_frame(opt_t & o)
     for (int i = 0; i < n; i++)
     {
         ir_op_t op = fn->code[i].op;
-        bool call = op == IR_CALL || op == IR_CALL_PTR || op == IR_SYSCALL || op == IR_CALL_ABI
+        bool call = op == IR_CALL || op == IR_CALL_PTR || op == IR_SYSCALL || op == IR_CALL_C
                  || op == IR_CLONE || op == IR_U2F;
         calls_upto[i + 1] = calls_upto[i] + (call ? 1 : 0);
     }
@@ -648,9 +648,9 @@ static frame_plan_t plan_frame(opt_t & o)
     // system v C code may clobber every xmm register; the microsoft abi
     // preserves xmm6..15, which covers the xmm8..15 our float locals live in
     bool calls_c = false;
-    for (int i = 0; i < n; i++) if (fn->code[i].op == IR_CALL_ABI && !o.cg->windows) calls_c = true;
+    for (int i = 0; i < n; i++) if (fn->code[i].op == IR_CALL_C && !o.cg->windows) calls_c = true;
 
-    // below the pushed registers: preserved xmm registers, the __ccall save
+    // below the pushed registers: preserved xmm registers, the C call save
     // area, then every slot that still needs memory
     int at = 8 * o.nsaved;
     for (int i = 0; i < o.nxsaved; i++) { at += 8; o.xsave_off[i] = -at; }
@@ -1222,7 +1222,7 @@ static void gen_fallback(opt_t & o, ir_ins_t & ins, int n_in, int n_out)
 {
     codegen_t & cg = *o.cg;
     spill_all(o);
-    bool c_call = ins.op == IR_CALL_ABI && o.abi_save_off;
+    bool c_call = ins.op == IR_CALL_C && o.abi_save_off;
     if (c_call) // C code preserves no xmm register; ours keep xmm8..15
         for (int k = 0; k < 8; k++)
             o_sse_rm(cg, PFX_F2, OP2_MOVSD_STORE, XMM_SAVED_FIRST + k, M(RBP, o.abi_save_off + 8 * k));
@@ -1466,6 +1466,7 @@ static void plan_calls(codegen_t & cg)
     int entry[] = { ir->main_index, ir->init_index, ir->runtime_init_index, ir->crash_index,
                     ir->runtime_fini_index, ir->args_init_index, ir->win_exception_index };
     for (size_t k = 0; k < sizeof(entry) / sizeof(entry[0]); k++) if (entry[k] >= 0) cg.regcall[entry[k]] = false;
+    for (int k = 0; k < ir->c_entries.count; k++) cg.regcall[ir->c_entries[k].func] = false; // C entries push their words
     for (int f = 0; f < ir->funcs.count; f++)
     {
         ir_func_t * fn = ir->funcs[f];
@@ -1496,7 +1497,7 @@ static void gen_ins_opt(opt_t & o, int i)
     o.at = i;
 
     int64_t k;
-    if (o.stack.count && top(o).kind == V_IMM && eval_unary(ins.op, top(o).val, &k))
+    if (o.stack.count && top(o).kind == V_IMM && eval_unary(ins.op, top(o).val, &k, ins.a))
     {
         top(o) = v_imm(k); // a unary op on a constant: folded (same bits as the machine)
         return;
@@ -1558,15 +1559,16 @@ static void gen_ins_opt(opt_t & o, int i)
                 break;
             }
             mem_t m = mem_of(o, addr, 0);
-            if (ins.b && ins.a == 8) // a float: straight into an xmm register
+            if (ins.b & LD_FLOAT) // a float: straight into an xmm register
             {
                 int x = alloc_xreg(o, 0);
-                o_sse_rm(cg, PFX_F2, OP2_MOVSD_LOAD, x, m);
+                if (ins.b & LD_F32) o_load_f32(cg, x, m);
+                else o_sse_rm(cg, PFX_F2, OP2_MOVSD_LOAD, x, m);
                 vpush(o, v_xreg(x));
                 break;
             }
             int r = load_dest(o, m);
-            o_load(cg, (int)ins.a, r, m);
+            o_load(cg, (int)ins.a, r, m, (ins.b & LD_SIGNED) != 0);
             vpush(o, v_reg(r));
             break;
         }
@@ -1593,7 +1595,13 @@ static void gen_ins_opt(opt_t & o, int i)
                 break;
             }
             mem_t m = mem_of(o, addr, owned(val));
-            if (val.kind == V_IMM && fits_i32(val.val))
+            if (ins.b & LD_F32) // the double, rounded to float32
+            {
+                int x = xreg_of(o, val, 0);
+                int t = alloc_xreg(o, reg_bit(x)); // x stays the store's result
+                o_store_f32(cg, t, x, m);
+            }
+            else if (val.kind == V_IMM && fits_i32(val.val))
                 o_store_imm(cg, size, m, (int32_t)val.val);
             else if (val.kind == V_XREG && size == 8)
                 o_sse_rm(cg, PFX_F2, OP2_MOVSD_STORE, val.base, m);
@@ -1664,6 +1672,24 @@ static void gen_ins_opt(opt_t & o, int i)
         case IR_SHL: case IR_SHR: case IR_SAR:
             gen_int_op(o, ins.op);
             break;
+
+        case IR_SEXT:
+        {
+            vval_t v = vpop(o);
+            int r = own_left(o, v, inplace_target(o, v), 0);
+            o_sext(cg, (int)ins.a, r);
+            vpush(o, v_reg(r));
+            break;
+        }
+
+        case IR_F32:
+        {
+            vval_t v = vpop(o);
+            int x = to_xreg(o, v, 0);
+            o_round_f32(cg, x, x);
+            vpush(o, v_xreg(x));
+            break;
+        }
 
         case IR_NEG: case IR_BNOT:
         {
@@ -1867,7 +1893,13 @@ static void gen_ins_opt(opt_t & o, int i)
         case IR_SYSCALL:  gen_fallback(o, ins, (int)ins.a, 1); break;
         case IR_CLONE:    gen_fallback(o, ins, 5, 1); break;
         case IR_XCHG:     gen_fallback(o, ins, 2, 1); break;
-        case IR_CALL_ABI: gen_fallback(o, ins, (int)ins.a + 1, 1); break;
+        case IR_CALL_C:
+        {
+            int pops, pushes;
+            stack_effect(ins, &pops, &pushes);
+            gen_fallback(o, ins, pops, 1);
+            break;
+        }
         case IR_PUSH_RT:  gen_fallback(o, ins, 0, 1); break;
     }
 

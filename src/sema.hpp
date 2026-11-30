@@ -28,13 +28,39 @@ static void   dump_ir(ir_t * ir);
 // types
 // ============================================================================
 
+// the scalar types by name: size in memory, and how a value is extended to 64 bits
+struct prim_info_t { type_kind_t kind; const char * name; int size; bool is_signed; };
+static const prim_info_t g_prims[] = {
+    { TYPE_VOID,    "void",    0, false },
+    { TYPE_BOOL,    "bool",    1, false },
+    { TYPE_CHAR,    "char",    1, false },
+    { TYPE_INT,     "int",     8, true  },
+    { TYPE_UINT,    "uint",    8, false },
+    { TYPE_FLOAT,   "float",   8, true  },
+    { TYPE_BYTE,    "byte",    1, false },
+    { TYPE_INT8,    "int8",    1, true  },
+    { TYPE_INT16,   "int16",   2, true  },
+    { TYPE_INT32,   "int32",   4, true  },
+    { TYPE_UINT16,  "uint16",  2, false },
+    { TYPE_UINT32,  "uint32",  4, false },
+    { TYPE_FLOAT32, "float32", 4, true  },
+};
+#define PRIM_COUNT ((int)(sizeof(g_prims) / sizeof(g_prims[0])))
+
+static const prim_info_t * prim_info(type_kind_t k) { return k < PRIM_COUNT ? &g_prims[k] : 0; }
+static const prim_info_t * prim_named(const char * name)
+{
+    for (int i = 0; i < PRIM_COUNT; i++) if (str_eq(g_prims[i].name, name)) return &g_prims[i];
+    return 0;
+}
+
 static type_t * type_prim(type_kind_t kind)
 {
-    static type_t prims[7];
+    static type_t prims[PRIM_COUNT];
     static bool init = false;
     if (!init)
     {
-        for (int i = 0; i <= TYPE_BYTE; i++) prims[i].kind = (type_kind_t)i;
+        for (int i = 0; i < PRIM_COUNT; i++) prims[i].kind = (type_kind_t)i;
         init = true;
     }
     return &prims[kind];
@@ -120,7 +146,7 @@ static bool type_equal(type_t * a, type_t * b)
         case TYPE_STRUCT: return a->strct == b->strct;
         case TYPE_FUNC:
         {
-            if (!type_equal(a->inner, b->inner)) return false;
+            if (a->c_abi != b->c_abi || !type_equal(a->inner, b->inner)) return false;
             if (a->params.count != b->params.count) return false;
             for (int i = 0; i < a->params.count; i++)
                 if (!type_equal(a->params[i], b->params[i])) return false;
@@ -132,10 +158,9 @@ static bool type_equal(type_t * a, type_t * b)
 
 static int type_size(type_t * t)
 {
+    if (const prim_info_t * p = prim_info(t->kind)) return p->size;
     switch (t->kind)
     {
-        case TYPE_VOID:   return 0;
-        case TYPE_BOOL:   case TYPE_CHAR: case TYPE_BYTE: return 1;
         case TYPE_ARRAY:  return type_size(t->inner) * t->array_size;
         case TYPE_STRUCT: return t->strct->size;
         default:          return 8;
@@ -144,33 +169,48 @@ static int type_size(type_t * t)
 
 static int type_align(type_t * t)
 {
+    if (const prim_info_t * p = prim_info(t->kind)) return p->size ? p->size : 1;
     switch (t->kind)
     {
-        case TYPE_BOOL: case TYPE_CHAR: case TYPE_BYTE: return 1;
         case TYPE_ARRAY:  return type_align(t->inner);
         case TYPE_STRUCT: return t->strct->align;
         default:          return 8;
     }
 }
 
+static bool is_float_type(type_t * t) { return t->kind == TYPE_FLOAT || t->kind == TYPE_FLOAT32; }
+
 static bool is_int_family(type_t * t)
 {
-    return t->kind == TYPE_INT || t->kind == TYPE_UINT || t->kind == TYPE_CHAR || t->kind == TYPE_BOOL
-        || t->kind == TYPE_BYTE;
+    switch (t->kind)
+    {
+        case TYPE_INT: case TYPE_UINT: case TYPE_CHAR: case TYPE_BOOL: case TYPE_BYTE:
+        case TYPE_INT8: case TYPE_INT16: case TYPE_INT32: case TYPE_UINT16: case TYPE_UINT32:
+            return true;
+        default: return false;
+    }
+}
+
+// int8 int16 int32 uint16 uint32 (not char / byte / bool / int / uint)
+static bool is_sized_int(type_t * t) { return t->kind >= TYPE_INT8 && t->kind <= TYPE_UINT32; }
+
+static bool is_number(type_t * t) { return is_int_family(t) || is_float_type(t); }
+
+// IR_LOAD flags for a scalar of type t (LD_*)
+static int load_flags(type_t * t)
+{
+    if (t->kind == TYPE_FLOAT)   return LD_FLOAT;
+    if (t->kind == TYPE_FLOAT32) return LD_FLOAT | LD_F32;
+    const prim_info_t * p = prim_info(t->kind);
+    return p && p->is_signed && p->size < 8 ? LD_SIGNED : 0;
 }
 
 static const char * type_to_string(type_t * t)
 {
     if (t->is_const) return str_format("const %s", type_to_string(t->base));
+    if (const prim_info_t * p = prim_info(t->kind)) return p->name;
     switch (t->kind)
     {
-        case TYPE_VOID:  return "void";
-        case TYPE_BOOL:  return "bool";
-        case TYPE_CHAR:  return "char";
-        case TYPE_BYTE:  return "byte";
-        case TYPE_INT:   return "int";
-        case TYPE_UINT:  return "uint";
-        case TYPE_FLOAT: return "float";
         case TYPE_PTR:   return str_format("%s*", type_to_string(t->inner));
         case TYPE_REF:   return str_format("%s&", type_to_string(t->inner));
         case TYPE_ARRAY: return str_format("%s[%d]", type_to_string(t->inner), t->array_size);
@@ -178,12 +218,13 @@ static const char * type_to_string(type_t * t)
         case TYPE_FUNC:
         {
             sb_t sb = {};
-            sb_append(sb, "fn(");
+            sb_append(sb, t->c_abi ? "extern fn(" : "fn(");
             for (int i = 0; i < t->params.count; i++)
                 sb_printf(sb, "%s%s", i ? ", " : "", type_to_string(t->params[i]));
             sb_printf(sb, ") -> %s", type_to_string(t->inner));
             return sb_finish(sb);
         }
+        default: break;
     }
     return "?";
 }
@@ -448,7 +489,8 @@ static int alloc_temp_of(genfn_t & g, type_t * t) { return alloc_temp(g, type_si
 static void emit_store(genfn_t & g, type_t * t)
 {
     if (t->kind == TYPE_STRUCT || t->kind == TYPE_ARRAY) emit(g, IR_COPY, type_size(t));
-    else emit(g, IR_STORE, type_size(t) < 8 ? 1 : 8);
+    else if (t->kind == TYPE_FUNC) emit(g, IR_STORE, 8);
+    else emit(g, IR_STORE, type_size(t), t->kind == TYPE_FLOAT32 ? LD_F32 : 0);
 }
 
 // pop the word on the stack into the local slot `off`
@@ -887,6 +929,7 @@ static type_t * resolve_type(sema_t & sema, ast_node_t * node, list_t<binding_t>
         {
             type_t * t = allocate<type_t>(g_arena);
             t->kind  = TYPE_FUNC;
+            t->c_abi = node->op && str_eq(node->op, "extern");
             t->inner = resolve_type(sema, node->children[0], bindings);
             for (int i = 1; i < node->children.count; i++)
                 push(t->params, resolve_type(sema, node->children[i], bindings));
@@ -898,13 +941,7 @@ static type_t * resolve_type(sema_t & sema, ast_node_t * node, list_t<binding_t>
             const char * n = node->name;
             if (node->children.count == 0)
             {
-                if (str_eq(n, "void"))  return type_prim(TYPE_VOID);
-                if (str_eq(n, "bool"))  return type_prim(TYPE_BOOL);
-                if (str_eq(n, "char"))  return type_prim(TYPE_CHAR);
-                if (str_eq(n, "byte"))  return type_prim(TYPE_BYTE);
-                if (str_eq(n, "int"))   return type_prim(TYPE_INT);
-                if (str_eq(n, "uint"))  return type_prim(TYPE_UINT);
-                if (str_eq(n, "float")) return type_prim(TYPE_FLOAT);
+                if (const prim_info_t * p = prim_named(n)) return type_prim(p->kind);
                 for (int i = 0; i < bindings.count; i++)
                     if (str_eq(bindings[i].name, n)) return bindings[i].type;
                 if (is_enum_name(sema, n)) return type_prim(TYPE_INT); // enums alias int
@@ -1082,6 +1119,7 @@ static bool unify_type(sema_t & sema, ast_node_t * param_ast, type_t * arg,
         case AST_TYPE_FUNC:
         {
             if (arg->kind != TYPE_FUNC) return false;
+            if (arg->c_abi != (param_ast->op && str_eq(param_ast->op, "extern"))) return false;
             if (arg->params.count != param_ast->children.count - 1) return false;
             if (!unify_type(sema, param_ast->children[0], arg->inner, tparams, bindings)) return false;
             for (int i = 0; i < arg->params.count; i++)
@@ -1126,13 +1164,7 @@ static bool unify_type(sema_t & sema, ast_node_t * param_ast, type_t * arg,
 
             // a concrete type name: resolve and compare
             list_t<binding_t> none = {};
-            if (str_eq(param_ast->name, "int"))   return arg->kind == TYPE_INT;
-            if (str_eq(param_ast->name, "uint"))  return arg->kind == TYPE_UINT;
-            if (str_eq(param_ast->name, "float")) return arg->kind == TYPE_FLOAT;
-            if (str_eq(param_ast->name, "char"))  return arg->kind == TYPE_CHAR;
-            if (str_eq(param_ast->name, "byte"))  return arg->kind == TYPE_BYTE;
-            if (str_eq(param_ast->name, "bool"))  return arg->kind == TYPE_BOOL;
-            if (str_eq(param_ast->name, "void"))  return arg->kind == TYPE_VOID;
+            if (const prim_info_t * p = prim_named(param_ast->name)) return arg->kind == p->kind;
             if (!find_struct_src(sema, param_ast->name) && !find_alias(sema, param_ast->name)) return false;
             return type_equal(resolve_type(sema, param_ast, none), arg);
         }
@@ -1207,8 +1239,15 @@ static int conv_cost(type_t * from, type_t * to, bool lvalue, bool ufcs_obj)
         if (ufcs_obj && from->kind == TYPE_PTR && type_equal(from->inner, to)) return 1; // a copy: const is fine
         return -1;
     }
-    if (is_int_family(from) && is_int_family(to)) return 1;
-    if (is_int_family(from) && to->kind == TYPE_FLOAT) return 2;
+    if (is_int_family(from) && is_int_family(to))
+    {
+        // a sized int promotes to int, as in C: f(int) beats f(uint) / f(char) for an int32
+        bool sized = is_sized_int(from) || is_sized_int(to);
+        return sized && to->kind != TYPE_INT ? 2 : 1;
+    }
+    if (is_int_family(from) && is_float_type(to)) return 2;
+    if (from->kind == TYPE_FLOAT32 && to->kind == TYPE_FLOAT) return 1; // widening: exact
+    if (from->kind == TYPE_FLOAT && to->kind == TYPE_FLOAT32) return 2; // rounds, as in C
     if (from->kind == TYPE_ARRAY && to->kind == TYPE_PTR
         && (type_equal(from->inner, to->inner) || unconst(to->inner)->kind == TYPE_VOID)) return 1;
     if (from->kind == TYPE_PTR && to->kind == TYPE_PTR)
@@ -1217,8 +1256,12 @@ static int conv_cost(type_t * from, type_t * to, bool lvalue, bool ufcs_obj)
         return 2; // c style laxness
     }
     if (from->kind == TYPE_FUNC && to->kind == TYPE_PTR && to->inner->kind == TYPE_VOID) return 1;
+    // a .cp function where C expects one: a callback (a function itself, made
+    // callable from C at the call; checked there, see gen_c_entry)
+    if (from->kind == TYPE_FUNC && to->kind == TYPE_FUNC && !from->c_abi && to->c_abi
+        && from->params.count == to->params.count) return 1;
     if (from->kind == TYPE_FUNC && to->kind == TYPE_FUNC && to->inner->kind == TYPE_VOID // its result is ignored
-        && from->params.count == to->params.count)
+        && from->params.count == to->params.count && from->c_abi == to->c_abi)
     {
         for (int i = 0; i < from->params.count; i++) if (!type_equal(from->params[i], to->params[i])) return -1;
         return 1;
@@ -1713,11 +1756,20 @@ static type_t * infer_type(genfn_t & g, ast_node_t * node)
     return t;
 }
 
+// is `node` expected to be a C function here? (a function used as a callback)
+static type_t * c_fn_expected(genfn_t & g, ast_node_t * node)
+{
+    if (node != g.expect_node || !g.expect_type) return 0;
+    type_t * t = unconst(g.expect_type);
+    return t->kind == TYPE_FUNC && t->c_abi ? t : 0;
+}
+
 static type_t * gen_expr(genfn_t & g, ast_node_t * node)
 {
     ctx_scope_t ctx(node->pos.file);
     infer_entry_t * e = infer_slot(g, node, false);
-    if (infer_current(g, e) && e->pending) // generated while inferring: splice it
+    if (infer_current(g, e) && e->pending && !c_fn_expected(g, node)) // generated while inferring: splice it
+                                                                     // (a callback is generated differently)
     {
         for (int i = 0; i < e->code.count; i++) push(g.out->code, e->code[i]);
         free(e->code.items);
@@ -1799,7 +1851,7 @@ static bool logical_plain(genfn_t & g, const char * op, ast_node_t * a, ast_node
 // needed (floats compare against 0.0, everything else tests raw bits).
 static void gen_truthy(genfn_t & g, type_t * t)
 {
-    if (t->kind == TYPE_FLOAT)
+    if (is_float_type(t))
     {
         emit(g, IR_PUSH_INT, 0); // bits of 0.0
         emit(g, IR_FNE);
@@ -1844,28 +1896,46 @@ static void gen_branch(genfn_t & g, ast_node_t * node, int label, bool when)
     emit(g, when ? IR_JNZ : IR_JZ, label);
 }
 
+// can every value of integer type `from` be held by `to` unchanged?
+static bool int_range_fits(type_t * from, type_t * to)
+{
+    if (to->kind == TYPE_INT || to->kind == TYPE_UINT) return true; // int <-> uint: the same bits
+    const prim_info_t * f = prim_info(from->kind), * t = prim_info(to->kind);
+    int fb = from->kind == TYPE_BOOL ? 1 : f->size * 8, tb = t->size * 8;
+    if (f->is_signed && !t->is_signed) return false;
+    return f->is_signed == t->is_signed ? fb <= tb : fb < tb;
+}
+
+// convert the value on the stack from one type to another. numbers convert
+// between any two numeric types (narrowing wraps, float -> int truncates);
+// everything else legal (ptr <-> ptr, array -> ptr, ...) is the same bits.
+// a .cp function value (a variable, a closure) can't become a C function
+// pointer: C can only call a function known now (gen_c_entry turns those into
+// C entries before this point is reached)
+static void c_fn_value_check(type_t * from, type_t * to, src_pos_t pos)
+{
+    from = unconst(from); to = unconst(to);
+    if (from->kind == TYPE_FUNC && to->kind == TYPE_FUNC && !from->c_abi && to->c_abi)
+        error_at(pos, "C can only call a function named here (or a lambda written here that captures nothing), "
+                      "not a .cp function value");
+}
+
 static void emit_conversion(genfn_t & g, type_t * from, type_t * to)
 {
-    if (type_equal(from, to)) return;
-    if (to->kind == TYPE_FLOAT && is_int_family(from))
+    from = unconst(from); to = unconst(to);
+    if (type_equal(from, to) || !is_number(from) || !is_number(to)) return;
+    if (is_float_type(to))
     {
-        emit(g, from->kind == TYPE_UINT ? IR_U2F : IR_I2F);
+        if (is_int_family(from)) emit(g, from->kind == TYPE_UINT ? IR_U2F : IR_I2F);
+        if (to->kind == TYPE_FLOAT32 && from->kind != TYPE_FLOAT32) emit(g, IR_F32);
         return;
     }
-    if ((to->kind == TYPE_CHAR || to->kind == TYPE_BYTE) && is_int_family(from) && type_size(from) > 1)
-    {
-        emit(g, IR_PUSH_INT, 0xff);
-        emit(g, IR_AND);
-        return;
-    }
-    if (to->kind == TYPE_BOOL && is_int_family(from))
-    {
-        emit(g, IR_PUSH_INT, 0);
-        emit(g, IR_NE);
-        return;
-    }
-    // remaining legal conversions (ptr<->ptr, array->ptr, int<->uint, ...)
-    // are representation-identical: nothing to emit.
+    if (is_float_type(from)) { emit(g, IR_F2I); from = type_prim(TYPE_INT); }
+    if (to->kind == TYPE_BOOL) { emit(g, IR_PUSH_INT, 0); emit(g, IR_NE); return; }
+    if (int_range_fits(from, to)) return;
+    const prim_info_t * t = prim_info(to->kind);
+    if (t->is_signed) emit(g, IR_SEXT, t->size * 8);
+    else { emit(g, IR_PUSH_INT, (int64_t)((1ull << (t->size * 8)) - 1)); emit(g, IR_AND); }
 }
 
 static bool emit_helper_call(genfn_t & g, const char * name, type_t ** ts, int n, src_pos_t pos, bool required);
@@ -1893,6 +1963,7 @@ static void convert_or_error(genfn_t & g, type_t * from, type_t * to, src_pos_t 
     if (wrapped_value(from) && !type_equal(from, to) && !is_wrapper(to)) from = emit_unwrap(g, from, pos);
     if (conv_cost(from, to, true, false) < 0)
         error_at(pos, "cannot convert '%s' to '%s'", type_to_string(from), type_to_string(to));
+    c_fn_value_check(from, to, pos);
     emit_conversion(g, from, to);
 }
 
@@ -1901,7 +1972,7 @@ static type_t * load_value(genfn_t & g, type_t * t)
 {
     if (t->kind == TYPE_STRUCT || t->kind == TYPE_ARRAY) return t;
     if (t->kind == TYPE_FUNC) { emit(g, IR_LOAD, 8); return t; }
-    emit(g, IR_LOAD, type_size(t), t->kind == TYPE_FLOAT); // b = 1: a float (for xmm)
+    emit(g, IR_LOAD, type_size(t), load_flags(t));
     return t;
 }
 
@@ -1948,8 +2019,10 @@ static void emit_call_arg(genfn_t & g, type_t * pt, ast_node_t * arg, bool ufcs_
     }
     else
     {
+        expect(g, arg, pt);
         type_t * at = gen_expr(g, arg);
         if (wrapped_value(at) && !is_wrapper(pt)) at = emit_unwrap(g, at, arg->pos);
+        c_fn_value_check(at, pt, arg->pos);
         emit_conversion(g, at, pt);
     }
 }

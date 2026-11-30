@@ -59,6 +59,12 @@ enum type_kind_t
     TYPE_UINT,   // 64 bit unsigned
     TYPE_FLOAT,  // 64 bit ieee double
     TYPE_BYTE,   // 1 byte, unsigned: a number (char is the same size but text)
+    TYPE_INT8,   // the sized types, for C data and compact storage. values are
+    TYPE_INT16,  //   kept extended to 64 bits (sign or zero) and promote to int
+    TYPE_INT32,  //   in arithmetic, like char and byte
+    TYPE_UINT16,
+    TYPE_UINT32,
+    TYPE_FLOAT32, // 32 bit ieee float: kept as a double, rounded after every operation
     TYPE_PTR,    // inner*
     TYPE_REF,    // inner&   (only valid on parameters / behaves like auto-deref ptr)
     TYPE_ARRAY,  // inner[n]
@@ -78,6 +84,7 @@ struct type_t
     bool            is_const;   // `const T`: read only through this name / pointer
     type_t *        base;       // const variant -> the plain type it qualifies
     type_t *        const_of;   // cached `const this`
+    bool            c_abi;      // FUNC: `extern fn(...)`, a C function's address (not a .cp function value)
 };
 
 struct field_info_t
@@ -213,6 +220,8 @@ struct ast_node_t
 
     // AST_FUNC extras
     list_t<const char*> template_params; // empty => normal function / struct
+    const char *        c_lib;  // an extern C function: its library as written ("c", "z", "./my.so")
+    const char *        c_sym;  //   and its symbol (`as "name"`, or its own name)
     bool                is_lambda;
     bool                fs_view;  // AST_FSTRING passed to a param that only reads it
     ast_node_t *        var_type; // AST_FOR_IN: the variable's type (AST_NOP op "let" / "let&" / "const let&" ...)
@@ -254,9 +263,12 @@ enum ir_op_t
     IR_GLOBAL_ADDR,  // a = offset into bss             -> pushes absolute address
 
     // memory
-    IR_LOAD,         // a = size (1 or 8)   pop addr, push value (zero extended)
-                     //   b = 1: the value is a float (a hint for register choice)
-    IR_STORE,        // a = size (1 or 8)   pop addr, pop value, *addr = value, push value
+    IR_LOAD,         // a = size (1, 2, 4 or 8)   pop addr, push value. b = LD_* flags:
+                     //   LD_FLOAT  the value is a double (a hint for register choice)
+                     //   LD_SIGNED sign extend (default: zero extend)
+                     //   LD_F32    memory holds a float32 (a = 4): widened to a double
+    IR_STORE,        // a = size (1, 2, 4 or 8)   pop addr, pop value, *addr = value, push
+                     //   value. b = LD_F32: the value (a double) is stored as a float32
     IR_COPY,         // a = byte count      pop dst, pop src, memcpy, push dst
     IR_ZERO,         // a = byte count      pop addr, memset(addr, 0, a), push addr
 
@@ -277,8 +289,11 @@ enum ir_op_t
     IR_FADD, IR_FSUB, IR_FMUL, IR_FDIV, IR_FNEG,
     IR_FEQ, IR_FNE, IR_FLT, IR_FLE, IR_FGT, IR_FGE,
 
-    // conversions
-    IR_I2F, IR_F2I, IR_U2F,
+    // conversions (between IR_ADD and IR_U2F: pure, can't trap)
+    IR_I2F, IR_F2I,
+    IR_SEXT,         // a = 8, 16 or 32: sign extend the low a bits (int8 / int16 / int32)
+    IR_F32,          // round a double to float32 precision (float32 values are kept as doubles)
+    IR_U2F,
 
     // control flow (a = label id)
     IR_LABEL,
@@ -301,20 +316,24 @@ enum ir_op_t
                      //   child calls fn(arg) then exits. see compile_linux.hpp.
     IR_XCHG,         // atomic: pop value, pop addr, xchg [addr] <-> value,
                      //   push the old value. backs mutexes in lib/thread.cp.
-    IR_CALL_ABI,     // a = arg count. pop args, pop fn address, call fn using
-                     //   the platform C ABI: on linux System V (args in rdi,
-                     //   rsi, rdx, rcx, r8, r9; at most 6), on windows the
-                     //   Microsoft x64 ABI (rcx, rdx, r8, r9, then the stack;
-                     //   32 bytes of shadow space). the bridge into C code.
+    IR_CALL_C,       // call C code with the platform's C ABI (System V on linux,
+                     //   Microsoft x64 on windows). a = words popped. b packs the
+                     //   signature (ir->c_sigs[b & 0xffffffff]) and the target:
+                     //   import b >> 32 (ir->c_imports, 1 based), or 0: the
+                     //   function's address is the top word. below it: the
+                     //   arguments, pushed left to right (a struct: its address),
+                     //   and under those, for a struct result, where to put it.
+                     //   pushes the result (a struct result: its address).
     IR_PUSH_RT,      // push a runtime anchor address (0 when unavailable):
                      //   a = 0  the embedded function table (for stack traces)
                      //   a = 1  the crash signal trampoline
                      //   a = 2  the sigreturn trampoline
                      //   a = 3  a closure's record (r11 on entry)
-                     //   a = 4  windows: the address of the imported function
-                     //          ir->win_imports[b] (read from its IAT slot)
+                     //   a = 4  the address of C function ir->c_imports[b] (0 for
+                     //          a weak import the program doesn't link)
                      //   a = 5  windows: the thread entry trampoline (CreateThread's
                      //          start routine, see compile_windows.hpp)
+                     //   a = 6  ir->c_entries[b]: C code's way into a .cp function
 
     // markers around an inlined function body (a = its function index), so
     // crash traces can still name it. no code, no stack effect.
@@ -332,12 +351,52 @@ enum ir_op_t
     IR_CASE,         // a = label
 };
 
+// ---- C interop ----------------------------------------------------------------
+// how one value crosses into or out of C code
+enum c_class_t { C_VOID, C_INT, C_F64, C_F32, C_STRUCT };
+
+struct c_type_t
+{
+    c_class_t cls;
+    int       size;      // bytes: C_INT 1, 2, 4, 8; C_STRUCT the struct's size
+    bool      is_signed; // C_INT: how a result is extended to 64 bits
+    uint8_t   sse;       // C_STRUCT: bit k = eightbyte k holds only floats (System V passes it in xmm)
+    bool      memory;    // C_STRUCT: System V passes it in memory (over 16 bytes, or a misaligned field)
+};
+
+struct c_sig_t
+{
+    c_type_t         ret;
+    list_t<c_type_t> args;
+    int              fixed;    // arguments before `...` (all of them when not variadic)
+};
+
+// a .cp function C code can call (a callback): an entry that takes signature
+// `sig` the C way and calls function `func`
+struct c_entry_t { int func; int sig; };
+
+// a C function called by name: from a shared library the system loader binds,
+// or from code linked into the executable
+struct c_import_t
+{
+    const char * lib;   // the loader's name for it: "libc.so.6", "msvcrt.dll"
+    const char * name;  // the symbol
+    bool         weak;  // wanted only if the program is dynamic anyway (0 otherwise)
+};
+
+// IR_LOAD / IR_STORE flags (ins.b)
+enum { LD_FLOAT = 1, LD_SIGNED = 2, LD_F32 = 4 };
+
 struct ir_ins_t
 {
     ir_op_t op;
     int64_t a;
     int64_t b;
 };
+
+static int call_c_sig(const ir_ins_t & ins)    { return (int)(ins.b & 0xffffffff); }
+static int call_c_import(const ir_ins_t & ins) { return (int)(ins.b >> 32) - 1; } // -1: through a pointer
+static int64_t call_c_operand(int sig, int import) { return (int64_t)sig | ((int64_t)(import + 1) << 32); }
 
 // one stack frame slot (a local variable or a temporary): every IR_LOCAL_ADDR
 // with a negative offset lands inside exactly one slot. the optimizing
@@ -377,5 +436,9 @@ struct ir_t
     int                win_exception_index; // std's __on_win_exception (-1 if absent): windows' crash handler
     int                args_init_index;    // std's __args_init (-1 if absent): fills __argc /
                                            //   __argv on targets whose loader doesn't (windows)
-    list_t<const char*> win_imports;       // __wincall targets, "dll!Name" (dll lower case)
+    list_t<c_sig_t>     c_sigs;            // IR_CALL_C signatures
+    list_t<c_import_t>  c_imports;         // C functions called by name
+    list_t<c_entry_t>   c_entries;         // .cp functions C calls back
+    list_t<const char*> c_runpath;         // linux: where the loader looks for the program's own
+                                           //   shared libraries ("$ORIGIN/lib")
 };

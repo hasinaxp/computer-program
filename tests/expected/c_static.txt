@@ -1,0 +1,5 @@
+counter after the C constructor: 100
+apply_op: 42 42, name_of: one two
+C says: hello (5 chars)
+STATIC LINKING
+twice_plus(20) = 41, counter now 101, hyp(3, 4) = 5.000000

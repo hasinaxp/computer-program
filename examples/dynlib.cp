@@ -1,24 +1,23 @@
-// dynamic library loading: on linux std maps the shared object, applies its
-// relocations and resolves symbols itself; on windows it asks LoadLibrary.
-// call into C code with __ccall.
+// load a shared library while the program runs and call into it through
+// typed C function pointers (linux: the system's dlopen; windows: LoadLibrary).
 //
-// build the plugin first (see examples/plugin.c):
-//     linux:    cc -shared -fPIC -nostdlib -o examples/plugin.so examples/plugin.c
-//     windows:  clang -shared -nostdlib -Wl,-noentry -o examples/plugin.dll examples/plugin.c
+// build the plugin first (any C compiler; see examples/plugin.c):
+//     linux:    cc -shared -fPIC -o examples/plugin.so examples/plugin.c
+//     windows:  clang -shared -o examples/plugin.dll examples/plugin.c
 
 int main()
 {
-    let path = __windows() ? "examples/plugin.dll" : "examples/plugin.so"
+    let path = __windows() ? "examples/plugin.dll" : "./examples/plugin.so"
     let lib = load_dynamic_lib(path)
-    if (lib.base == null)
+    if (!lib)
     {
-        print(f"could not load {path}: build it as examples/plugin.c says")
+        print(f"could not load {path}: {dynamic_error()}")
         return 1
     }
 
-    let add = load_dynamic_func(lib, "add")
-    let mul = load_dynamic_func(lib, "mul")
-    print(f"add(20, 22) = {__ccall(add, 20, 22)}")
-    print(f"mul(6, 7)   = {__ccall(mul, 6, 7)}")
+    let add = (extern fn(int, int) -> int)load_dynamic_func(lib, "add")
+    let mul = (extern fn(int, int) -> int)load_dynamic_func(lib, "mul")
+    print(f"add(20, 22) = {add(20, 22)}")
+    print(f"mul(6, 7)   = {mul(6, 7)}")
     return 0
 }

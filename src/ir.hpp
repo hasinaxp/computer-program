@@ -543,6 +543,28 @@ static void gen_for_iter(genfn_t & g, ast_node_t * node)
     pop_scope(g);
 }
 
+// `__windows()` (also negated): the target is known now, so only its side of an
+// `if` is generated - the other's code, and the C functions it calls, are not
+// part of this program. 1 / 0, or -1 for any other condition.
+static int target_test(ast_node_t * c)
+{
+    bool neg = false;
+    while (c->kind == AST_UNOP && str_eq(c->op, "!")) { neg = !neg; c = c->children[0]; }
+    if (c->kind != AST_CALL || c->children.count != 1 || c->children[0]->kind != AST_IDENT
+        || !str_eq(c->children[0]->name, "__windows")) return -1;
+    return (g_target_windows ? 1 : 0) ^ (neg ? 1 : 0);
+}
+
+// does statement s end in a return on every path?
+static bool always_returns(ast_node_t * s)
+{
+    if (!s) return false;
+    if (s->kind == AST_RETURN) return true;
+    if (s->kind == AST_BLOCK) return s->children.count && always_returns(s->children[s->children.count - 1]);
+    if (s->kind == AST_IF) return s->children.count > 2 && always_returns(s->children[1]) && always_returns(s->children[2]);
+    return false;
+}
+
 static void gen_stmt(genfn_t & g, ast_node_t * node)
 {
     if (node->kind == AST_RETURN && !g.in_return) // `if (x) return r` moves r on that path only
@@ -574,7 +596,14 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             bool scoped = !(node->op && str_eq(node->op, "no_scope"));
             int dbase = g.defers.count;
             if (scoped) push_scope(g);
-            for (int i = 0; i < node->children.count; i++) gen_stmt(g, node->children[i]);
+            for (int i = 0; i < node->children.count; i++)
+            {
+                ast_node_t * st = node->children[i];
+                gen_stmt(g, st);
+                // `if (__windows()) return ...`: the rest is the other target's code
+                int t = st->kind == AST_IF ? target_test(st->children[0]) : -1;
+                if (t >= 0 && always_returns(t ? st->children[1] : st->children.count > 2 ? st->children[2] : 0)) break;
+            }
             if (scoped)
             {
                 end_defers(g, dbase); // scope exit: run this block's defers
@@ -649,6 +678,13 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
 
         case AST_IF:
         {
+            int t = target_test(node->children[0]); // only this target's side exists
+            if (t >= 0)
+            {
+                if (t) gen_stmt(g, node->children[1]);
+                else if (node->children.count > 2) gen_stmt(g, node->children[2]);
+                return;
+            }
             int l_else = new_label(g);
             int l_end  = new_label(g);
             gen_branch(g, node->children[0], l_else, false);
@@ -934,7 +970,7 @@ static void gen_body(genfn_t & g, sema_t & sema, func_inst_t * inst, ir_func_t *
     for (int w = 0; w < total_slots; w++) push(g.out->param_float, false);
     for (int i = 0; i < inst->param_types.count; i++)
     {
-        g.out->param_float[total_slots - 1 - i] = inst->param_types[i]->kind == TYPE_FLOAT;
+        g.out->param_float[total_slots - 1 - i] = is_float_type(inst->param_types[i]);
         type_t * t = inst->param_types[i];
         // by-value struct params arrive as the address of a caller-made copy;
         // internally that is exactly a reference.
@@ -942,6 +978,7 @@ static void gen_body(genfn_t & g, sema_t & sema, func_inst_t * inst, ir_func_t *
         local_t local = { inst->param_names[i], t, 16 + 8 * (total_slots - 1 - i) };
         push(g.scope->locals, local);
     }
+    if (inst->node->c_lib) { gen_c_bridge(g, inst); return; } // an extern C function
 
     if (inst->cap_names.count) // a closure: its record arrives in r11; each capture is a reference
     {
@@ -958,6 +995,19 @@ static void gen_body(genfn_t & g, sema_t & sema, func_inst_t * inst, ir_func_t *
             emit_set_local(g, at);
         }
     }
+    // a float32 argument arrives as a word holding a double; the parameter
+    // itself is a float32 in memory (so &x is a real float32*): a local copy
+    for (int i = 0; i < inst->param_types.count; i++)
+        if (inst->param_types[i]->kind == TYPE_FLOAT32)
+        {
+            local_t & l = g.scope->locals[i];
+            int word = l.offset;
+            l.offset = alloc_temp(g, 8);
+            emit_get_local(g, word, true);
+            emit(g, IR_LOCAL_ADDR, l.offset);
+            emit_store(g, l.type);
+            emit(g, IR_POP);
+        }
     for (int i = 0; i < inst->param_types.count; i++) // a by-value parameter is the callee's to destroy
         if (inst->param_types[i]->kind == TYPE_STRUCT) own_value(g, inst->param_names[i], inst->node->pos);
     gen_stmt(g, func_body_node(inst->node));
@@ -1019,8 +1069,14 @@ static void gen_function(sema_t & sema, func_inst_t * inst)
     if (inst->generated) return;
     inst->generated = true;
     ctx_scope_t ctx(inst->node->pos.file);
-    analyze_function(inst->node); // use after free, double free (on every path)
     genfn_t g = {};
+    if (inst->node->c_lib) // a bridge to C: no body of its own
+    {
+        gen_body(g, sema, inst, sema.ir->funcs[inst->index]);
+        finish_function(g);
+        return;
+    }
+    analyze_function(inst->node); // use after free, double free (on every path)
     gen_body(g, sema, inst, sema.ir->funcs[inst->index]);
 
     if (g.is_lambda && !g.ret) g.ret = type_prim(TYPE_VOID);
@@ -1257,7 +1313,6 @@ static ir_t * generate_ir(ast_node_t * program)
 
     // every function of the program itself is compiled (and so checked) even
     // if nothing calls it; library functions only when used
-    size_t libn = strlen(g_lib_dir);
     for (int i = 0; i < sema.func_srcs.count; i++)
     {
         ast_node_t * fn = sema.func_srcs[i];
@@ -1265,7 +1320,7 @@ static ir_t * generate_ir(ast_node_t * program)
         if (is_variadic(fn)) continue; // like a template: compiled per call shape
         const char * path = fn->pos.file ? fn->pos.file->path : "";
         bool checked = g_check_only && str_eq(path, g_main_path); // --check of a lib file
-        if (!checked && strncmp(path, g_lib_dir, libn) == 0 && path[libn] == '/') continue;
+        if (!checked && fn->pos.file && fn->pos.file->is_lib) continue;
         if (fn->children.count < 3) continue; // a declaration without a body
         get_instance(sema, fn, no_bindings, fn->pos);
     }
@@ -1296,10 +1351,10 @@ static void dump_ir(ir_t * ir)
         "eq", "ne", "lt", "le", "gt", "ge", "ult", "ule", "ugt", "uge",
         "fadd", "fsub", "fmul", "fdiv", "fneg",
         "feq", "fne", "flt", "fle", "fgt", "fge",
-        "i2f", "f2i", "u2f",
+        "i2f", "f2i", "sext", "f32", "u2f",
         "label", "jmp", "jz", "jnz",
         "call", "call_ptr", "ret", "ret_void",
-        "syscall", "clone", "xchg", "call_abi", "push_rt",
+        "syscall", "clone", "xchg", "call_c", "push_rt",
         "inline_begin", "inline_end",
         "fsqrt", "memcopy", "memfill", "jtable", "case",
     };

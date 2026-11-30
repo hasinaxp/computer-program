@@ -361,14 +361,44 @@ return                        // `return` then a newline: returns nothing ...
 | `int` | 8 | 8 | 64-bit two's complement |
 | `uint` | 8 | 8 | 64-bit unsigned |
 | `float` | 8 | 8 | IEEE-754 double |
+| `int8` `int16` `int32` | 1 2 4 | = size | signed two's complement; a value is held sign extended to 64 bits |
+| `uint16` `uint32` | 2 4 | = size | unsigned; held zero extended (`byte` is the unsigned 8-bit one) |
+| `float32` | 4 | 4 | IEEE-754 single; held as a double, every result rounded to single |
 | `T*` | 8 | 8 | address |
 | `T&` | 8 | 8 | address, automatically dereferenced; only for parameters and for-in variables |
 | `T[n]` | n·size(T) | align(T) | contiguous elements |
 | `bytes<N>` | N | 1 | N raw bytes, a value (see below) |
-| `fn(A, B) -> R` | 8 | 8 | code address |
+| `fn(A, B) -> R` | 8 | 8 | a function value (a record, 11.3) |
+| `extern fn(A, B) -> R` | 8 | 8 | a C function's address, called the C way (8.11) |
 | `struct` | see below | max field align | C-like layout |
 | tuple `(A, B)` | as struct | | anonymous struct with fields `_0`, `_1`, ... |
 | enum name | 8 | 8 | alias for `int` |
+
+**Sized types** (`int8 int16 int32 uint16 uint32 float32`) exist for C's
+data and for compact storage. They follow the rules `char` and `byte`
+already follow:
+- arithmetic promotes them, as in C: `int32 + int32` is an `int`, so it
+  can't overflow on the way;
+- storing narrows: assigning an `int` to an `int32` wraps, like C's cast;
+- `++`, `--` and `op=` wrap in the variable's own type (`int8` 127 + 1 is -128);
+- a `float32` computes in double and rounds to single after every
+  operation. For `+ - * /` and square root that gives exactly the result C's
+  `float` arithmetic gives.
+
+```c
+struct pixel { uint16 r; uint16 g; uint16 b; byte a }   // 8 bytes, as in C
+int32 a = 2000000000
+print(a + a)              // 4000000000: an int, no overflow on the way
+int32 b = a + a           // stored: wraps to -294967296
+int8 small = 127
+small++                   // -128
+uint32 u = -1             // 4294967295
+float32 f = 0.1
+float32 g = 0.2
+print(f + g == (float32)0.3) // true: single precision, as C's 0.1f + 0.2f == 0.3f
+print(f + g == 0.3)       // false: 0.3 is a double, so the comparison is in double
+print((float)f == 0.1)    // false: f holds the single nearest 0.1
+```
 
 **Struct layout:**
 - fields are placed in declaration order;
@@ -537,17 +567,25 @@ argument passing. Allowed:
 | from → to | what it does |
 |---|---|
 | same type | nothing |
-| any integer kind (`int uint char bool`) → another integer kind | see below |
-| integer kind → `float` | `I2F`, or `U2F` from `uint` |
+| any integer kind (`int uint char byte bool`, the sized ints) → another integer kind | see below |
+| integer kind → `float` / `float32` | `I2F` (`U2F` from `uint`), then rounded for `float32` |
+| `float32` → `float` | nothing (it is held as a double) |
+| `float` → `float32` | rounds to single precision, as in C |
+| a named function → `extern fn(...)` | where C expects a function: a callback (8.11) |
 | `T[n]` → `T*` or `void*` | array decays to the address of its first element |
 | `void*` ↔ any `T*` | nothing (bits unchanged) |
 | `T*` → `U*` | nothing (allowed, C-style laxness) |
 | function value → `void*` | nothing |
 
 Integer-to-integer conversions:
-- to `char`: masks with `& 0xff`;
+- to `char`, `byte`, `uint16`, `uint32`: keeps the low bits (masks);
+- to `int8`, `int16`, `int32`: keeps the low bits, sign extended (`SEXT`);
 - to `bool`: becomes `!= 0`, so 0 or 1;
-- `int` ↔ `uint`: bits unchanged.
+- `int` ↔ `uint`: bits unchanged;
+- a value that already fits (`int16` → `int32`, `byte` → `int16`) costs nothing.
+
+Overloads prefer `int` for a sized int: `print(int32)` picks `print(int)`
+over `print(uint)` or `print(char)`, as C's integer promotion would.
 
 `float` → integer is **not** implicit. You need a cast.
 
@@ -570,10 +608,13 @@ int n = 2.5              // error: cannot convert 'float' to 'int' (use a cast)
 | cast | what it does |
 |---|---|
 | integer kind → `float` | `I2F` (`U2F` from `uint`) |
-| `float` → integer kind | `F2I`: truncates toward zero; to `char`, the result is then masked with `& 0xff`. **No normalization for `bool`** (Q2). |
+| `float` → integer kind | `F2I`: truncates toward zero, then narrows like any int (`(int8)200.0` is -56). **No normalization for `bool`** (Q2). |
+| between any two numeric types | as the implicit conversions above |
 | any → `char` | `& 0xff` |
 | any non-float → `bool` | `!= 0` |
 | among `int`, `uint`, pointers, function types | nothing (bits unchanged) |
+| pointer → `extern fn(...)` | nothing: a C function's address (from `load_dynamic_func`) |
+| `fn(...)` ↔ `extern fn(...)` | error: a .cp function value is not a C function (8.11) |
 | to or from a struct | error |
 
 `F2I` of NaN or of an out-of-range value gives `0x8000000000000000`
@@ -588,6 +629,7 @@ print((bool)42)          // true
 print((uint)-1)          // 18446744073709551615
 print((int)(0.0 / 0.0))  // -9223372036854775808: NaN has no integer value
 let f = (fn(int) -> int)address   // integers, pointers and functions: bits unchanged
+print((int8)300, (uint16)70000, (int32)-1.9)  // 44 4464 -1
 ```
 
 ## 6. Expressions
@@ -633,7 +675,7 @@ could be observed.
 | function call `f(x, y)` | arguments left to right as written (named ones too), then omitted defaults in parameter order, then the call |
 | UFCS `o.f(x)` | `o` (its address) is argument 0, so it is evaluated first |
 | call through a value `fp(x)` / `s.field(x)` | arguments left to right, **then** the callee expression |
-| `__ccall(fn, a, b)` | `a`, `b`, then `fn` |
+| C function pointer `cf(a, b)` | `a`, `b`, then `cf` (as any call through a value) |
 | `syscall(n, a, b)` | `n`, `a`, `b` |
 | `&&`, `\|\|` | short circuit: the right side runs only if needed |
 | `c ? a : b` | `c`, then exactly one of `a` or `b` |
@@ -1621,9 +1663,9 @@ comes after ours.
 | `syscall(n, a1..a6)` | raw Linux syscall; returns `int` (negative errno on failure). Arguments must be integers or pointers. On Windows, it goes through the shim (11.6). |
 | `__clone(flags, stack_top, ctid, fn, arg)` | create a kernel thread; returns the child tid, or -1 on Windows (where `spawn` uses `CreateThread`). The child runs `fn(arg)` and then `exit` (thread only). |
 | `__windows()` | `true` when compiling for Windows: a constant, so the other branch costs nothing |
-| `__wincall("Name", args...)` | call a Win32 function (Microsoft x64 ABI, up to 12 arguments); `"dll!Name"` for a dll other than kernel32. Returns `rax` as an `int`. On Linux it compiles to 0 |
+| `__wincall("Name", args...)` | call a Win32 function (Microsoft x64 ABI, up to 12 integer / pointer arguments); `"dll!Name"` for a dll other than kernel32. Returns `rax` as an `int`. On Linux it compiles to 0. (std's own Windows code uses it; programs declare Win32 functions with `extern "user32" { ... }`, 8.11) |
+| `__libc("name")`, `__libc("name", "lib")` | the address of a C runtime function when the program links the C runtime anyway (it declares an extern library), else `null`. A *weak* import: it never makes a program depend on C. std uses it to cooperate with C (8.11) |
 | `__atomic_xchg(ptr, v)` | atomically sets `*ptr = v` (64-bit) and returns the old value. |
-| `__ccall(fn, a1..a6)` | call C code with the platform's C ABI (System V; on Windows Microsoft x64, up to 12 arguments); integer and pointer arguments only; returns `int` (all of rax: give the C function 64-bit results). |
 | `__sqrt(x)` | square root (`sqrtsd`): correctly rounded, NaN below zero. An integer argument converts to float. |
 | `__memcpy(dst, src, n)` | copy `n` bytes front to back (`rep movsb`); `void`. `n` must not be negative. |
 | `__memset(dst, byte, n)` | set `n` bytes to the low byte of `byte` (`rep stosb`); `void`. |
@@ -1770,6 +1812,178 @@ Your own functions can return `RESULT` the same way: `return OK(v)` or
 rule applies only to std's `RESULT` and `OPTION`. When an overload takes
 the `RESULT` itself or `...` (as `print` does), it is chosen over the
 unwrapped value.
+
+### 8.11 C functions: `extern`
+
+A program can call C code: the system's libraries, any shared library, C
+object files and archives linked into the executable, and C can call back.
+C is opt in: a program that declares no `extern` library is a static
+executable with no libc in it, exactly as before.
+
+```c
+extern "c" {                                   // libc
+    int32 printf(const char * fmt, ...)
+    uint c_strlen(const char * s) as "strlen"  // `as`: the C name, when the .cp one differs
+    void qsort(void * base, uint n, uint size, extern fn(const void *, const void *) -> int32 cmp)
+}
+extern "m" float cos(float x)                  // libm. one declaration needs no braces
+extern "z" uint compressBound(uint n)          // libz: lib<name>.so
+
+int32 by_value(const void * a, const void * b) => (int32)(*(int *)a - *(int *)b)
+
+int main()
+{
+    printf("%d %s %.3f\n", 42, "from C", cos(0))
+    int xs[5] = { 4, 1, 3, 0, 2 }
+    qsort(xs, 5u, 8u, by_value)                // a .cp function where C expects one: a callback
+    print(xs[0], xs[4], c_strlen("abc"), compressBound(1000u))
+    return 0
+}
+```
+
+**Declarations.** A declaration is a C prototype in .cp types: parameter
+names are optional, `f(void)` means no parameters, `...` is C's varargs, and
+`as "symbol"` gives the C name when the .cp name has to differ (std already
+has an `exit`, a `strlen`). An extern function is an ordinary .cp function to
+the rest of the program: overloads, UFCS (`"abc".c_strlen()`), function
+values. Each becomes a small bridge function whose body is one `CALL_C`; the
+optimizer inlines it, so a call costs what the C call costs.
+
+**Types.** Write the C type's .cp equivalent; the compiler passes each the way
+the platform's C calling convention says (System V on Linux, Microsoft x64
+on Windows):
+
+| C | .cp |
+|---|---|
+| `char` (as a number), `signed char` | `int8` |
+| `unsigned char` | `byte` (or `char` for text) |
+| `short`, `unsigned short` | `int16`, `uint16` |
+| `int`, `unsigned` | `int32`, `uint32` |
+| `long long`, `size_t`, `ptrdiff_t`; Linux `long` | `int`, `uint` |
+| Windows `long` | `int32` |
+| `double`, `float` | `float`, `float32` |
+| `_Bool` | `bool` |
+| `T *`, `const T *` | `T *`, `const T *` (`char *` strings as they are) |
+| `struct s` by value | a .cp `struct` with the same fields: the layout is C's |
+| a function pointer | `extern fn(A, B) -> R` |
+
+- C leaves the bits above a small result undefined. The bridge extends an
+  `int32` result to 64 bits; a C function declared as returning `int` (64 bits)
+  when it returns a C `int` would hand back garbage in the top half.
+- A struct goes by value as C does: in registers when System V says so
+  (eightbyte by eightbyte, floats in xmm), otherwise on the stack, or by
+  hidden pointer for the result. A struct with `_on_destroy` can't be passed
+  by value (pass a pointer).
+- References don't exist in C: an extern function takes `T *`, not `T &`.
+- Through `...` the C default promotions apply: a `float32` goes as a
+  double, small integers as 64-bit words. A struct can't go through `...`.
+  Literals keep their own type: `printf("%f", 2)` passes an integer, as it
+  would in C (write `2.0`).
+
+**Libraries.** The string names the library:
+
+| written | Linux | Windows |
+|---|---|---|
+| `"c"`, `"m"` | `libc.so.6`, `libm.so.6` | `msvcrt.dll` |
+| `"dl"`, `"pthread"`, `"rt"` | `libdl.so.2`, `libpthread.so.0`, `librt.so.1` (since glibc 2.34 libc has their functions; either works) | – |
+| `"z"`, `"sqlite3"` | `lib<name>.so`, else `lib<name>.so.N` | `<name>.dll` |
+| `"libz.so.1"`, `"user32.dll"` | that file | that dll |
+| `"./vendor/libfoo.so"` | that file, relative to the source file | – |
+| `"libfoo.a"`, `"./obj/foo.o"` | linked into the executable (below) | – |
+
+On Linux cpc finds the library as the system loader will (`LD_LIBRARY_PATH`,
+`/etc/ld.so.conf`, the standard directories), asks the loader for it by its
+SONAME (`libz.so.1`), and checks that every declared function is in it:
+
+```
+x.cp:1:18: error: C function 'compres' is not in libz.so.1 (/lib/x86_64-linux-gnu/libz.so)
+```
+
+A library given by path is found at run time through the executable's
+RUNPATH (`$ORIGIN/../vendor`): ship the library at the same place relative
+to the program. A program using shared libraries is a dynamic executable:
+the system loader (`ld-linux`) loads them and binds every C function before
+`main` runs. Nothing else is involved. cpc writes the dynamic executable
+itself and never runs a C compiler or a linker.
+
+**C function pointers.** `extern fn(A) -> R` is a C function's address. A
+.cp function value (`fn(A) -> R`) is something else (a record, 11.3), so
+the two don't convert into each other. Where a C function pointer is
+expected, a named .cp function, or a lambda written there that captures
+nothing, becomes one: cpc generates a C entry for it, which takes the
+arguments the C way and calls the .cp function. That is a callback.
+
+```c
+extern "c" void qsort(void * base, uint n, uint size, extern fn(const void *, const void *) -> int32 cmp)
+
+int32 desc(const void * a, const void * b) => (int32)(*(int *)b - *(int *)a)
+
+int xs[4] = { 1, 3, 2, 4 }
+qsort(xs, 4u, 8u, desc)                                                  // a named function
+qsort(xs, 4u, 8u, (const void * a, const void * b) => (int32)(*(int *)a - *(int *)b)) // a lambda
+extern fn(const void *, const void *) -> int32 cmp = desc               // stored, then passed
+let c = (extern fn(int32) -> int32)load_dynamic_func(lib, "abs")        // from an address
+print(c(-5))                                                             // called from .cp: 5
+```
+
+A callback's parameters must take what C passes: the same types, or a wider
+integer (`int` for C's `int32`), or `float` for C's `float32`. A lambda that
+captures locals can't be one: C passes no context. Pass state through the C
+function's user data pointer instead, as C does.
+
+**Loading at run time.** `load_dynamic_lib(path)` (the system's `dlopen` on
+Linux, `LoadLibrary` on Windows) and `load_dynamic_func(lib, name)` give an
+address to cast to its type:
+
+```c
+let lib = load_dynamic_lib("./plugin.so")
+if (!lib) { print(dynamic_error()); return 1 }
+let add = (extern fn(int, int) -> int)load_dynamic_func(lib, "add")
+print(add(20, 22))                          // 42
+```
+
+A program that uses them links libdl (so it is dynamic). Libraries a program
+always needs are better declared in an `extern` block: the loader binds those
+before `main`, and cpc checks them while compiling.
+
+**Static linking.** An `extern` library ending in `.a` or `.o` is linked into
+the executable by cpc. It reads the objects and pulls in each archive member
+that defines something the program or an earlier member needs. It places their
+code after the program's and applies their relocations. What the C code needs
+from shared libraries (libc, libm, ...) the loader provides, as with a system
+linker. A C object that needs nothing from libc leaves the program static.
+
+```c
+extern "./vendor/libfast.a" {               // cc -c fast.c && ar rcs libfast.a fast.o
+    int32 dot3(const int32 * a, const int32 * b)
+}
+int32 a[3] = { 1, 2, 3 }
+int32 b[3] = { 4, 5, 6 }
+print(dot3(a, b))                           // 32
+```
+
+Objects can be built with any of the usual code models (PIE, `-fPIC`,
+`-fno-pic`). Their constructors (`.init_array`) run before `main`. Not
+supported: thread local variables (`__thread`), `.fini_array`, C++
+exception tables. Windows can't link static libraries yet.
+
+**C and std together.** std never needs C itself, but when a program links
+the C runtime anyway, std cooperates with it:
+- **Output:** `print` writes through C's `stdout`, so `print` and `printf`
+  share one buffer and keep their order (also in a pipe).
+- **Exit:** `exit` and returning from `main` end through C's `exit`, which
+  flushes C's buffered output and runs `atexit` functions and library
+  destructors.
+- **Threads:** `thread.spawn` starts threads with `pthread_create`, so C code
+  called on them has thread state of its own (`errno`, malloc's caches,
+  stdio's locks).
+
+These use `__libc("name")` (8.8): weak imports that cost a static program
+nothing.
+
+**Not yet:** C headers (declarations are written by hand for now), C's
+`long double`, unions passed by value, bitfields, variadic C function
+pointers (`extern fn(..., ...)`).
 
 ## 9. Initialization and storage
 
@@ -2132,6 +2346,13 @@ The entry point is the compiler-generated `_start` (Linux):
 7. `exit_group(rax)`: main's return value is the exit code. A `void main`
    exits with 0.
 
+A **dynamic** program (one using a shared C library, 8.11) is entered by the
+system loader after it has loaded the libraries, run their initializers and
+bound every C function. `_start` then registers the loader's cleanup with
+`__cxa_atexit`, runs as above, and ends through libc's `exit(code)` instead of
+`exit_group`. A program with statically linked C code calls its
+constructors (`.init_array`) before `__global_init`.
+
 `exit(code)` in std flushes stdout, then calls `exit_group`, so it ends
 every thread.
 
@@ -2221,12 +2442,23 @@ but these rules hold at every boundary.
   - The optimized build keeps register locals in the preserved registers.
     `-O0` code never touches them, so it preserves them trivially.
   - C code (System V) preserves `rbx`, `r12`–`r15` but no xmm register, so
-    on Linux a function containing `__ccall` saves and restores
+    on Linux a function containing a C call (`CALL_C`) saves and restores
     `xmm8`–`xmm15` around each one.
   - The Windows ABI preserves all of them (and `xmm6`–`xmm15` whole), so
-    `__ccall` / `__wincall` there need no saves.
-- The stack is **not** kept 16-byte aligned internally. Only `__ccall`,
-  `__wincall` and the Windows shim realign.
+    C calls there need no saves.
+- The stack is **not** kept 16-byte aligned internally. Only C calls, C
+  entries and the Windows shim realign.
+
+**C calls** (`CALL_C`, `src/c_call.hpp`) take their words off the machine
+stack and pass them the C way: System V (`rdi rsi rdx rcx r8 r9`,
+`xmm0`–`xmm7`, structs split into eightbytes, `al` = xmm count for varargs)
+or Microsoft x64 (four positional slots, 32 bytes of shadow space, struct
+copies by address, varargs floats in both registers). The frame they build
+below the old `rsp` holds the stack arguments, the saved `rsp`, the
+function and the struct result's address. **C entries** (callbacks) do the
+reverse: they spill the C argument registers, push the arguments as words,
+call the .cp function with `rbp` zeroed (crash traces stop at the boundary),
+and return its result in `rax` / `xmm0` / `rdx:rax` as C expects.
 
 A call `f(a, b)` in each convention:
 
@@ -2269,8 +2501,9 @@ A plain function's record is the 8 bytes right before its code (written by the
 backend); a capturing lambda's record is `[code, &capture0, &capture1, ...]`
 in the frame that made it. An indirect call loads the code from the record,
 passes the record in `r11`, and otherwise uses exactly the convention in 11.1.
-A lambda with captures saves `r11` first thing (`PUSH_RT 3`). `__clone` and
-`__ccall` take the code address out of a function value themselves.
+A lambda with captures saves `r11` first thing (`PUSH_RT 3`). `__clone`
+takes the code address out of a function value itself. A C function pointer
+(`extern fn`) is not a record: it is the code address, and only C calls use it.
 
 ### 11.4 Function table (for stack traces)
 
@@ -2331,14 +2564,17 @@ Function names follow the entries as C strings.
   std, picked with `__windows()` (a compile-time constant) and calling Win32
   with `__wincall("Name", args...)`: open (`CreateFileW`), processes
   (`CreateProcessW`), argv, page allocation, threads, dynamic libraries
-  (`LoadLibraryExW` / `GetProcAddress`: the ELF loader is Linux-only). `"dll!Name"` imports
+  (`LoadLibraryExW` / `GetProcAddress`; Linux uses `dlopen`). `"dll!Name"` imports
   from another dll; a bare name comes from kernel32. The import table lists
   each dll once.
-- `__wincall` and `__ccall` use the Microsoft x64 convention: arguments 1-4
-  in `rcx`, `rdx`, `r8`, `r9`, the rest on the stack above 32 bytes of shadow
-  space, `rsp` 16-byte aligned (up to 12 arguments). A Win32 function
-  returning a 32-bit value leaves the top half of `rax` undefined: std reads
-  those through `__u32` / `__i32`.
+- C calls (`extern` functions, `__wincall`) use the Microsoft x64
+  convention: arguments 1-4 in `rcx`, `rdx`, `r8`, `r9`, the rest on the
+  stack above 32 bytes of shadow space, `rsp` 16-byte aligned. An `extern`
+  declaration's result is extended by its type; `__wincall` returns all of
+  `rax`, so std reads 32-bit Win32 results through `__u32` / `__i32`.
+- The import table lists kernel32 (the shim's functions first), then every
+  dll the program's C functions come from. A program that uses msvcrt ends
+  through msvcrt's `exit`, which flushes C's output.
 - **Startup:** the loader passes no `argc` / `argv`. The entry code first
   calls std's `__args_init`, which converts `GetCommandLineW` to UTF-8 and
   splits it by the Microsoft C runtime's rules, then runs global init and
@@ -2394,8 +2630,8 @@ Notation: `[a, b]` means `b` is on top of the stack.
 | `PUSH_FUNC` | a = function index | → addr | the function's record (its code address - 8, see 11.3) |
 | `LOCAL_ADDR` | a = rbp offset | → rbp+a | params > 0, locals < 0 |
 | `GLOBAL_ADDR` | a = bss offset | → addr | |
-| `LOAD` | a = 1 or 8, b = 1: float | addr → v | size 1 zero-extends. `b` is only a hint (load into an xmm register) |
-| `STORE` | a = 1 or 8 | [v, addr] → v | writes the low `a` bytes; **pushes back the full untruncated `v`** |
+| `LOAD` | a = 1, 2, 4 or 8; b = `LD_*` flags | addr → v | zero extends, or sign extends with `LD_SIGNED`. `LD_FLOAT`: the value is a double (a hint: load into an xmm register). `LD_F32` (a = 4): memory holds a float32, widened to a double |
+| `STORE` | a = 1, 2, 4 or 8; b = `LD_F32` or 0 | [v, addr] → v | writes the low `a` bytes (`LD_F32`: the double rounded to a float32); **pushes back the full `v`** |
 | `COPY` | a = bytes | [src, dst] → dst | front to back; `a` may be 0. Partial overlap unspecified (6.7) |
 | `ZERO` | a = bytes | addr → addr | zero `a` bytes |
 | `POP` | | v → | |
@@ -2415,6 +2651,8 @@ Notation: `[a, b]` means `b` is on top of the stack.
 | `I2F` | | i → f | signed |
 | `U2F` | | u → f | correct for u ≥ 2^63 |
 | `F2I` | | f → i | truncates; NaN or out of range → INT_MIN |
+| `SEXT` | a = 8, 16, 32 | v → v | sign extend the low `a` bits (int8 / int16 / int32) |
+| `F32` | | f → f | round a double to float32 precision (`cvtsd2ss` + `cvtss2sd`) |
 | `LABEL` | a = id | – | while generating and inlining, label ids are unique across the program; `renumber_labels` (before the optimizer passes and the backend) then gives each function dense ids `0 .. label_count-1` |
 | `JMP` | a = label | – | |
 | `JZ JNZ` | a = label | v → | tests all 64 bits |
@@ -2427,8 +2665,8 @@ Notation: `[a, b]` means `b` is on top of the stack.
 | `SYSCALL` | a = count incl. number | [n, a1..] → result | Linux register order: rax, rdi, rsi, rdx, r10, r8, r9 |
 | `CLONE` | | [flags, stack, ctid, fn, arg] → tid | see 11.5 |
 | `XCHG` | | [addr, v] → old | locked 64-bit swap |
-| `CALL_ABI` | a = arg count | [args..., fn] → rax | System V: rdi, rsi, rdx, rcx, r8, r9; 16-byte aligned |
-| `PUSH_RT` | a = 0/1/2/3 | → addr or 0 | function table / crash trampoline / sigreturn trampoline / this closure's record (`r11` on entry: only as a lambda's first instruction) |
+| `CALL_C` | a = words popped, b = signature + import | [[result addr], args..., [fn]] → rax | a C call (11.1): `b & 0xffffffff` indexes `ir->c_sigs`, `b >> 32` is the import (1 based) or 0 for a pointer on top. A struct argument's word is its address; a struct result's address is below the arguments and comes back |
+| `PUSH_RT` | a = 0..6 | → addr or 0 | function table / crash trampoline / sigreturn trampoline / this closure's record (`r11` on entry: only as a lambda's first instruction) / C import `b`'s address (0 when a weak import is unbound) / windows thread entry / C entry `b` (a callback) |
 | `INLINE_BEGIN` / `INLINE_END` | a = function index | – | brackets an inlined body (only after inlining). No code. The backend records the range for 11.4 |
 | `FSQRT` | | f → sqrt(f) | `sqrtsd`: correctly rounded; NaN below zero |
 | `MEMCOPY` | | [dst, src, n] → dst | copy `n` bytes front to back (`rep movsb`); partial overlap as in 6.7 |
@@ -2536,7 +2774,7 @@ Before merging a backend or optimizer change, confirm that it:
    - exactly the preserved registers of 11.1;
    - functions emitted contiguously in index order (the function table),
      with inlined ranges recorded.
-6. Treats `XCHG`, `SYSCALL`, `CLONE` and `CALL_ABI` as full memory barriers:
+6. Treats `XCHG`, `SYSCALL`, `CLONE` and `CALL_C` as full memory barriers:
    no loads or stores move across them, and no memory is cached in registers
    across them.
 7. Assumes nothing about memory reached through a pointer after any store or
@@ -2680,7 +2918,7 @@ grows linearly with the size of an expression.
        extended over any loop it partly covers.
      - Integers go to `rbx`, `r12`–`r15`; floats to `xmm4`–`xmm7` when no
        call happens while they live, otherwise to `xmm8`–`xmm15`.
-   - Rare operations (syscalls, `clone`, `__ccall`, big copies) spill
+   - Rare operations (syscalls, `clone`, C calls, big copies) spill
      everything and reuse the `-O0` code.
    - Direct calls to functions taking register arguments (11.1) move the
      arguments into place as one parallel move, with a cycle broken through

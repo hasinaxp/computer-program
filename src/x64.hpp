@@ -48,6 +48,7 @@
 #define PFX_66   0x66   // operand size / sse "packed double" selector
 #define PFX_F2   0xF2   // sse scalar double
 #define PFX_REP  0xF3
+#define PFX_F3   0xF3   // sse scalar single (the same byte as rep)
 
 // ---- ModRM / SIB ----
 #define MOD_IND    0    // [rm]
@@ -130,6 +131,13 @@
 #define OP2_SETCC      0x90  // setcc r/m8 (+ condition)
 #define OP2_IMUL       0xAF  // imul r, r/m
 #define OP2_MOVZX8     0xB6  // movzx r, r/m8
+#define OP2_MOVZX16    0xB7  // movzx r, r/m16
+#define OP2_MOVSX8     0xBE  // movsx r, r/m8   (REX_W: to 64 bits)
+#define OP2_MOVSX16    0xBF  // movsx r, r/m16
+#define OP2_CVTSS2SD   0x5A  // F3 0F 5A: xmm <- float32 widened; F2 0F 5A (cvtsd2ss): rounded to float32
+#define OP2_MOVSS_STORE 0x11 // F3 0F 11: m32 <- xmm (low float32)
+#define OP2_MOVUPS_LOAD  0x10 // 0F 10: xmm <- m128
+#define OP2_MOVUPS_STORE 0x11 // 0F 11: m128 <- xmm
 #define OP2_CMPSD      0xC2  // F2 0F C2 /r imm8: compare predicate below
 
 #define CMPSD_EQ   0

@@ -224,11 +224,31 @@ static module_t * find_module(const char * prefix)
     return 0;
 }
 
+// is `path` inside a library directory (--lib, or lib/ next to the compiler)?
+// compared as real paths: the same file named from another directory is the same file
+static bool path_in_lib(const char * path)
+{
+    static const char * dirs[2] = { 0, 0 };
+    if (!dirs[0])
+    {
+        dirs[0] = canon_path(g_lib_dir);
+        dirs[1] = canon_path(str_format("%s/lib", compiler_exe_dir()));
+    }
+    const char * p = canon_path(path);
+    for (int i = 0; i < 2; i++)
+    {
+        size_t n = strlen(dirs[i]);
+        if (strncmp(p, dirs[i], n) == 0 && (p[n] == '/' || p[n] == '\\')) return true;
+    }
+    return false;
+}
+
 static source_file_t * new_file(const char * path, const char * module)
 {
     source_file_t * file = allocate<source_file_t>(g_arena);
     file->path = str_dup(path);
     file->module = module && *module ? module : 0;
+    file->is_lib = path_in_lib(path);
     return file;
 }
 

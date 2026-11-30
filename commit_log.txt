@@ -1,24 +1,81 @@
-regex: lib/regex.cp, python's re syntax, never exponential
+C interop: extern blocks, the full C ABI, dynamic + static linking, sized types
 
-- lib/regex.cp (import "regex"): . [abc] [^a-z] \d \w \s \D \W \S \b \B ^ $
-  ( ) (?: ) | * + ? {n} {n,} {,m} {n,m}, lazy forms, (?i), escapes. no
-  backreferences; ^ $ are the whole string's ends.
-- engine: the pattern compiles to a small instruction list (char, any, set,
-  split, jmp, save, ...; relative jumps so a{n,m} just copies the atom), run by
-  backtracking with an explicit stack and a visited bitset over (instruction,
-  position) - re2's "bit state": python's leftmost-first answer, at most
-  pattern * text steps ((a+)+$ is instant; python hangs). one bitset per
-  string, reused across a find_all / replace / split.
-- api: regex.compile(pat) (a bad pattern panics with what and where;
-  regex.is_valid first for user input), re.search(s[, from]) -> regex.found
-  (if (m), m.group(i), m.start(i), m.end(i), print(m)), re.test, re.full,
-  for (let m in re.matches(s)), re.find_all, re.count, re.replace (\0-\9),
-  re.split, one-off regex.test(pat, s) / regex.replace(pat, s, with).
-  the matches() iterator owns a copy of the pattern, so
-  regex.compile(p).matches(s) is safe.
-- preprocess: `import "x"` that finds the importing file itself is an error
-  naming the problem (a test called regex.cp imported itself and got a
-  baffling overload error).
-- tests: tests/programs/regexes.cp (cases checked against python's re).
-- docs: manual (after the ds table), cheatsheet `import "regex"`, README
-  section + highlights + project structure.
+C when a program asks for it, and only then: a program with no extern library
+is still a static executable without libc. cpc never runs a C compiler or a
+linker; it writes the dynamic tables and links C objects itself.
+
+sized types
+- int8 int16 int32 uint16 uint32 float32 (byte is the unsigned 8 bit one):
+  C's sizes and alignment, so C structs lay out the same. one table
+  (g_prims) gives every primitive its name, size and signedness.
+- values are held extended to 64 bits; arithmetic promotes to int as in C;
+  storing narrows (wraps); ++ / op= wrap in the variable's type; a sized int
+  prefers int in overload resolution.
+- float32 is held as a double and rounded after every operation: + - * /
+  sqrt give exactly C's float results. a float32 parameter is copied into a
+  real float32 slot, so &x is a float32*.
+- ir: IR_LOAD / IR_STORE take sizes 1, 2, 4, 8 with LD_FLOAT / LD_SIGNED /
+  LD_F32 flags; new IR_SEXT and IR_F32. both backends, the constant folder,
+  store forwarding, constant propagation and the compile-time evaluator know
+  them. emit_conversion is one general numeric conversion (casts use it).
+
+extern
+- extern "lib" { int32 printf(const char * fmt, ...); uint c_strlen(const
+  char *) as "strlen" } or one declaration without braces. parameter names
+  optional, `...` is C varargs, `as` gives the C symbol.
+- each extern function becomes a bridge: a .cp function whose body is one
+  IR_CALL_C, so overloads, ufcs, defaults and function values just work and
+  the optimizer inlines it.
+- IR_CALL_C (src/c_call.hpp) replaces IR_CALL_ABI: a full C signature per
+  call (int sizes and signedness, double, float32, structs by value classified
+  per eightbyte, struct results, varargs with C's promotions). System V on
+  linux (registers, stack, al for varargs, MEMORY structs, rax:rdx / xmm0:xmm1
+  results) and Microsoft x64 on windows (four slots, shadow space, struct
+  copies by address, varargs floats in both registers). small results are
+  extended by their declared type.
+- extern fn(A) -> R: a C function pointer type (a code address, not a .cp
+  record). callable from .cp; a named function or a capture-free lambda used
+  where one is expected becomes a C entry (callback), with any overload
+  picked by C's argument types. __ccall is gone.
+- libraries: "c" "m" "dl" "pthread" "rt" "z" "libz.so.1" "./my.so"; found
+  like the loader finds them (LD_LIBRARY_PATH, /etc/ld.so.conf, standard
+  dirs), named by SONAME, every declared function checked at compile time.
+  glibc 2.34's move of dl/pthread functions into libc is handled. windows:
+  "c"/"m" are msvcrt.dll, anything else <name>.dll.
+- linux executables become dynamic when they use a shared library: PT_INTERP,
+  .dynamic, dynsym/dynstr/hash, GLOB_DAT relocations into a GOT, RUNPATH
+  ($ORIGIN relative) for libraries given by path, PT_GNU_STACK. _start
+  registers the loader's cleanup (__cxa_atexit) and ends through libc's exit.
+  windows programs using msvcrt end through msvcrt's exit.
+- `if (__windows())` is decided while generating ir: only this target's side
+  exists (so linux-only C calls don't import dlls on windows).
+
+static linking (src/link.hpp)
+- extern "libfoo.a" / "foo.o": cpc links the objects into the executable.
+  archive members are pulled on demand; text after the program's code, data
+  after its data, bss and common symbols after its globals; relocations 64,
+  PC32, PLT32, 32, 32S, PC64, GOTPCREL(X), GOTOFF64, GOTPC32;
+  _GLOBAL_OFFSET_TABLE_; .init_array runs before main. works with PIE,
+  -fPIC and -fno-pic objects.
+- what objects leave undefined binds to shared libraries (the program's, then
+  libc / libm / libpthread / libdl): calls through PLT stubs, GOTPCREL through
+  the GOT, directly addressed data (stdout) through copy relocations.
+- a C object that needs nothing from libc leaves the program static.
+
+std / lib
+- std cooperates with C when the program links it anyway, through weak
+  imports (__libc("name"), null in a static program): print goes through
+  C's stdout (print and printf keep their order), exit goes through C's exit,
+  thread.spawn uses pthread_create / pthread_join.
+- load_dynamic_lib / load_dynamic_func use dlopen / dlsym (the hand written
+  ELF loader is gone): the result is cast to an extern fn. new
+  dynamic_error(); dynlib has __bool__.
+- fix: compiling from another directory compiled every std function (the
+  "library file" test compared paths as written); files now know whether
+  they are in a library directory by real path.
+
+tests: tests/programs/sized_types.cp, c_abi.cp (+ c_abi.c: every System V
+corner, callbacks), c_static.cp (+ c_static.c, an archive linked by cpc);
+the C parts build only when a C compiler is around. examples/dynlib.cp uses
+typed pointers. docs: manual 4, 5, 8.8, 8.11 (new), 10, 11, 12; cheatsheet
+C functions; README "Calling C"; vscode extension keywords.

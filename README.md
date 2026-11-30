@@ -7,12 +7,14 @@ dependency-free C++.**
 ![language: C++14](https://img.shields.io/badge/compiler-C%2B%2B14%2C%20header--only-blue)
 ![dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)
 ![targets](https://img.shields.io/badge/targets-Linux%20x64%20%7C%20Windows%20x64-lightgrey)
-![tests](https://img.shields.io/badge/tests-124%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-132%20passing-brightgreen)
 
 No LLVM, no lex/yacc, no assembler, no linker, no libc. `cpc` turns source into
 machine code byte by byte and writes the ELF / PE file itself. The programs it
 produces run within a few tens of percent of `gcc -O2` (see
-[Performance](#performance)) and start with about 200 KB of memory.
+[Performance](#performance)) and start with about 200 KB of memory. When you
+want C's libraries, `extern "z" { ... }` calls them directly, and cpc links C
+archives into the executable itself.
 
 ```c
 import "ds"
@@ -68,13 +70,18 @@ fib(30) = 832040
   special functions (`__str__`, `__len__`, `__iter__`, ...).
 - **Modules and packages** the Python way: `import "geo"`, `geo.shapes.area`,
   `_package.cp`, relative imports, `_private` names.
+- **C when you want it:** declare C functions in an `extern` block and call any
+  shared library (libc, libz, sqlite, Win32), with structs by value, varargs
+  and callbacks. Libraries are checked at compile time, and cpc links C
+  archives (`.a`) and objects (`.o`) itself. Programs without C stay static
+  and libc-free.
 - **The library is written in the language itself:**
   - core: strings, files, processes, data structures, regular expressions,
     bigint math and time;
   - concurrency: TCP sockets and real kernel threads;
-  - runtime: a dynamic library loader and crash stack traces.
-- **Two targets from any host:** static Linux ELF over raw syscalls, and
-  Windows PE over kernel32.
+  - runtime: dynamic library loading and crash stack traces.
+- **Two targets from any host:** Linux ELF over raw syscalls (static, or
+  dynamic when the program uses C libraries), and Windows PE over kernel32.
 - **Tooling:** a VS Code extension with live errors, go to definition, hover
   and completion. Errors show `file:line:col` with a caret.
 
@@ -101,7 +108,7 @@ sh scripts/compile.sh                 # builds ./cpc (any C++14 compiler)
 - [Building the compiler](#building-the-compiler) · [Performance](#performance)
 - [The language in five minutes](#the-language-in-five-minutes)
 - [Modules and packages](#modules-and-packages) · [Errors without ceremony](#errors-without-ceremony)
-- [The standard library](#the-standard-library-libstdcp) · [Regular expressions](#regular-expressions-libregexcp)
+- [The standard library](#the-standard-library-libstdcp) · [Regular expressions](#regular-expressions-libregexcp) · [Calling C](#calling-c)
 - [Project structure](#project-structure) · [How the backend works](#how-the-backend-works)
 - [Design notes & limits](#design-notes--limits-honest-section)
 
@@ -195,6 +202,8 @@ bool   b = true
 char * s = "text"     // strings are char*, always null terminated
 int    a[8] = {1, 2}  // arrays; the rest is zeroed
 byte   n = 200        // unsigned 8 bit number (char is the same size, but text)
+int32  w = -5         // also int8 int16 uint16 uint32 float32: C's sizes, for C data
+                      //   and compact structs; arithmetic promotes to int, as in C
 bytes<16> k = "key"   // n raw bytes as a value: copies, == compares, b[i] is a byte
 
 typedef const char * cstr      // a second name for a type (an alias, as in C)
@@ -732,20 +741,40 @@ Real kernel threads: `spawn` is built on the compiler's `__clone` builtin
 (clone(2) with a fresh stack), `join` and `mutex` on futex(2), and the atomic
 `__atomic_xchg` builtin. Read lib/thread.cp — it is 60 lines.
 
-### Dynamic library loading
+### Calling C
 
 ```c
-let lib = load_dynamic_lib("plugin.so")           // std maps + relocates the ELF
-let add = load_dynamic_func(lib, "add")           // finds it in .dynsym
-print(f"{__ccall(add, 20, 22)}")                  // 42 - calls with the C ABI
+extern "c" {
+    int32 printf(const char * fmt, ...)
+    void qsort(void * base, uint n, uint size, extern fn(const void *, const void *) -> int32 cmp)
+}
+extern "z" uint compressBound(uint n)              // libz, found and checked at compile time
+extern "./vendor/libfast.a" int32 dot3(const int32 * a, const int32 * b)  // linked in by cpc
+
+int32 by_value(const void * a, const void * b) => (int32)(*(int *)a - *(int *)b)
+
+int main()
+{
+    int xs[4] = { 3, 1, 2, 0 }
+    qsort(xs, 4u, 8u, by_value)                      // a .cp function as a C callback
+    printf("%d %d %lu\n", xs[0], xs[3], compressBound(1000u))
+    print("print and printf share C's stdout buffer: their order holds")
+}
 ```
 
-On Linux the loader lives in lib/std.cp (plain .cp code!) and works with
-self-contained shared objects (`cc -shared -fPIC -nostdlib plugin.c`). On
-Windows the same functions use `LoadLibraryExW` / `GetProcAddress`, so any
-DLL works (`clang -shared -nostdlib -Wl,-noentry -o plugin.dll plugin.c`).
-`__ccall` is the compiler builtin that bridges into the platform's C ABI
-(System V, or Microsoft x64).
+- **Signatures:** write C's types in .cp (`int32`, `float32`, structs with the
+  same fields, `extern fn(...)` for function pointers). The compiler passes
+  them as the platform's C ABI says (System V or Microsoft x64), structs by
+  value and varargs included.
+- **Shared libraries:** cpc finds each one as the system loader will, records
+  its SONAME, and fails the build if a declared function isn't in it. The
+  executable becomes a dynamic one that `ld-linux` loads.
+- **Static C code:** `.a` and `.o` files are linked into the executable by
+  cpc's own linker, with libc and libm coming from the system as needed.
+- **No C, no change:** a program with no `extern` library is the same
+  static, libc-free executable as before.
+- **Loading at run time:** `load_dynamic_lib` / `load_dynamic_func` (`dlopen`,
+  or `LoadLibrary`) give an address you cast to `extern fn(...)`.
 
 ### Crash stack traces
 
@@ -801,8 +830,12 @@ src/
     x64.hpp              named x86-64 encoding bytes (registers, opcodes, ModRM)
     codegen_opt.hpp      optimizing code generator: registers, folding, scalar replacement,
                          magic-number division, jump tables
-    compile_linux.hpp    x86-64 encoder (both backends), -O0 code, static ELF64 writer, _start
-    compile_windows.hpp  PE64 writer + kernel32 import table + syscall shim
+    c_interop.hpp        extern C functions: C types, finding + checking libraries, bridges, callbacks
+    c_call.hpp           the C calling conventions (System V, Microsoft x64), both directions
+    link.hpp             the static linker: .o / .a into the executable, relocations, PLT/GOT, copies
+    compile_linux.hpp    x86-64 encoder (both backends), -O0 code, ELF64 writer (static or
+                         dynamic), _start
+    compile_windows.hpp  PE64 writer + import table + syscall shim
 lib/
     std.cp               the standard library, incl. the crash tracer (in .cp)
     thread.cp            threads + mutexes (in .cp)
@@ -849,6 +882,9 @@ with copy semantics enforced by the IR generator.
 Executables are freestanding:
 `_start` is emitted by the compiler, the standard library reaches the kernel
 through the `syscall` builtin, and the ELF/PE files are written field by field.
+A program that declares C libraries gets the dynamic linking tables
+(`PT_INTERP`, `.dynamic`, a GOT the loader fills) written the same way, and C
+archives are linked in by cpc's own linker.
 
 On Windows there are no stable syscalls, so `IR_SYSCALL` compiles to a call into
 a generated shim that translates the Linux numbers std.cp uses for its hot
@@ -859,6 +895,7 @@ ABI) under `if (__windows())`: argv, open, processes, threads.
 ## Design notes & limits (honest section)
 
 - `int`/`uint` are 64-bit; `float` is a double. `char` is an unsigned byte.
+  The sized types (`int8`..`uint32`, `float32`) promote to them in arithmetic.
 - Everything is zero initialized, including `alloc`'d memory.
 - Lambdas capture enclosing locals by reference, so a capturing lambda can't
   escape its scope (the ownership checks refuse it).
@@ -878,8 +915,9 @@ ABI) under `if (__windows())`: argv, open, processes, threads.
   function values (and `-O0` builds) push them. There is no auto-vectorization.
 - Everything in std and lib/ (threads, processes, sockets, crash traces,
   dynamic libraries, argv, files, print, time) works on both targets.
-- The Linux dynamic loader handles self-contained `-nostdlib` shared objects
-  (R_X86_64_RELATIVE relocations); it is a teaching loader, not a full ld.so.
+- C interop is declared by hand for now (C header import comes later). Not
+  supported: `long double`, unions and bitfields by value, thread local
+  variables in linked C code, and static linking for Windows.
 - Error messages carry file:line:col plus the offending source line and caret.
 ```
 examples/hello.cp:3:15: error: no matching function 'flurp(int)'

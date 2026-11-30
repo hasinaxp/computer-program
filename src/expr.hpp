@@ -10,6 +10,7 @@
 // ============================================================================
 
 #include "sema.hpp"
+#include "c_interop.hpp"
 
 // ---- ownership: scoped heap blocks, free and defer checks ------------------
 //
@@ -200,6 +201,19 @@ static type_t * gen_call_ptr(genfn_t & g, ast_node_t * callee, type_t * fn_type,
 {
     if (args.count != fn_type->params.count)
         error_at(pos, "function takes %d argument(s), got %d", fn_type->params.count, args.count);
+    if (fn_type->c_abi) // a C function: [result address], arguments, its address
+    {
+        c_sig_t sig = {};
+        sig.ret = c_type_of(fn_type->inner, pos, "a C function's result");
+        sig.fixed = args.count;
+        for (int i = 0; i < args.count; i++) push(sig.args, c_type_of(fn_type->params[i], pos, "a C function's parameter"));
+        bool sret = fn_type->inner->kind == TYPE_STRUCT;
+        if (sret) emit_sret_arg(g, fn_type->inner, into);
+        for (int i = 0; i < args.count; i++) emit_call_arg(g, fn_type->params[i], args[i], false);
+        gen_expr(g, callee);
+        emit(g, IR_CALL_C, args.count + (sret ? 1 : 0), call_c_operand(c_sig_index(g.sema->ir, sig), -1));
+        return fn_type->inner;
+    }
     for (int i = 0; i < args.count; i++) emit_call_arg(g, fn_type->params[i], args[i], false);
     int words = args.count;
     if (fn_type->inner->kind == TYPE_STRUCT) { emit_sret_arg(g, fn_type->inner, into); words++; }
@@ -221,25 +235,15 @@ static void gen_word_args(genfn_t & g, list_t<ast_node_t*> & args, int from, con
 
 #define WIN_MAX_CALL_ARGS 12 // enough for every win32 call std makes (CreateProcessW: 10)
 
-// "CreateFileW" -> "kernel32.dll!CreateFileW", "WS2_32!send" -> "ws2_32.dll!send";
-// the index of that import in ir->win_imports (added once)
+// "CreateFileW" -> kernel32.dll's CreateFileW, "WS2_32!send" -> ws2_32.dll's send
 static int win_import_index(ir_t * ir, const char * spec)
 {
     const char * bang = strchr(spec, '!');
-    const char * full = 0;
-    if (!bang) full = str_format("kernel32.dll!%s", spec);
-    else
-    {
-        char * dll = (char *)str_dup(spec, (int)(bang - spec));
-        for (char * c = dll; *c; c++) *c = (char)tolower((unsigned char)*c);
-        size_t n = strlen(dll);
-        bool ext = n > 4 && str_eq(dll + n - 4, ".dll");
-        full = str_format(ext ? "%s%s" : "%s.dll%s", dll, bang);
-    }
-    for (int i = 0; i < ir->win_imports.count; i++)
-        if (str_eq(ir->win_imports[i], full)) return i;
-    push(ir->win_imports, full);
-    return ir->win_imports.count - 1;
+    if (!bang) return c_import_index(ir, "kernel32.dll", spec, false);
+    char * dll = (char *)str_dup(spec, (int)(bang - spec));
+    for (char * c = dll; *c; c++) *c = (char)tolower((unsigned char)*c);
+    size_t n = strlen(dll);
+    return c_import_index(ir, n > 4 && str_eq(dll + n - 4, ".dll") ? dll : str_format("%s.dll", dll), bang + 1, false);
 }
 
 static type_t * gen_variant(genfn_t & g, int vi, list_t<ast_node_t*> & args, ast_node_t * node);
@@ -309,8 +313,8 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
     {
         if (args.count != 1) error_at(pos, "__sqrt takes 1 argument");
         type_t * t = gen_expr(g, args[0]);
-        if (is_int_family(t)) emit_conversion(g, t, type_prim(TYPE_FLOAT));
-        else if (t->kind != TYPE_FLOAT) error_at(args[0]->pos, "__sqrt needs a number");
+        if (!is_number(t)) error_at(args[0]->pos, "__sqrt needs a number");
+        emit_conversion(g, t, type_prim(TYPE_FLOAT));
         emit(g, IR_FSQRT);
         return type_prim(TYPE_FLOAT);
     }
@@ -333,20 +337,10 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
         emit(g, IR_PUSH_RT, which);
         return which == 0 ? type_ptr(type_prim(TYPE_CHAR)) : type_prim(TYPE_INT);
     }
-    if (str_eq(name, "__ccall")) // call into C code (the platform C abi): __ccall(fn, a, b, ...)
-    {
-        int max_args = g_target_windows ? WIN_MAX_CALL_ARGS : 6;
-        if (args.count < 1 || args.count > max_args + 1)
-            error_at(pos, "__ccall takes a function address plus up to %d arguments", max_args);
-        gen_word_args(g, args, 1, name);
-        if (gen_expr(g, args[0])->kind == TYPE_FUNC) emit(g, IR_LOAD, 8); // function address on top
-        emit(g, IR_CALL_ABI, args.count - 1);
-        return type_prim(TYPE_INT);
-    }
-    // __wincall("Name", args...): call a win32 function through the import
-    // table. "dll!Name" imports from that dll, a bare name from kernel32.
-    // std guards these with __windows(); on other targets the call is still
-    // type checked but compiles to 0.
+    // __wincall("Name", args...): call a win32 function (integer and pointer
+    // arguments, an integer result). "dll!Name" imports from that dll, a bare
+    // name from kernel32. std guards these with __windows(); on other targets
+    // the call is still type checked but compiles to 0.
     if (str_eq(name, "__wincall"))
     {
         if (args.count < 1 || args[0]->kind != AST_STR_LIT)
@@ -360,9 +354,28 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
             emit(g, IR_PUSH_INT, 0);
             return type_prim(TYPE_INT);
         }
-        emit(g, IR_PUSH_RT, 4, win_import_index(g.sema->ir, args[0]->str_val));
-        emit(g, IR_CALL_ABI, args.count - 1);
+        c_sig_t sig = {};
+        c_type_t word = { C_INT, 8, true, 0, false };
+        sig.ret = word;
+        for (int i = 1; i < args.count; i++) push(sig.args, word);
+        sig.fixed = sig.args.count;
+        int s = c_sig_index(g.sema->ir, sig);
+        emit(g, IR_CALL_C, args.count - 1, call_c_operand(s, win_import_index(g.sema->ir, args[0]->str_val)));
         return type_prim(TYPE_INT);
+    }
+    // __libc("exit"), __libc("pthread_create", "pthread"): the address of a C
+    // runtime function when the program links the C runtime anyway (it uses an
+    // extern library), else null - for std, which never needs C itself, to
+    // cooperate with it when it is there
+    if (str_eq(name, "__libc"))
+    {
+        if (args.count < 1 || args.count > 2 || args[0]->kind != AST_STR_LIT || (args.count == 2 && args[1]->kind != AST_STR_LIT))
+            error_at(pos, "__libc needs a function name (and a library) as string literals: __libc(\"exit\")");
+        const char * lib = g_target_windows ? "msvcrt.dll" : "libc.so.6";
+        if (args.count == 2) lib = c_find_lib(g.sema->ir, args[1]->str_val, ".", pos)->needed;
+        int imp = c_import_index(g.sema->ir, lib, args[0]->str_val, true);
+        emit(g, IR_PUSH_RT, 4, imp);
+        return type_ptr(type_prim(TYPE_VOID));
     }
     if (str_eq(name, "__windows")) // the target, as a constant: std picks its os code with it
     {
@@ -398,12 +411,12 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
             type_t * t = infer_type(g, args[i]);
             if (t->kind == TYPE_REF) t = t->inner;
             t = unconst(t);
-            if (!is_int_family(t) && t->kind != TYPE_FLOAT) prim = false;
+            if (!is_number(t)) prim = false;
             else common = !common ? t : (type_equal(common, t) ? common : common_type(common, t));
         }
         if (prim)
         {
-            bool is_max = str_eq(name, "max"), fl = common->kind == TYPE_FLOAT;
+            bool is_max = str_eq(name, "max"), fl = is_float_type(common);
             int m = alloc_temp(g, 8, fl);
             int t = alloc_temp(g, 8, fl);
             ir_op_t better = fl ? (is_max ? IR_FGT : IR_FLT)
@@ -512,7 +525,7 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
             type_t * pt = inst->param_types[k];
             if (!lend_temporary(g, pt, vals[a], lent)) emit_call_arg(g, pt, vals[a], ufcs_obj && a == 0);
             if (vals[a]->fs_view) { push(drops, g.fs_view_builder); vals[a]->fs_view = false; }
-            held[k] = alloc_temp(g, 8, pt->kind == TYPE_FLOAT ? 1 : 0);
+            held[k] = alloc_temp(g, 8, is_float_type(pt) ? 1 : 0);
             emit_set_local(g, held[k]);
         }
     }
@@ -677,11 +690,13 @@ static type_t * emit_binop(genfn_t & g, const char * op, type_t * common, src_po
 {
     binop_kinds_t * k = find_binop(op);
     if (!k) error_at(pos, "unsupported operator '%s'", op);
-    if (common->kind == TYPE_FLOAT)
+    if (is_float_type(common))
     {
         if (k->f == IR_NOP) error_at(pos, "operator '%s' does not apply to floats", op);
         emit(g, k->f);
-        return k->cmp ? type_prim(TYPE_BOOL) : type_prim(TYPE_FLOAT);
+        if (k->cmp) return type_prim(TYPE_BOOL);
+        if (common->kind == TYPE_FLOAT32) emit(g, IR_F32); // computed exactly in double, then rounded:
+        return common;                                       //   the correctly rounded float32 result
     }
     bool uns = common->kind == TYPE_UINT || common->kind == TYPE_PTR;
     emit(g, uns ? k->u : k->i);
@@ -692,6 +707,7 @@ static type_t * emit_binop(genfn_t & g, const char * op, type_t * common, src_po
 static type_t * common_type(type_t * a, type_t * b)
 {
     if (a->kind == TYPE_FLOAT || b->kind == TYPE_FLOAT) return type_prim(TYPE_FLOAT);
+    if (a->kind == TYPE_FLOAT32 || b->kind == TYPE_FLOAT32) return type_prim(TYPE_FLOAT32); // as in C
     if (a->kind == TYPE_PTR) return a;
     if (b->kind == TYPE_PTR) return b;
     if (a->kind == TYPE_FUNC) return a;
@@ -782,7 +798,7 @@ static void check_int_div_zero(genfn_t & g, const char * op, ast_node_t * lhs, a
     if (op[0] != '/' && op[0] != '%') return;
     if (rhs->kind != AST_INT_LIT || rhs->int_val != 0) return;
     type_t * lt = infer_type(g, lhs);
-    if (lt->kind == TYPE_FLOAT || lt->kind == TYPE_STRUCT) return; // 1.0 / 0 is inf; operators are user code
+    if (is_float_type(lt) || lt->kind == TYPE_STRUCT) return; // 1.0 / 0 is inf; operators are user code
     error_at(rhs->pos, "integer division by zero");
 }
 
@@ -907,9 +923,9 @@ static type_t * gen_binop(genfn_t & g, ast_node_t * node)
                  "operator@ overload");
     type_t * common = common_type(lt, rt);
     type_t * a = gen_expr(g, lhs);
-    if (common->kind == TYPE_FLOAT) emit_conversion(g, a, common);
+    if (is_float_type(common)) emit_conversion(g, a, common);
     type_t * b = gen_expr(g, rhs);
-    if (common->kind == TYPE_FLOAT) emit_conversion(g, b, common);
+    if (is_float_type(common)) emit_conversion(g, b, common);
     return emit_binop(g, op, common, node->pos);
 }
 
@@ -1086,7 +1102,7 @@ static type_t * gen_assign(genfn_t & g, ast_node_t * node)
     type_t * rt = infer_type(g, rhs);
     addr_t again;
     type_t * lt = gen_update_addr(g, lhs, &again);
-    emit(g, IR_LOAD, type_size(lt) < 8 ? 1 : 8, lt->kind == TYPE_FLOAT); // current value
+    load_value(g, lt); // current value
 
     if (lt->kind == TYPE_PTR) // ptr += n
     {
@@ -1104,12 +1120,11 @@ static type_t * gen_assign(genfn_t & g, ast_node_t * node)
         emit_conversion(g, lt, common);
         type_t * rt2 = gen_expr(g, rhs);
         emit_conversion(g, rt2, common);
-        emit_binop(g, op, common, node->pos);
-        if (common->kind == TYPE_FLOAT && lt->kind != TYPE_FLOAT) emit(g, IR_F2I);
+        emit_conversion(g, emit_binop(g, op, common, node->pos), lt); // back to lt: rounds / wraps
     }
 
     emit_addr(g, again);
-    emit(g, IR_STORE, type_size(lt) < 8 ? 1 : 8);
+    emit_store(g, lt);
     return lt;
 }
 
@@ -1134,14 +1149,14 @@ static type_t * gen_incdec(genfn_t & g, ast_node_t * node, bool postfix)
     if (!is_int_family(t) && t->kind != TYPE_PTR)
         error_at(node->pos, "'%s' needs an integer or pointer operand", node->op);
     int delta = t->kind == TYPE_PTR ? type_size(t->inner) : 1;
-    int size  = type_size(t) < 8 ? 1 : 8;
 
-    emit(g, IR_LOAD, size); // stack: [old]
+    load_value(g, t); // stack: [old]
     if (postfix) emit(g, IR_DUP);
     emit(g, IR_PUSH_INT, delta);
     emit(g, inc ? IR_ADD : IR_SUB); // [old?, new]
+    if (t->kind != TYPE_PTR) emit_conversion(g, type_prim(TYPE_INT), t); // int8 127 + 1 wraps to -128
     emit_addr(g, again);
-    emit(g, IR_STORE, size); // stores new, pushes new
+    emit_store(g, t); // stores new, pushes new
     if (postfix) emit(g, IR_POP); // drop new, keep old
     return t;
 }
@@ -1408,6 +1423,7 @@ static type_t * gen_lambda(genfn_t & g, ast_node_t * node)
         }
         gen_function(*g.sema, inst);
     }
+    if (type_t * cfn = c_fn_expected(g, node)) return gen_c_entry(g, inst, cfn, node->pos); // a callback
     emit(g, IR_PUSH_FUNC, inst->index);
     int n = inst->cap_names.count;
     if (!n) return func_type_of(inst);
@@ -1662,7 +1678,7 @@ static type_t * gen_match(genfn_t & g, ast_node_t * node)
         pop_scope(g);
         if (t->kind == TYPE_REF) t = t->inner;
         if (!rt || type_equal(rt, t)) { if (!rt) rt = t; continue; }
-        if ((is_int_family(rt) || rt->kind == TYPE_FLOAT) && (is_int_family(t) || t->kind == TYPE_FLOAT)) rt = common_type(rt, t);
+        if (is_number(rt) && is_number(t)) rt = common_type(rt, t);
         else if (rt->kind == TYPE_PTR && t->kind == TYPE_PTR) rt = unconst(rt->inner)->kind == TYPE_VOID ? t : rt;
         else error_at(arm->children[0]->pos, "match arms have different types ('%s' vs '%s')", type_to_string(rt), type_to_string(t));
     }
@@ -1809,6 +1825,7 @@ static void gen_tuple_fields(genfn_t & g, struct_info_t * info, list_t<ast_node_
     {
         field_info_t & f = info->fields[i];
         ast_node_t * v = values[i];
+        expect(g, v, f.type);
         type_t * t = gen_expr(g, v);
         if (f.type->kind == TYPE_STRUCT || f.type->kind == TYPE_ARRAY)
         {
@@ -1886,7 +1903,19 @@ static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
             if (vi >= 0) { list_t<ast_node_t*> none = {}; return gen_variant(g, vi, none, node); }
             // maybe a function used as a value (the first declaration with the name)
             int first[4];
-            for (int i = func_heads(*g.sema, node->name, first) ? first[0] : -1; i >= 0; i = -1)
+            int nh = func_heads(*g.sema, node->name, first);
+            type_t * cfn = nh ? c_fn_expected(g, node) : 0;
+            if (cfn) // a callback: the overload C's arguments pick
+            {
+                list_t<bool> lv = {};
+                for (int k = 0; k < cfn->params.count; k++) push(lv, false);
+                candidate_t cand;
+                if (!resolve_overload(*g.sema, node->name, cfn->params, lv, false, node->pos, false, &cand))
+                    error_at(node->pos, "no '%s' takes what C passes: %s", node->name, type_to_string(cfn));
+                free(lv.items);
+                return gen_c_entry(g, get_instance(*g.sema, cand.node, cand.bindings, node->pos), cfn, node->pos);
+            }
+            for (int i = nh ? first[0] : -1; i >= 0; i = -1)
             {
                 ast_node_t * fn = g.sema->func_srcs[i];
                 if (fn->template_params.count || is_variadic(fn))
@@ -1970,7 +1999,7 @@ static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
             type_t * t = gen_expr(g, node->children[0]);
             if (str_eq(op, "-"))
             {
-                if (t->kind == TYPE_FLOAT) { emit(g, IR_FNEG); return t; }
+                if (is_float_type(t)) { emit(g, IR_FNEG); return t; }
                 if (!is_int_family(t)) error_at(node->pos, "cannot negate '%s'", type_to_string(t));
                 emit(g, IR_NEG);
                 return t->kind == TYPE_UINT ? t : type_prim(TYPE_INT);
@@ -1985,7 +2014,7 @@ static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
             {
                 if (!is_int_family(t)) error_at(node->pos, "'~' needs an integer");
                 emit(g, IR_BNOT);
-                return t;
+                return t->kind == TYPE_UINT ? t : type_prim(TYPE_INT); // ~ on a small type promotes, as in C
             }
             error_at(node->pos, "unsupported unary operator '%s'", op);
         }
@@ -2001,11 +2030,7 @@ static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
             type_t * common = at;
             if (!type_equal(at, bt))
             {
-                if ((at->kind == TYPE_FLOAT || bt->kind == TYPE_FLOAT)
-                    && (is_int_family(at) || at->kind == TYPE_FLOAT)
-                    && (is_int_family(bt) || bt->kind == TYPE_FLOAT))
-                    common = type_prim(TYPE_FLOAT);
-                else if (is_int_family(at) && is_int_family(bt))
+                if (is_number(at) && is_number(bt))
                     common = common_type(at, bt);
                 else if (at->kind == TYPE_PTR && bt->kind == TYPE_PTR)
                     common = at->inner->kind == TYPE_VOID ? bt : at;
@@ -2033,25 +2058,18 @@ static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
                 emit(g, IR_LOCAL_ADDR, tmp);
                 return load_value(g, to);
             }
+            if (to->kind == TYPE_FUNC && to->c_abi) expect(g, node->children[1], to); // (extern fn(...))callback
             type_t * from = gen_expr(g, node->children[1]);
             if (type_equal(from, to)) return to;
-            if (to->kind == TYPE_FLOAT)
-            {
-                if (is_int_family(from)) emit(g, from->kind == TYPE_UINT ? IR_U2F : IR_I2F);
-                else if (from->kind != TYPE_FLOAT) error_at(node->pos, "cannot cast '%s' to float", type_to_string(from));
-                return to;
-            }
-            if (from->kind == TYPE_FLOAT)
-            {
-                if (!is_int_family(to)) error_at(node->pos, "cannot cast float to '%s'", type_to_string(to));
-                emit(g, IR_F2I);
-                if (to->kind == TYPE_CHAR || to->kind == TYPE_BYTE) { emit(g, IR_PUSH_INT, 0xff); emit(g, IR_AND); }
-                return to;
-            }
+            if (from->kind == TYPE_FUNC && to->kind == TYPE_FUNC && from->c_abi != to->c_abi)
+                error_at(node->pos, "a .cp function value can't be cast to a C function pointer (or back): "
+                                    "name the function itself where C expects it");
+            if (is_number(from) && is_number(to)) { emit_conversion(g, from, to); return to; }
+            if (is_float_type(to) || is_float_type(from))
+                error_at(node->pos, "cannot cast '%s' to '%s'", type_to_string(from), type_to_string(to));
             if (to->kind == TYPE_STRUCT || from->kind == TYPE_STRUCT)
                 error_at(node->pos, "cannot cast between struct types");
-            if ((to->kind == TYPE_CHAR || to->kind == TYPE_BYTE) && type_size(from) > 1) { emit(g, IR_PUSH_INT, 0xff); emit(g, IR_AND); }
-            if (to->kind == TYPE_BOOL) { emit(g, IR_PUSH_INT, 0); emit(g, IR_NE); }
+            if (is_int_family(to)) emit_conversion(g, type_prim(TYPE_INT), to); // a pointer's bits, narrowed
             return to; // int <-> uint <-> ptr conversions are free
         }
 

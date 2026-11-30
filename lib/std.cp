@@ -232,7 +232,13 @@ void __args_init()
     __argv = argv
 }
 
-void exit(int code) { __out_sync(); syscall(231, code) }  // exit_group: ends every thread
+void exit(int code)
+{
+    __out_sync()
+    let c_exit = __libc("exit")     // a program linked with C: C's exit runs C's cleanup too
+    if (c_exit != null) ((extern fn(int32))c_exit)(code)
+    syscall(231, code)              // exit_group: ends every thread
+}
 
 // nanoseconds since the unix epoch (clock_gettime realtime)
 uint now()
@@ -1253,6 +1259,12 @@ int    __out_len
 bool   __out_buffered       // set by __runtime_init when stdout is not a terminal
 int    __out_lock
 
+// a program linked with the C runtime (it declares an extern library) prints
+// through C's stdout: print and printf share one buffer and keep their order
+void * __out_cfile
+extern fn(const char *, uint, uint, void *) -> uint __out_fwrite
+extern fn(void *) -> int32 __out_fflush
+
 void __out_acquire() { if (__threaded) { while (__atomic_xchg(&__out_lock, 1) != 0) {} } }
 void __out_release() { if (__threaded) __out_lock = 0 }
 
@@ -1269,10 +1281,15 @@ void __out_raw(const char * s, int n)     // all of it, past short writes
 }
 
 void __out_flush() { __out_raw(__out_buf, __out_len); __out_len = 0 }
-void __out_sync()  { if (__out_len > 0) { __out_acquire(); __out_flush(); __out_release() } }
+void __out_sync()
+{
+    if (__out_cfile != null) { __out_fflush(__out_cfile); return }
+    if (__out_len > 0) { __out_acquire(); __out_flush(); __out_release() }
+}
 
 void __out_put(const char * s, int n)
 {
+    if (__out_cfile != null) { __out_fwrite(s, 1u, (uint)n, __out_cfile); return } // C locks its own buffer
     __out_acquire()
     if (__out_len + n > 4096) __out_flush()
     if (n > 4096) __out_raw(s, n)
@@ -1609,24 +1626,31 @@ void __repr_add(__sb_t & b, char * s) { __sb_char(b, '"'); __sb_add(b, s); __sb_
 template<T> void __repr_add(__sb_t & b, T x) { let s = to_str(x); __sb_add(b, s); free(s) }
 
 // ---- dynamic libraries ------------------------------------------------------------
-// a minimal ELF64 loader: maps a self-contained shared object (built with
-// `cc -shared -fPIC -nostdlib`) and resolves symbols from its .dynsym.
-// call loaded C functions through __ccall(fn, args...) - it bridges into the
-// system v abi. see examples/dynlib.cp.
+// load a shared library while the program runs and call into it through a
+// typed C function pointer:
+//     let lib = load_dynamic_lib("./plugin.so")
+//     let add = (extern fn(int, int) -> int)load_dynamic_func(lib, "add")
+//     print(add(20, 22))
+// linux: the system's dlopen (so the program links the C runtime); windows:
+// LoadLibrary. libraries the program always needs are better named in an
+// extern block: the loader binds those before main.
+
+extern "dl" {
+    void * __dlopen(const char * path, int32 flags) as "dlopen"
+    void * __dlsym(void * handle, const char * name) as "dlsym"
+    char * __dlerror() as "dlerror"
+}
 
 struct dynlib
 {
-    char * base     // where the library got mapped (null on failure)
-    char * symtab
-    char * strtab
+    void * handle   // null when loading failed
 }
+bool __bool__(dynlib & lib) => lib.handle != null
 
-// windows has a real loader: LoadLibrary does what the ELF code below does
-// by hand (dependencies included), and lib.base is the module's handle,
-// which is its load address. a relative path means relative to the current
-// directory, as on linux: LoadLibrary would try it against its own search
-// order instead (the program's directory first), so make it absolute first.
-// that also gives it the backslashes LoadLibrary requires.
+// windows: a relative path means relative to the current directory, as on
+// linux (LoadLibrary would try its own search order, the program's directory
+// first), so make it absolute first. that also gives it the backslashes
+// LoadLibrary requires.
 dynlib __win_load_lib(const char * path)
 {
     dynlib lib = {0}
@@ -1637,97 +1661,36 @@ dynlib __win_load_lib(const char * path)
     {
         let full = alloc(2 * n)
         if (__u32(__wincall("GetFullPathNameW", wpath, n, full, 0)) < n)
-            lib.base = (char *)__wincall("LoadLibraryExW", full, 0, 8)  // LOAD_WITH_ALTERED_SEARCH_PATH:
-        free(full)                                                    //   its dlls are found next to it
+            lib.handle = (void *)__wincall("LoadLibraryExW", full, 0, 8)  // LOAD_WITH_ALTERED_SEARCH_PATH:
+        free(full)                                                      //   its dlls are found next to it
     }
     free(wpath)
     return lib
 }
 
-// little endian read of n bytes
-uint __ru(char * p, int n)
-{
-    uint v = 0u
-    let i = n - 1
-    while (i >= 0)
-    {
-        v = (v << 8) | (uint)p[i]
-        i--
-    }
-    return v
-}
-
+// load the library at `path` (a name without a slash: the system's search)
 dynlib load_dynamic_lib(const char * path)
 {
     if (__windows()) return __win_load_lib(path)
-    dynlib lib = {0}
-    char * file = or_else(read_file(path), (char *)null)
-    if (file == null) return lib
-
-    let phoff = (int)__ru(file + 0x20, 8)
-    let phent = (int)__ru(file + 0x36, 2)
-    let phnum = (int)__ru(file + 0x38, 2)
-
-    // total mapping size = highest vaddr+memsz over the PT_LOAD headers
-    uint total = 0u
-    for (let i = 0; i < phnum; i++)
-    {
-        let ph = file + phoff + i * phent
-        if ((int)__ru(ph, 4) == 1)  // PT_LOAD
-        {
-            let end = __ru(ph + 0x10, 8) + __ru(ph + 0x28, 8)
-            if (end > total) total = end
-        }
-    }
-    if (total == 0u) return lib
-
-    // map rwx and copy each segment to its virtual address
-    let base = alloc_pages((int)((total + 4095u) & (uint)(-4096)))
-    syscall(10, base, (int)total, 7)   // mprotect rwx
-    for (let i = 0; i < phnum; i++)
-    {
-        let ph = file + phoff + i * phent
-        if ((int)__ru(ph, 4) == 1)
-            memcpy(base + (int)__ru(ph + 0x10, 8),
-                   file + (int)__ru(ph + 0x08, 8),
-                   (int)__ru(ph + 0x20, 8))
-    }
-
-    // walk the PT_DYNAMIC table: relocations + symbol / string tables
-    for (let i = 0; i < phnum; i++)
-    {
-        let ph = file + phoff + i * phent
-        if ((int)__ru(ph, 4) != 2) continue   // PT_DYNAMIC
-
-        let dyn = base + (int)__ru(ph + 0x10, 8)
-        uint rela = 0u, relasz = 0u
-        while ((int)__ru(dyn, 8) != 0)
-        {
-            let tag = (int)__ru(dyn, 8)
-            let val = __ru(dyn + 8, 8)
-            if (tag == 5) lib.strtab = base + (int)val   // DT_STRTAB
-            if (tag == 6) lib.symtab = base + (int)val   // DT_SYMTAB
-            if (tag == 7) rela = val                     // DT_RELA
-            if (tag == 8) relasz = val                   // DT_RELASZ
-            dyn = dyn + 16
-        }
-
-        uint r = 0u
-        while (r < relasz)   // apply R_X86_64_RELATIVE relocations
-        {
-            let e = base + (int)rela + (int)r
-            if ((__ru(e + 8, 8) & 0xffffffffu) == 8u)
-            {
-                let slot = (uint *)(base + (int)__ru(e, 8))
-                *slot = (uint)(int)base + __ru(e + 16, 8)
-            }
-            r = r + 24u
-        }
-    }
-
-    if (lib.symtab == null || lib.strtab == null) return lib
-    lib.base = base
+    dynlib lib = { __dlopen(path, 2) }   // RTLD_NOW: every symbol bound now
     return lib
+}
+
+// why the last load_dynamic_lib / load_dynamic_func failed
+const char * dynamic_error()
+{
+    if (__windows()) return "the library or function was not found"
+    let e = __dlerror()
+    return e != null ? e : "no error"
+}
+
+// the address of exported function `name`, or null: cast it to its type,
+// (extern fn(...) -> T), to call it
+void * load_dynamic_func(dynlib & lib, const char * name)
+{
+    if (lib.handle == null) return null
+    if (__windows()) return (void *)__wincall("GetProcAddress", lib.handle, name)
+    return __dlsym(lib.handle, name)
 }
 
 // ---- crash handling ---------------------------------------------------------
@@ -1879,6 +1842,16 @@ void __runtime_init()   // called by the runtime before main
     // stdout: buffered unless it is a terminal (TCGETS only works on one)
     int termios[8]
     __out_buffered = syscall(16, 1, 0x5401, termios) != 0
+    let fwrite = __libc("fwrite")
+    let fflush = __libc("fflush")
+    let cout = __libc("stdout")
+    if (fwrite != null && fflush != null && cout != null) // linked with C: share its stdout
+    {
+        __out_fwrite = (extern fn(const char *, uint, uint, void *) -> uint)fwrite
+        __out_fflush = (extern fn(void *) -> int32)fflush
+        __out_cfile = *(void **)cout
+        __out_buffered = true
+    }
 
     // the handler runs on a stack of its own, so a stack overflow still
     // gets its trace:  sigaltstack({ sp, flags, size })
@@ -1900,22 +1873,3 @@ void __runtime_init()   // called by the runtime before main
 }
 
 void __runtime_fini() { __out_sync() }   // called by the runtime after main returns
-
-// resolve an exported function; call the result with __ccall(fn, args...)
-char * load_dynamic_func(dynlib & lib, const char * name)
-{
-    if (lib.base == null) return null
-    if (__windows()) return (char *)__wincall("GetProcAddress", lib.base, name)
-    let count = (int)(lib.strtab - lib.symtab) / 24  // .dynsym precedes .dynstr
-    for (let i = 0; i < count; i++)
-    {
-        let sym = lib.symtab + i * 24
-        let sym_name = lib.strtab + (int)__ru(sym, 4)
-        if (str_eq(sym_name, name))
-        {
-            let value = __ru(sym + 8, 8)
-            if (value != 0u) return lib.base + (int)value
-        }
-    }
-    return null
-}

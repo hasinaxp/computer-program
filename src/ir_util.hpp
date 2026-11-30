@@ -28,12 +28,13 @@ static void stack_effect(ir_ins_t & ins, int * pops, int * pushes)
         case IR_DUP: *pops = 1; *pushes = 2; break;
         case IR_POP: case IR_JZ: case IR_JNZ: *pops = 1; break;
         case IR_LOAD: case IR_ZERO: case IR_NEG: case IR_BNOT: case IR_LNOT: case IR_FNEG:
-        case IR_I2F: case IR_F2I: case IR_U2F: case IR_FSQRT: *pops = 1; *pushes = 1; break;
+        case IR_I2F: case IR_F2I: case IR_U2F: case IR_FSQRT: case IR_SEXT: case IR_F32:
+            *pops = 1; *pushes = 1; break;
         case IR_MEMCOPY: case IR_MEMFILL: *pops = 3; *pushes = 1; break;
         case IR_CALL:     *pops = (int)ins.b; *pushes = 1; break;
         case IR_CALL_PTR: *pops = (int)ins.b + 1; *pushes = 1; break;
         case IR_SYSCALL:  *pops = (int)ins.a; *pushes = 1; break;
-        case IR_CALL_ABI: *pops = (int)ins.a + 1; *pushes = 1; break;
+        case IR_CALL_C:   *pops = (int)ins.a + (call_c_import(ins) < 0 ? 1 : 0); *pushes = 1; break;
         case IR_CLONE:    *pops = 5; *pushes = 1; break;
         case IR_RET:      *pops = 1; *pushes = -1; break;
         case IR_RET_VOID: *pushes = -1; break;
@@ -137,7 +138,7 @@ static bool spills_stack(ir_op_t op) // ops after which nothing stays in registe
     switch (op)
     {
         case IR_JMP: case IR_JZ: case IR_JNZ: case IR_CALL: case IR_CALL_PTR:
-        case IR_SYSCALL: case IR_CLONE: case IR_XCHG: case IR_CALL_ABI: case IR_PUSH_RT:
+        case IR_SYSCALL: case IR_CLONE: case IR_XCHG: case IR_CALL_C: case IR_PUSH_RT:
         case IR_U2F: case IR_RET: case IR_RET_VOID: case IR_MEMCOPY: case IR_MEMFILL: case IR_JTABLE:
             return true;
         default:
@@ -267,6 +268,16 @@ static bool bits_is_nan(int64_t bits) { double d; memcpy(&d, &bits, 8); return d
 static double bits_f(int64_t bits) { double d; memcpy(&d, &bits, 8); return d; }
 static int64_t f_bits(double d) { int64_t b; memcpy(&b, &d, 8); return b; }
 
+// what IR_LOAD (size, flags) reads back from memory holding v's low bytes
+// (not LD_F32: that is a conversion, not a reinterpretation)
+static int64_t load_bits(int64_t v, int size, int flags)
+{
+    if (size >= 8) return v;
+    int sh = 64 - 8 * size;
+    return (flags & LD_SIGNED) ? (int64_t)((uint64_t)v << sh) >> sh : (int64_t)(((uint64_t)v << sh) >> sh);
+}
+
+
 static bool eval_binary(ir_op_t op, int64_t a, int64_t b, int64_t * out)
 {
     uint64_t ua = (uint64_t)a, ub = (uint64_t)b;
@@ -326,7 +337,7 @@ static bool eval_binary(ir_op_t op, int64_t a, int64_t b, int64_t * out)
     }
 }
 
-static bool eval_unary(ir_op_t op, int64_t a, int64_t * out)
+static bool eval_unary(ir_op_t op, int64_t a, int64_t * out, int64_t arg = 0) // arg: the op's ins.a
 {
     switch (op)
     {
@@ -336,6 +347,14 @@ static bool eval_unary(ir_op_t op, int64_t a, int64_t * out)
         case IR_FNEG: *out = a ^ INT64_MIN; return true;
         case IR_I2F:  *out = f_bits((double)a); return true;
         case IR_U2F:  *out = f_bits((double)(uint64_t)a); return true;
+        case IR_SEXT: *out = load_bits(a, (int)(arg / 8), LD_SIGNED); return true;
+        case IR_F32:
+        {
+            double d = bits_f(a);
+            if (d != d) return false;
+            *out = f_bits((double)(float)d);
+            return true;
+        }
         case IR_F2I:
         {
             double d = bits_f(a);

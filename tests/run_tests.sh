@@ -11,9 +11,15 @@ cd "$(dirname "$0")/.."
 sh scripts/compile.sh > /dev/null
 mkdir -p build
 
-# the dynlib example needs its plugin; build it if a c compiler is around
+# the dynlib example and the C ABI test need their C side: built if a C
+# compiler is around (only for these tests: cpc itself never needs one)
 if command -v cc > /dev/null 2>&1; then
-    cc -shared -fPIC -nostdlib -o examples/plugin.so examples/plugin.c
+    cc -shared -fPIC -o examples/plugin.so examples/plugin.c
+    cc -shared -fPIC -o tests/programs/c_abi.so tests/programs/c_abi.c
+    cc -c -O2 -DPART1 -o build/c_static1.o tests/programs/c_static.c
+    cc -c -O2 -DPART2 -o build/c_static2.o tests/programs/c_static.c
+    rm -f tests/programs/c_static.a
+    ar rcs tests/programs/c_static.a build/c_static1.o build/c_static2.o
 fi
 
 pass=0
@@ -22,6 +28,8 @@ for mode in "" "-O0"; do
 for src in examples/*.cp tests/programs/*.cp; do
     name=$(basename "$src" .cp)
     [ "$name" = "dynlib" ] && [ ! -f examples/plugin.so ] && continue
+    [ "$name" = "c_abi" ] && [ ! -f tests/programs/c_abi.so ] && continue
+    [ "$name" = "c_static" ] && [ ! -f tests/programs/c_static.a ] && continue
 
     flags="$mode"
     [ "$name" = "safe" ] && flags="$flags --safe"   # demonstrates runtime checks

@@ -34,7 +34,6 @@ import "."    import ".shapes"    import ".."   // relative, inside a package
 | `len(x)` | string length, `__len__(x)` for your types, `args.len` for a pack |
 | `sizeof(T)` | compile-time size in bytes |
 | `syscall(n, a...)` | raw linux system call, up to 6 arguments; returns the result or `-errno` |
-| `__ccall(fn, a...)` | call a C function (platform C ABI), e.g. from `load_dynamic_func` |
 | `to_str(x)` / `hash(x)` / `iter(x)` / `next(it)` | call `__str__` / `__hash__` / `__iter__` / `__next__` when the type has one |
 
 ```c
@@ -274,17 +273,45 @@ print("exit code", process_wait(pid))
 
 ---
 
-## Dynamic libraries
+## C functions (`extern`, in the compiler)
+
+```c
+extern "c" {                                   // libc ("m" libm, "z" libz, "./my.so", "libfoo.a", "user32")
+    int32 printf(const char * fmt, ...)        // C varargs
+    uint c_strlen(const char * s) as "strlen"  // as: the C name
+    void qsort(void * base, uint n, uint size, extern fn(const void *, const void *) -> int32 cmp)
+}
+extern "m" float cos(float x)                  // one declaration: no braces
+
+int32 cmp(const void * a, const void * b) => (int32)(*(int *)a - *(int *)b)
+qsort(xs, 4u, 8u, cmp)                         // a .cp function as a C callback
+```
+
+| C | .cp |
+|---|---|
+| `int` / `unsigned` / `short` / `signed char` | `int32` / `uint32` / `int16` / `int8` |
+| `long long`, `size_t` (linux `long`) | `int`, `uint` |
+| `double` / `float` | `float` / `float32` |
+| `struct` by value | a struct with the same fields (C layout) |
+| function pointer | `extern fn(A, B) -> R` |
+
+Shared libraries are found and checked at compile time (a missing function is
+an error) and bound by the system loader. `.a` / `.o` files are linked into the
+executable by cpc. No `extern` library: a static program without libc.
+
+## Dynamic libraries (loaded at run time)
 
 | function | what |
 |---|---|
-| `load_dynamic_lib(path)` | `dynlib`; `lib.base == null` on failure. Linux: a self-contained `.so` (`cc -shared -fPIC -nostdlib`); windows: `LoadLibrary` |
-| `load_dynamic_func(lib, name)` | the exported function's address, or `null` |
+| `load_dynamic_lib(path)` | `dynlib`; `if (!lib)` on failure. linux: `dlopen`; windows: `LoadLibrary` |
+| `load_dynamic_func(lib, name)` | the exported function's address (`void *`), or `null`: cast it to its `extern fn` type |
+| `dynamic_error()` | why the last load failed |
 
 ```c
 let lib = load_dynamic_lib("./libadd.so")
-let add = load_dynamic_func(lib, "add")
-print(__ccall(add, 2, 3))              // 5
+if (!lib) print(dynamic_error())
+let add = (extern fn(int, int) -> int)load_dynamic_func(lib, "add")
+print(add(2, 3))                       // 5
 ```
 
 ---

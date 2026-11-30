@@ -98,7 +98,8 @@ static void         parse_var_decls(parser_t & p, ast_node_t * into);
 static bool tok_starts_type(token_t & t)
 {
     if (t.kind == TOK_IDENT) return true;
-    if (t.kind == TOK_KEYWORD && (is_type_keyword(t.text) || str_eq(t.text, "fn") || str_eq(t.text, "const"))) return true;
+    if (t.kind == TOK_KEYWORD && (is_type_keyword(t.text) || str_eq(t.text, "fn") || str_eq(t.text, "const")
+                                  || str_eq(t.text, "extern"))) return true;
     return false;
 }
 
@@ -143,9 +144,10 @@ static ast_node_t * parse_type(parser_t & p)
         if (type->children.count < 2)
             error_at(pos, "a tuple type needs at least 2 elements");
     }
-    else if (match_kw(p, "fn")) // fn(int, char*) -> int
-    {
+    else if (match_kw(p, "fn") || (is_kw(p, "extern") && tok_is_kw(peek(p, 1), "fn"))) // fn(int, char*) -> int
+    {                                                                                 // extern fn(...): a C function
         type = make_node(AST_TYPE_FUNC, pos);
+        if (match_kw(p, "extern")) { advance(p); type->op = "extern"; }
         ast_node_t * ret = 0;
         expect_punct(p, "(");
         p.paren_depth++;
@@ -255,7 +257,7 @@ static bool looks_like_decl(parser_t & p)
 {
     token_t & t = cur(p);
     if (t.kind == TOK_KEYWORD && (is_type_keyword(t.text) || str_eq(t.text, "let") || str_eq(t.text, "fn")
-                                  || str_eq(t.text, "const")))
+                                  || str_eq(t.text, "const") || str_eq(t.text, "extern")))
         return true;
 
     // a tuple typed declaration:  (int, char*) pair = ...
@@ -777,7 +779,7 @@ static bool is_cast_start(parser_t & p)
 {
     if (!is_punct(p, "(")) return false;
     token_t & t1 = peek(p, 1);
-    if (tok_is_kw(t1, "fn")) return true; // (fn(int) -> int)ptr
+    if (tok_is_kw(t1, "fn") || tok_is_kw(t1, "extern")) return true; // (fn(int) -> int)ptr, (extern fn() -> int)p
     bool named = (t1.kind == TOK_KEYWORD && is_type_keyword(t1.text));
     if (!named && t1.kind != TOK_IDENT) return false;
     int i = p.at + 2;
@@ -1302,6 +1304,76 @@ static ast_node_t * parse_func_decl(parser_t & p, ast_node_t * ret_type,
     return fn;
 }
 
+// extern "lib" { declarations }  /  extern "lib" declaration
+// C functions: `int32 abs(int32 x)`, parameter names optional, `...` for C
+// varargs, `as "symbol"` when the .cp name differs from the C one. each
+// becomes an AST_FUNC without a body (a bridge is generated for it).
+static void parse_extern(parser_t & p, ast_node_t * program)
+{
+    src_pos_t at = cur(p).pos;
+    advance(p); // extern
+    if (cur(p).kind != TOK_STR || !*cur(p).str_val)
+        error_at(cur(p).pos, "extern needs the library: extern \"c\" { ... }, extern \"z\", extern \"./mylib.so\"");
+    const char * lib = cur(p).str_val;
+    advance(p);
+    bool block = match_punct(p, "{");
+    if (!block && cur(p).newline_before) error_at(at, "extern \"%s\" needs a declaration or a { block }", lib);
+    while (block ? !is_punct(p, "}") : true)
+    {
+        if (block && match_punct(p, ";")) continue;
+        if (cur(p).kind == TOK_EOF) error_at(at, "unterminated extern block");
+        ast_node_t * ret = parse_type(p);
+        ast_node_t * fn = make_node(AST_FUNC, cur(p).pos);
+        fn->name = expect_ident(p);
+        fn->c_lib = lib;
+        fn->c_sym = fn->name;
+        add_child(fn, ret);
+        ast_node_t * params = make_node(AST_PARAMS, cur(p).pos);
+        expect_punct(p, "(");
+        p.paren_depth++;
+        if (tok_is_kw(cur(p), "void") && tok_is_punct(peek(p, 1), ")")) advance(p); // f(void): none
+        while (!is_punct(p, ")"))
+        {
+            ast_node_t * param = make_node(AST_PARAM, cur(p).pos);
+            if (match_punct(p, "...")) // C varargs: each extra argument passed as its own type
+            {
+                param->name = "#varargs";
+                param->op = "...";
+                add_child(param, make_node(AST_NOP, param->pos));
+                add_child(params, param);
+                if (!is_punct(p, ")")) error_at(cur(p).pos, "'...' must be the last parameter");
+                break;
+            }
+            ast_node_t * type = parse_type(p);
+            param->name = cur(p).kind == TOK_IDENT ? expect_ident(p) : str_format("#%d", params->children.count);
+            if (match_punct(p, "[")) { expect_punct(p, "]"); // int32 a[]: a pointer
+                ast_node_t * ptr = make_node(AST_TYPE_PTR, param->pos);
+                add_child(ptr, type);
+                type = ptr;
+            }
+            add_child(param, type);
+            add_child(params, param);
+            if (!is_punct(p, ")")) expect_punct(p, ",");
+        }
+        p.paren_depth--;
+        expect_punct(p, ")");
+        add_child(fn, params);
+        if (cur(p).kind == TOK_IDENT && str_eq(cur(p).text, "as") && !cur(p).newline_before)
+        {
+            advance(p);
+            if (cur(p).kind != TOK_STR || !*cur(p).str_val) error_at(cur(p).pos, "'as' needs the C name: as \"strlen\"");
+            fn->c_sym = cur(p).str_val;
+            advance(p);
+        }
+        if (is_punct(p, "{") || is_punct(p, "=>"))
+            error_at(cur(p).pos, "'%s' is a C function: an extern declaration has no body", fn->name);
+        add_child(program, fn);
+        if (!block) { end_statement(p); return; }
+        if (!is_punct(p, "}")) end_statement(p);
+    }
+    advance(p); // }
+}
+
 static ast_node_t * parse_program(list_t<token_t> & tokens)
 {
     parser_t p = {};
@@ -1320,6 +1392,13 @@ static ast_node_t * parse_program(list_t<token_t> & tokens)
         if (is_kw(p, "struct"))
         {
             add_child(program, parse_struct_decl(p, template_params));
+            continue;
+        }
+
+        if (is_kw(p, "extern") && !tok_is_kw(peek(p, 1), "fn"))
+        {
+            if (template_params.count) error_at(cur(p).pos, "C functions can't be templates");
+            parse_extern(p, program);
             continue;
         }
 

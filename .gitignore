@@ -7,6 +7,8 @@ bench/build/
 a.out
 a.exe
 *.so
+*.a
+*.o
 *.exe
 *.dll
 # the windows linker's import library for examples/plugin.dll

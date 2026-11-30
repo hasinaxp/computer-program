@@ -196,7 +196,7 @@ static bool fold_constants(ir_func_t * fn)
             changed = true;
             continue;
         }
-        if (k1 && eval_unary(ins.op, out[p1].a, &r))
+        if (k1 && eval_unary(ins.op, out[p1].a, &r, ins.a))
         {
             out[p1].a = r;
             changed = true;
@@ -268,7 +268,7 @@ static bool forward_function(ir_t * ir, ir_func_t * fn)
         if (s < 0) continue;
         bool direct = ins.a == fn->slots[s].offset && i + 1 < n
                    && (fn->code[i + 1].op == IR_LOAD || fn->code[i + 1].op == IR_STORE)
-                   && (fn->code[i + 1].a == 8 || fn->code[i + 1].a == 1);
+                   && !(fn->code[i + 1].b & LD_F32);
         if (!direct) ok[s] = false;
     }
 
@@ -344,8 +344,7 @@ static bool forward_function(ir_t * ir, ir_func_t * fn)
     for (int s = 0; s < ns; s++)
     {
         if (!ok[s] || stores[s] != 1 || value[s].kind == S_UNK) { ok[s] = false; continue; }
-        if (store_size[s] == 1 && value[s].kind == S_CONST) value[s].v &= 0xff; // what memory holds
-        if (store_size[s] == 1 && value[s].kind == S_ADDR) ok[s] = false;
+        if (store_size[s] < 8 && value[s].kind == S_ADDR) ok[s] = false;
     }
     // a load may not read more than the store wrote; an address only whole
     for (int i = 0; i + 1 < n; i++)
@@ -371,7 +370,7 @@ static bool forward_function(ir_t * ir, ir_func_t * fn)
                 {
                     if (fn->code[i + 1].op == IR_STORE) { i++; continue; } // store leaves its value: same effect
                     int64_t vv = value[s].v;
-                    if (fn->code[i + 1].a == 1) vv &= 0xff; // a 1 byte load zero extends
+                    if (value[s].kind == S_CONST) vv = load_bits(vv, (int)fn->code[i + 1].a, (int)fn->code[i + 1].b);
                     ir_ins_t v = { value[s].kind == S_ADDR ? IR_LOCAL_ADDR : IR_PUSH_INT, vv, 0 };
                     push(out, v);
                     i++; // the load
@@ -470,7 +469,7 @@ static bool cp_block(ir_func_t * fn, int at, cp_val_t * st, bool * ok, int * dep
                 if (a.kind == CP_SLOT)
                 {
                     r = st[a.v];
-                    if (r.kind == CP_CONST && ins.a == 1) r.v &= 0xff;
+                    if (r.kind == CP_CONST) r.v = load_bits(r.v, (int)ins.a, (int)ins.b);
                     if (r.kind == CP_CONST && rewrite)
                     {
                         fn->code[i - 1] = ir_ins_t{ IR_PUSH_INT, r.v, 0 };
@@ -486,7 +485,11 @@ static bool cp_block(ir_func_t * fn, int at, cp_val_t * st, bool * ok, int * dep
                 {
                     cp_val_t & cur = st[a.v];
                     if (ins.a == 8) cur = b.kind == CP_CONST ? b : any;
-                    else if (b.kind == CP_CONST && cur.kind == CP_CONST) cur.v = (cur.v & ~0xffll) | (b.v & 0xff);
+                    else if (b.kind == CP_CONST && cur.kind == CP_CONST)
+                    {
+                        uint64_t mask = (1ull << (8 * ins.a)) - 1; // the low bytes change
+                        cur.v = (int64_t)(((uint64_t)cur.v & ~mask) | ((uint64_t)b.v & mask));
+                    }
                     else cur = any;
                 }
                 push(stack, b);
@@ -514,7 +517,7 @@ static bool cp_block(ir_func_t * fn, int at, cp_val_t * st, bool * ok, int * dep
                 int64_t v;
                 cp_val_t x = pops >= 1 ? stack[stack.count - 1] : any, y = pops >= 2 ? stack[stack.count - 2] : any;
                 if (pops == 2 && x.kind == CP_CONST && y.kind == CP_CONST && eval_binary(ins.op, y.v, x.v, &v)) { r.kind = CP_CONST; r.v = v; }
-                if (pops == 1 && x.kind == CP_CONST && eval_unary(ins.op, x.v, &v)) { r.kind = CP_CONST; r.v = v; }
+                if (pops == 1 && x.kind == CP_CONST && eval_unary(ins.op, x.v, &v, ins.a)) { r.kind = CP_CONST; r.v = v; }
                 stack.count -= pops;
                 for (int k = 0; k < pushes; k++) push(stack, r);
                 continue;
@@ -539,7 +542,7 @@ static bool propagate_constants(ir_t * ir, ir_func_t * fn)
         int s = ins.op == IR_LOCAL_ADDR && ins.a < 0 ? slot_index(fn, ins.a) : -1;
         if (s < 0) continue;
         bool direct = ins.a == fn->slots[s].offset
-                   && (((nx.op == IR_LOAD || nx.op == IR_STORE) && (nx.a == 8 || nx.a == 1)) || (nx.op == IR_ZERO && nx.a == 8));
+                   && (((nx.op == IR_LOAD || nx.op == IR_STORE) && !(nx.b & LD_F32)) || (nx.op == IR_ZERO && nx.a == 8));
         if (!direct) ok[s] = false;
     }
     int * depth_at = (int *)malloc(((size_t)nl + 1) * sizeof(int));
@@ -668,7 +671,8 @@ static bool ev_call(ev_t & E, int fi, ev_word_t * args, int nargs, ev_word_t * o
                 if (!(p = ev_mem(E, a, ins.a))) goto done;
                 if (ev_cells(E, a, ins.a, &c0, &c1)) r.frame = E.frames[a.frame].tag[c0];
                 else if (ev_tagged(E, a, ins.a)) goto done; // part of an address
-                if (ins.a == 8) memcpy(&r.v, p, 8); else r.v = *p;
+                if (ins.b & LD_F32) { float f; memcpy(&f, p, 4); r.v = f_bits((double)f); }
+                else { uint64_t u = 0; memcpy(&u, p, (size_t)ins.a); r.v = load_bits((int64_t)u, (int)ins.a, (int)ins.b); }
                 push(st, r);
                 continue;
             case IR_STORE:
@@ -677,7 +681,8 @@ static bool ev_call(ev_t & E, int fi, ev_word_t * args, int nargs, ev_word_t * o
                 if (ev_cells(E, a, ins.a, &c0, &c1)) E.frames[a.frame].tag[c0] = b.frame;
                 else if (b.frame >= 0) goto done;
                 else ev_untag(E, a, ins.a);
-                if (ins.a == 8) memcpy(p, &b.v, 8); else *p = (uint8_t)b.v;
+                if (ins.b & LD_F32) { float f = (float)bits_f(b.v); memcpy(p, &f, 4); }
+                else memcpy(p, &b.v, (size_t)ins.a); // little endian: the low bytes
                 push(st, b);
                 continue;
             case IR_ZERO:
@@ -727,7 +732,7 @@ static bool ev_call(ev_t & E, int fi, ev_word_t * args, int nargs, ev_word_t * o
                 b = pop(st);
                 if (pops == 1)
                 {
-                    if (b.frame >= 0 || !eval_unary(ins.op, b.v, &r.v)) goto done;
+                    if (b.frame >= 0 || !eval_unary(ins.op, b.v, &r.v, ins.a)) goto done;
                     push(st, r);
                     continue;
                 }
@@ -1074,7 +1079,7 @@ static int writes_at(reuse_t & r, int k)
             return id >= 0 && !r.escapes[id] ? id : -2;
         }
         case IR_CALL: case IR_CALL_PTR: case IR_SYSCALL: case IR_CLONE: case IR_XCHG:
-        case IR_CALL_ABI: case IR_MEMCOPY: case IR_MEMFILL: return -2;
+        case IR_CALL_C: case IR_MEMCOPY: case IR_MEMFILL: return -2;
         default: return -1;
     }
 }
@@ -1145,12 +1150,12 @@ static void reuse_rewrite(ir_func_t * fn, int s, int e, list_t<int> & starts, in
 {
     ir_op_t last = fn->code[e].op;
     bool fl = (last >= IR_FADD && last <= IR_FNEG) || last == IR_I2F || last == IR_U2F || last == IR_FSQRT
-           || (last == IR_LOAD && fn->code[e].b);
+           || last == IR_F32 || (last == IR_LOAD && (fn->code[e].b & LD_FLOAT));
     fn->frame_size += 8;
     ir_slot_t slot = { -fn->frame_size, 8, fl ? 1ull : 0 };
     push(fn->slots, slot);
     ir_ins_t addr = { IR_LOCAL_ADDR, slot.offset, 0 }, store = { IR_STORE, 8, 0 };
-    ir_ins_t load = { IR_LOAD, 8, fl }, drop = { IR_POP, 0, 0 };
+    ir_ins_t load = { IR_LOAD, 8, fl ? LD_FLOAT : 0 }, drop = { IR_POP, 0, 0 };
     list_t<ir_ins_t> out = {};
     for (int i = 0, next = 0; i < fn->code.count; i++)
     {

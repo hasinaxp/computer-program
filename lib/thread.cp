@@ -7,6 +7,10 @@
 //  no runtime, no pthread - the compiler's __clone builtin does the delicate
 //  assembly part, everything else is ordinary code you can read right here.
 //
+//  a program linked with the C runtime (it declares an extern library) starts
+//  its threads through C's pthread_create instead, so C code they call has
+//  thread state of its own (errno, malloc's caches, stdio's locks).
+//
 //  on windows: CreateThread, joined by waiting on the thread's handle, and
 //  WaitOnAddress / WakeByAddressSingle in place of the futex. the compiler
 //  emits the thread's entry (__thread_entry: windows calls it with its own
@@ -19,8 +23,8 @@ struct thread
     int    tid
     int *  done    // futex cell: 1 while running, cleared by the kernel on exit
     char * stack
-    int    handle  // windows: the thread's handle
-    __thread_start * start   // windows: what __thread_entry runs
+    int    handle  // windows: the thread's handle; with C: its pthread_t
+    __thread_start * start   // windows / with C: what the thread runs
 }
 
 // what __thread_entry runs: run(self), which sets the thread up and calls f(arg)
@@ -33,11 +37,32 @@ void __win_thread_main(int self)
     s->f(s->arg)
 }
 
+// a thread started through C's pthread_create runs this
+void * __pthread_main(void * s)
+{
+    let st = (__thread_start *)s
+    st->f(st->arg)
+    return null
+}
+
 // run f(arg) on a new kernel thread:   let t = spawn(worker, 3)
 thread spawn(fn(int) -> void f, int arg)
 {
     __threaded = true              // from now on the heap takes its lock
     if (__windows()) return __win_spawn_thread(f, arg)
+    let create = __libc("pthread_create", "pthread")
+    if (create != null)            // linked with C: a thread C knows about
+    {
+        thread t = {0}
+        let start = (__thread_start *)alloc(sizeof(__thread_start))
+        start->f   = f
+        start->arg = arg
+        let r = ((extern fn(int *, void *, extern fn(void *) -> void *, void *) -> int32)create)(&t.handle, null, __pthread_main, start)
+        if (r != 0) { free((char *)start); t.tid = -r; return t }   // an errno: negative, like a failed clone
+        t.tid   = 1
+        t.start = start
+        return t
+    }
     let stack_size = 1 << 20
     let stack = alloc_pages(stack_size)
     let done = (int *) alloc(8)
@@ -58,6 +83,14 @@ thread spawn(fn(int) -> void f, int arg)
 void join(thread & t)
 {
     if (__windows()) { __win_join(t); return }
+    if (t.start != null)           // started through C
+    {
+        let cjoin = __libc("pthread_join", "pthread")
+        ((extern fn(int, void *) -> int32)cjoin)(t.handle, null)
+        free((char *)t.start)
+        t.start = null
+        return
+    }
     if (t.done == null) return     // already joined
     while (*t.done != 0)
         syscall(202, t.done, 0, *t.done, 0, 0, 0)   // FUTEX_WAIT while running

@@ -73,11 +73,11 @@
     "keywords": {
       "patterns": [
         { "name": "keyword.control.cp", "match": "\\b(if|else|while|for|in|return|break|continue|switch|case|default|match|defer)\\b" },
-        { "name": "storage.type.cp", "match": "\\b(struct|enum|typedef|template|operator|fn|let)\\b" },
+        { "name": "storage.type.cp", "match": "\\b(struct|enum|typedef|template|operator|fn|let|extern)\\b" },
         { "name": "storage.modifier.cp", "match": "\\bconst\\b" },
         { "name": "keyword.operator.sizeof.cp", "match": "\\bsizeof\\b" },
         { "name": "constant.language.cp", "match": "\\b(true|false|null)\\b" },
-        { "name": "storage.type.primitive.cp", "match": "\\b(int|uint|float|char|bool|void|byte|bytes)\\b" },
+        { "name": "storage.type.primitive.cp", "match": "\\b(int|uint|float|char|bool|void|byte|bytes|int8|int16|int32|uint16|uint32|float32)\\b" },
         { "name": "variable.language.cp", "match": "\\b__[A-Za-z_]\\w*\\b" }
       ]
     },
