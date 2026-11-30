@@ -371,7 +371,7 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
     {
         if (args.count < 1 || args.count > 2 || args[0]->kind != AST_STR_LIT || (args.count == 2 && args[1]->kind != AST_STR_LIT))
             error_at(pos, "__libc needs a function name (and a library) as string literals: __libc(\"exit\")");
-        const char * lib = g_target_windows ? "msvcrt.dll" : "libc.so.6";
+        const char * lib = g_target_windows ? "ucrtbase.dll" : "libc.so.6";
         if (args.count == 2) lib = c_find_lib(g.sema->ir, args[1]->str_val, ".", pos)->needed;
         int imp = c_import_index(g.sema->ir, lib, args[0]->str_val, true);
         emit(g, IR_PUSH_RT, 4, imp);

@@ -21,8 +21,10 @@
 //  found as the system loader would (LD_LIBRARY_PATH, /etc/ld.so.conf, the
 //  standard directories), its SONAME becomes what the program asks the loader
 //  for, and every function is checked to be there: a typo is a compile error,
-//  not a crash at startup. On windows "c" and "m" are msvcrt.dll, any other
-//  name is <name>.dll.
+//  not a crash at startup. On windows "c" and "m" are the UCRT (ucrtbase.dll,
+//  the C runtime MSVC and clang build against), any other name is <name>.dll;
+//  on a windows host a dll that is found (next to the source, or in System32)
+//  is checked the same way, through its export table.
 //
 //  A program with no extern library is still a static executable without
 //  libc: C is only there when a program asks for it.
@@ -222,8 +224,105 @@ static bool c_read_static(const char * path, strmap_t & symbols)
         }
         ok = true;
     }
+    else if (n > 20 && c_rd(b, 2) == 0x8664) // a COFF object (windows): its defined external symbols
+    {
+        uint64_t symoff = c_rd(b + 8, 4), nsym = c_rd(b + 12, 4);
+        const char * strs = (const char *)b + symoff + nsym * 18;
+        for (uint64_t k = 0; k < nsym && symoff + (k + 1) * 18 <= n; k++)
+        {
+            const uint8_t * s = b + symoff + k * 18;
+            if (s[16] == 2 && (int16_t)c_rd(s + 12, 2) > 0)
+                strmap_put(symbols, c_rd(s, 4) ? str_dup((const char *)s, (int)strnlen((const char *)s, 8))
+                                               : str_dup(strs + c_rd(s + 4, 4)), 1);
+            k += s[17]; // its aux records
+        }
+        ok = true;
+    }
     free(f.items);
     return ok;
+}
+
+// a 64 bit PE dll's exported names. false if `path` is not one
+static bool c_read_dll(const char * path, strmap_t & symbols)
+{
+    list_t<uint8_t> f = {};
+    if (!c_read_file(path, f)) return false;
+    const uint8_t * b = f.items;
+    uint64_t n = (uint64_t)f.count;
+    uint64_t pe = n > 0x40 ? c_rd(b + 0x3c, 4) : 0;
+    bool ok = pe && pe + 0x18 + 0x70 + 8 <= n && memcmp(b + pe, "PE\0\0", 4) == 0 && c_rd(b + pe + 4, 2) == 0x8664
+           && c_rd(b + pe + 0x18, 2) == 0x20b; // x86-64, PE32+
+    if (ok)
+    {
+        const uint8_t * opt = b + pe + 0x18;
+        const uint8_t * sects = opt + c_rd(b + pe + 0x14, 2);
+        int nsect = (int)c_rd(b + pe + 6, 2);
+        uint32_t exp_rva = (uint32_t)c_rd(opt + 0x70, 4); // data directory 0
+        auto file_of = [&](uint32_t rva) -> uint64_t  // an rva's file offset, 0 when it has none
+        {
+            for (int i = 0; i < nsect && (uint64_t)(sects - b) + (i + 1) * 40 <= n; i++)
+            {
+                const uint8_t * s = sects + i * 40;
+                uint32_t va = (uint32_t)c_rd(s + 12, 4), vsize = (uint32_t)c_rd(s + 8, 4), raw = (uint32_t)c_rd(s + 20, 4);
+                if (rva >= va && rva < va + vsize) return (uint64_t)raw + (rva - va);
+            }
+            return 0;
+        };
+        uint64_t ed = exp_rva ? file_of(exp_rva) : 0;
+        if (ed && ed + 40 <= n)
+        {
+            uint32_t count = (uint32_t)c_rd(b + ed + 24, 4);
+            uint64_t names = file_of((uint32_t)c_rd(b + ed + 32, 4));
+            for (uint32_t k = 0; names && k < count && names + 4 * (k + 1) <= n; k++)
+            {
+                uint64_t s = file_of((uint32_t)c_rd(b + names + 4 * k, 4));
+                if (s && s < n && memchr(b + s, 0, n - s)) strmap_put(symbols, str_dup((const char *)b + s), 1);
+            }
+        }
+    }
+    free(f.items);
+    return ok;
+}
+
+// the classic stdio functions are inline in the UCRT's headers, not exports of
+// ucrtbase.dll. cpc generates each one (compile_windows.hpp) over the export
+// the header would call; args says what that export gets, in order
+enum { WS_OPT = 10, WS_STREAM, WS_NOLIMIT, WS_NULL, WS_VA }; // or 0..3: the caller's argument i
+struct win_stdio_t
+{
+    const char * name;
+    const char * common;  // the ucrtbase export
+    int          fixed;   // fixed parameters; a variadic one's arguments follow them
+    bool         variadic;
+    int          stream;  // WS_STREAM is __acrt_iob_func(stream): 0 stdin, 1 stdout
+    int          options; // _CRT_INTERNAL_PRINTF_*: 1 legacy sprintf termination, 2 C99 snprintf
+    int          nargs;
+    int          args[6];
+};
+static const win_stdio_t g_win_stdio[] = {
+    { "printf",    "__stdio_common_vfprintf", 1, true,  1, 0, 5, { WS_OPT, WS_STREAM, 0, WS_NULL, WS_VA } },
+    { "vprintf",   "__stdio_common_vfprintf", 2, false, 1, 0, 5, { WS_OPT, WS_STREAM, 0, WS_NULL, 1 } },
+    { "fprintf",   "__stdio_common_vfprintf", 2, true,  0, 0, 5, { WS_OPT, 0, 1, WS_NULL, WS_VA } },
+    { "vfprintf",  "__stdio_common_vfprintf", 3, false, 0, 0, 5, { WS_OPT, 0, 1, WS_NULL, 2 } },
+    { "sprintf",   "__stdio_common_vsprintf", 2, true,  0, 1, 6, { WS_OPT, 0, WS_NOLIMIT, 1, WS_NULL, WS_VA } },
+    { "vsprintf",  "__stdio_common_vsprintf", 3, false, 0, 1, 6, { WS_OPT, 0, WS_NOLIMIT, 1, WS_NULL, 2 } },
+    { "snprintf",  "__stdio_common_vsprintf", 3, true,  0, 2, 6, { WS_OPT, 0, 1, 2, WS_NULL, WS_VA } },
+    { "vsnprintf", "__stdio_common_vsprintf", 4, false, 0, 2, 6, { WS_OPT, 0, 1, 2, WS_NULL, 3 } },
+    { "scanf",     "__stdio_common_vfscanf",  1, true,  0, 0, 5, { WS_OPT, WS_STREAM, 0, WS_NULL, WS_VA } },
+    { "vscanf",    "__stdio_common_vfscanf",  2, false, 0, 0, 5, { WS_OPT, WS_STREAM, 0, WS_NULL, 1 } },
+    { "fscanf",    "__stdio_common_vfscanf",  2, true,  0, 0, 5, { WS_OPT, 0, 1, WS_NULL, WS_VA } },
+    { "vfscanf",   "__stdio_common_vfscanf",  3, false, 0, 0, 5, { WS_OPT, 0, 1, WS_NULL, 2 } },
+    { "sscanf",    "__stdio_common_vsscanf",  2, true,  0, 0, 6, { WS_OPT, 0, WS_NOLIMIT, 1, WS_NULL, WS_VA } },
+    { "vsscanf",   "__stdio_common_vsscanf",  3, false, 0, 0, 6, { WS_OPT, 0, WS_NOLIMIT, 1, WS_NULL, 2 } },
+};
+
+// the generated stdio function `name` of `lib`, or null
+static const win_stdio_t * win_stdio_of(const char * lib, const char * name)
+{
+    if (!str_eq(lib, "ucrtbase.dll")) return 0;
+    for (size_t i = 0; i < sizeof(g_win_stdio) / sizeof(g_win_stdio[0]); i++)
+        if (str_eq(g_win_stdio[i].name, name)) return &g_win_stdio[i];
+    return 0;
 }
 
 // where the system loader looks for libraries
@@ -330,6 +429,7 @@ static bool c_find_versioned(const char * name, c_lib_t & lib)
 static bool c_is_static_lib(const char * spec)
 {
     size_t n = strlen(spec);
+    if (g_target_windows && n > 4 && (str_eq(spec + n - 4, ".lib") || str_eq(spec + n - 4, ".obj"))) return true;
     return n > 2 && (str_eq(spec + n - 2, ".a") || str_eq(spec + n - 2, ".o"));
 }
 
@@ -346,17 +446,28 @@ static c_lib_t * c_find_lib(ir_t * ir, const char * spec, const char * dir, src_
     lib.dir = dir;
     const char * base = strrchr(spec, '/') ? strrchr(spec, '/') + 1 : spec;
 
-    if (g_target_windows)
+    if (g_target_windows && !c_is_static_lib(spec))
     {
-        if (str_eq(spec, "c") || str_eq(spec, "m")) lib.needed = "msvcrt.dll";
-        else
-        {
-            size_t n = strlen(base);
-            lib.needed = n > 4 && (str_eq(base + n - 4, ".dll") || str_eq(base + n - 4, ".DLL")) ? base : str_format("%s.dll", base);
-        }
+        // "z" -> z.dll, "./c_abi.so" -> ./c_abi.dll: a .so is the same library built for windows
+        size_t n = strlen(spec);
+        const char * file = n > 3 && str_eq(spec + n - 3, ".so") ? str_format("%.*s.dll", (int)(n - 3), spec)
+                          : n > 4 && (str_eq(spec + n - 4, ".dll") || str_eq(spec + n - 4, ".DLL")) ? spec
+                          : str_format("%s.dll", spec);
+        lib.needed = strrchr(file, '/') ? strrchr(file, '/') + 1 : file;
+        if (str_eq(spec, "c") || str_eq(spec, "m")) lib.needed = "ucrtbase.dll";
         char * low = (char *)str_dup(lib.needed);
         for (char * c = low; *c; c++) *c = (char)tolower((unsigned char)*c);
         lib.needed = low;
+#ifdef _WIN32
+        // checked when found where we can look: next to the source, else System32
+        // (one that only sits next to the executable at run time stays unchecked)
+        const char * sysroot = getenv("SystemRoot");
+        const char * near = file[0] == '/' || strchr(file, ':') ? file // absolute
+                          : str_format("%s/%s", dir && *dir ? dir : ".", relative ? file : lib.needed);
+        if (c_read_dll(near, lib.symbols)) lib.path = near;
+        else if (!relative && sysroot && c_read_dll(str_format("%s/System32/%s", sysroot, lib.needed), lib.symbols))
+            lib.path = str_format("%s/System32/%s", sysroot, lib.needed);
+#endif
         push(g_c_libs, &lib);
         return &lib;
     }
@@ -497,14 +608,13 @@ static void gen_c_bridge(genfn_t & g, func_inst_t * inst)
 {
     ast_node_t * fn = inst->node;
     const char * what = str_format("'%s'", fn->name);
-    if (c_is_static_lib(fn->c_lib) && g_target_windows)
-        error_at(fn->pos, "%s: static libraries (%s) can only be linked into linux executables for now", what, fn->c_lib);
     const char * dir = fn->pos.file ? dir_of(fn->pos.file->path) : ".";
     c_lib_t * lib = c_find_lib(g.sema->ir, fn->c_lib, dir, fn->pos);
     bool merged = str_eq(fn->c_lib, "dl") || str_eq(fn->c_lib, "pthread") || str_eq(fn->c_lib, "rt");
     if (merged && !g_target_windows && !c_lib_has(lib, fn->c_sym)) // glibc 2.34 moved these into libc
         lib = c_find_lib(g.sema->ir, "c", dir, fn->pos);
-    if (!c_lib_has(lib, fn->c_sym))
+    bool generated = g_target_windows && win_stdio_of(lib->needed, fn->c_sym); // compile_windows.hpp makes it
+    if (!generated && !c_lib_has(lib, fn->c_sym))
         error_at(fn->pos, "C function '%s' is not in %s%s%s%s", fn->c_sym, lib->needed,
                  str_eq(lib->needed, lib->path) ? "" : " (", str_eq(lib->needed, lib->path) ? "" : lib->path,
                  str_eq(lib->needed, lib->path) ? "" : ")");

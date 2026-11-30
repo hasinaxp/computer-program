@@ -34,6 +34,7 @@
 // ============================================================================
 
 #include "compile_linux.hpp"
+#include "link_coff.hpp"
 
 static void compile_to_pe(ir_t * ir, const char * out_path);
 
@@ -407,6 +408,45 @@ static void w_gen_exception_entry(codegen_t & cg)
     w_callback_leave(cg);                                       // rax: the verdict
 }
 
+// ---- the UCRT's header-only stdio functions ------------------------------------
+// printf and friends are inline functions in the UCRT's headers, not exports
+// of ucrtbase.dll (c_interop.hpp: g_win_stdio). each one becomes a small
+// function here, called with the microsoft abi like the export it stands in
+// for. it spills its register arguments to their home slots, so a variadic
+// one's `...` is a va_list in place (what msvc's va_start does: windows
+// varargs are in an integer register or slot, floats included), then calls the
+// export:  printf(fmt, ...) -> __stdio_common_vfprintf(0, stdout, fmt, null, va)
+// common, iob: the c_imports of the export and of __acrt_iob_func
+static int gen_win_stdio(codegen_t & cg, const win_stdio_t & s, int common, int iob)
+{
+    static const int reg[4] = { RCX, RDX, R8, R9 };
+    const int frame = 72, stream = 48, home = frame + 8; // shadow, arguments 5 and 6, the stream; 16 aligned
+    int at = cg.code.count;
+    for (int i = 0; i < 4; i++) o_store(cg, 8, reg[i], M(RSP, 8 + 8 * i));
+    x_sub_rsp(cg, frame);
+    if (s.args[1] == WS_STREAM)
+    {
+        o_mov_ri(cg, RCX, s.stream, true);
+        x_call_import(cg, iob);                                   // __acrt_iob_func(0 stdin / 1 stdout)
+        o_store(cg, 8, RAX, M(RSP, stream));
+    }
+    for (int k = s.nargs - 1; k >= 0; k--) // sources are all memory or constants: any order works
+    {
+        int r = k < 4 ? reg[k] : RAX, a = s.args[k];
+        if (a == WS_OPT)          o_mov_ri(cg, r, s.options, true);
+        else if (a == WS_STREAM)  o_load(cg, 8, r, M(RSP, stream));
+        else if (a == WS_NOLIMIT) o_mov_ri(cg, r, -1, true);      // (size_t)-1: no buffer limit
+        else if (a == WS_NULL)    o_mov_ri(cg, r, 0, true);       // the locale: the current one
+        else if (a == WS_VA)      o_lea(cg, r, M(RSP, home + 8 * s.fixed));
+        else                      o_load(cg, 8, r, M(RSP, home + 8 * a));
+        if (k >= 4) o_store(cg, 8, RAX, M(RSP, 32 + 8 * (k - 4)));
+    }
+    x_call_import(cg, common);
+    x_add_rsp(cg, frame);
+    B(OP_RET);
+    return at;
+}
+
 // ---- startup -------------------------------------------------------------------
 
 // push the 8 bytes of the global at bss `offset` (0 when there is none)
@@ -422,13 +462,20 @@ static void w_push_global(codegen_t & cg, int offset)
 
 // windows entry point: build argc / argv, run global init and the runtime's,
 // call main(argc, argv), ExitProcess(result)
-// c_exit: msvcrt's exit (the program uses the C runtime), else -1
-static void gen_start_windows(codegen_t & cg, int c_exit)
+// c_exit: the UCRT's exit (the program uses the C runtime), else -1.
+// c_inits: linked C code has constructors (link_coff.hpp runs them)
+static void gen_start_windows(codegen_t & cg, int c_exit, bool c_inits)
 {
     ir_t * ir = cg.ir;
     B(OP_XOR, MODRM_RR(RBP, RBP));   // xor ebp, ebp: the crash tracer's frame walk stops here
     if (ir->args_init_index >= 0)
         w_call_func(cg, ir->args_init_index); // before global init, which may read them (as on linux)
+    if (c_inits)                              // C constructors before our global init, as on linux
+    {
+        B(OP_CALL_REL32);
+        add_fixup(cg, fixup_t::C_INIT_REL32, 0);
+        b4(cg, 0);
+    }
     w_call_func(cg, ir->init_index);          // call __global_init
     if (ir->runtime_init_index >= 0)
         w_call_func(cg, ir->runtime_init_index);
@@ -505,6 +552,7 @@ static pe_imports_t build_imports(ir_t * ir, bool * live, uint32_t rdata_rva, li
         dll_of[i]  = c.lib;  // lower case: the same dll named two ways is one dll
         name_of[i] = c.name;
         if (!live[i - g_win_import_count]) dll_of[i] = 0; // a weak import nothing binds: no slot
+        if (win_stdio_of(c.lib, c.name) || c_is_static_lib(c.lib)) dll_of[i] = 0; // generated or linked: compile_to_pe gives it a slot
     }
     // a function the shim imports too (std's __wincall("CloseHandle")) shares its slot
     int * same_as = allocate<int>(g_arena, im.count);
@@ -586,7 +634,7 @@ static pe_imports_t build_imports(ir_t * ir, bool * live, uint32_t rdata_rva, li
 
 static void compile_to_pe(ir_t * ir, const char * out_path)
 {
-    const uint64_t BASE      = 0x140000000ull;
+    const uint64_t BASE      = PE_IMAGE_BASE;
     const uint32_t TEXT_RVA  = 0x1000;
     const uint32_t FILE_ALIGN = 0x200, SECT_ALIGN = 0x1000;
 
@@ -594,15 +642,27 @@ static void compile_to_pe(ir_t * ir, const char * out_path)
     codegen_t cg = {};
     cg.ir = ir;
     cg.windows = true;
+    // C objects and archives: read and resolved now (what they import counts
+    // below), placed after the code is generated
+    link_t L = {};
+    coff_load(L, ir);
     int c_exit = -1; // a program using the C runtime ends through it
     for (int i = 0; i < ir->c_imports.count && c_exit < 0; i++)
-        if (!ir->c_imports[i].weak && str_eq(ir->c_imports[i].lib, "msvcrt.dll"))
-            c_exit = c_import_index(ir, "msvcrt.dll", "exit", false);
+        if (!ir->c_imports[i].weak && str_eq(ir->c_imports[i].lib, "ucrtbase.dll"))
+            c_exit = c_import_index(ir, "ucrtbase.dll", "exit", false);
+    // the stdio functions we generate import what they wrap (a weak one is
+    // only bound when the C runtime is, so c_exit >= 0 covers it)
+    for (int i = 0, n = ir->c_imports.count; i < n && c_exit >= 0; i++)
+        if (const win_stdio_t * s = win_stdio_of(ir->c_imports[i].lib, ir->c_imports[i].name))
+        {
+            c_import_index(ir, "ucrtbase.dll", s->common, false);
+            if (s->args[1] == WS_STREAM) c_import_index(ir, "ucrtbase.dll", "__acrt_iob_func", false);
+        }
     cg.import_live = c_imports_live(ir, true);
     cg.func_offsets  = allocate<int>(g_arena, ir->funcs.count);
     cg.label_offsets = allocate<int>(g_arena, ir->label_count ? ir->label_count : 1);
 
-    gen_start_windows(cg, c_exit);
+    gen_start_windows(cg, c_exit, L.inits.count > 0);
     for (int i = 0; i < ir->funcs.count; i++)
         gen_func_code(cg, i);
     int funcs_end = cg.code.count;
@@ -610,11 +670,29 @@ static void compile_to_pe(ir_t * ir, const char * out_path)
     w_gen_thread_entry(cg);
     w_gen_exception_entry(cg);
     gen_c_entries(cg);
+    int * stdio_at = allocate<int>(g_arena, ir->c_imports.count + 1);
+    for (int i = 0; i < ir->c_imports.count; i++)
+    {
+        const win_stdio_t * s = cg.import_live[i] ? win_stdio_of(ir->c_imports[i].lib, ir->c_imports[i].name) : 0;
+        stdio_at[i] = !s ? -1 : gen_win_stdio(cg, *s, c_import_index(ir, "ucrtbase.dll", s->common, false),
+                                              s->args[1] == WS_STREAM ? c_import_index(ir, "ucrtbase.dll", "__acrt_iob_func", false) : -1);
+    }
+
+    if (L.any) coff_layout(L);  // the linked C code goes after ours
+    uint32_t ltext_off = align_to((uint32_t)cg.code.count, 16);
+    uint32_t text_size = ltext_off + (uint32_t)L.text.count;
 
     // ---- .rdata: import tables, string data, then the function table ----
     list_t<uint8_t> rdata = {};
-    uint32_t rdata_rva = align_to(TEXT_RVA + (uint32_t)cg.code.count, SECT_ALIGN);
+    uint32_t rdata_rva = align_to(TEXT_RVA + text_size, SECT_ALIGN);
     pe_imports_t im = build_imports(ir, cg.import_live, rdata_rva, rdata);
+    for (int i = 0; i < ir->c_imports.count; i++) // a generated or linked function's slot holds its address: set here, not by the loader
+    {
+        if (stdio_at[i] < 0 && !c_is_static_lib(ir->c_imports[i].lib)) continue;
+        opad(rdata, (int)align_to((uint32_t)rdata.count, 8));
+        im.slot_off[g_win_import_count + i] = (uint32_t)rdata.count;
+        o8(rdata, stdio_at[i] < 0 ? 0 : BASE + TEXT_RVA + (uint64_t)stdio_at[i]); // a linked one's: after coff_relocate
+    }
     uint32_t data_blob_off = align_to((uint32_t)rdata.count, 16);
     opad(rdata, (int)data_blob_off);
     for (int i = 0; i < ir->data.len; i++) o1(rdata, (uint8_t)ir->data.data[i]);
@@ -625,13 +703,32 @@ static void compile_to_pe(ir_t * ir, const char * out_path)
     free(table.items);
 
     // ---- layout ----
-    uint32_t text_size  = (uint32_t)cg.code.count;
+    // the writable section: linked C data (bytes in the file), then zero
+    // filled: our globals, linked C bss
     uint32_t rdata_size = (uint32_t)rdata.count;
-    uint32_t bss_rva    = align_to(rdata_rva + rdata_size, SECT_ALIGN);
-    uint32_t bss_size   = (uint32_t)(ir->globals_size ? ir->globals_size : 16);
-    uint32_t image_size = align_to(bss_rva + bss_size, SECT_ALIGN);
+    uint32_t wsec_rva   = align_to(rdata_rva + rdata_size, SECT_ALIGN);
+    uint32_t ldata_size = (uint32_t)L.data.count;
+    uint32_t bss_rva    = wsec_rva + align_to(ldata_size, 16);        // our globals
+    uint32_t globals    = align_to((uint32_t)ir->globals_size, 16);
+    uint32_t wsec_size  = bss_rva - wsec_rva + (globals + L.bss ? globals + (uint32_t)L.bss : 16);
+    uint32_t image_size = align_to(wsec_rva + wsec_size, SECT_ALIGN);
     uint32_t text_raw   = 0x400;
     uint32_t rdata_raw  = text_raw + align_to(text_size, FILE_ALIGN);
+    uint32_t wsec_raw   = rdata_raw + align_to(rdata_size, FILE_ALIGN);
+
+    if (L.any)
+    {
+        link_place(L, BASE + TEXT_RVA + ltext_off, BASE + wsec_rva, BASE + bss_rva + globals);
+        uint64_t * slot = allocate<uint64_t>(g_arena, ir->c_imports.count + 1);
+        for (int i = 0; i < ir->c_imports.count; i++) slot[i] = BASE + rdata_rva + im.slot_off[g_win_import_count + i];
+        coff_relocate(L, slot);
+        for (int i = 0; i < ir->c_imports.count; i++) // the program's calls into linked code
+            if (c_is_static_lib(ir->c_imports[i].lib) && cg.import_live[i])
+            {
+                uint64_t a = coff_sym_addr(L, L.syms[link_find(L, ir->c_imports[i].name)], slot, ir->c_imports[i].lib);
+                memcpy(rdata.items + im.slot_off[g_win_import_count + i], &a, 8);
+            }
+    }
 
     // ---- fixups ----
     for (int i = 0; i < cg.fixups.count; i++)
@@ -659,6 +756,9 @@ static void compile_to_pe(ir_t * ir, const char * out_path)
             case fixup_t::IMPORT_ABS64: addr = BASE + rdata_rva + im.slot_off[f.target]; break;
             case fixup_t::C_IMPORT_ABS64: addr = BASE + rdata_rva + im.slot_off[g_win_import_count + f.target]; break;
             case fixup_t::C_ENTRY_ABS64:  addr = BASE + TEXT_RVA + (uint64_t)cg.entry_offsets[f.target]; break;
+            case fixup_t::C_INIT_REL32:
+                patch32(cg, f.pos, (uint32_t)(ltext_off + (uint32_t)L.init_stub - (uint32_t)(f.pos + 4)));
+                continue;
             default: continue;
         }
         for (int k = 0; k < 8; k++) cg.code[f.pos + k] = (uint8_t)(addr >> (k * 8));
@@ -724,18 +824,22 @@ static void compile_to_pe(ir_t * ir, const char * out_path)
     o4(out, 0); o4(out, 0); o4(out, 0);
     o4(out, 0x40000040);          // initialized data | read
 
-    oname(out, ".bss");
-    o4(out, bss_size); o4(out, bss_rva);
-    o4(out, 0); o4(out, 0);       // no raw data
+    oname(out, ldata_size ? ".data" : ".bss");
+    o4(out, wsec_size); o4(out, wsec_rva);
+    o4(out, align_to(ldata_size, FILE_ALIGN)); o4(out, ldata_size ? wsec_raw : 0); // raw data: linked C's (the rest is zero)
     o4(out, 0); o4(out, 0); o4(out, 0);
-    o4(out, 0xC0000080);          // uninitialized data | read | write
+    o4(out, ldata_size ? 0xC0000040 : 0xC0000080); // initialized / uninitialized data | read | write
 
     // raw section data
     opad(out, (int)text_raw);
     for (int i = 0; i < cg.code.count; i++) o1(out, cg.code[i]);
+    opad(out, (int)(text_raw + ltext_off));
+    for (int i = 0; i < L.text.count; i++) o1(out, L.text[i]);
     opad(out, (int)rdata_raw);
     for (int i = 0; i < rdata.count; i++) o1(out, rdata[i]);
-    opad(out, (int)(rdata_raw + align_to(rdata_size, FILE_ALIGN)));
+    opad(out, (int)wsec_raw);
+    for (int i = 0; i < L.data.count; i++) o1(out, L.data[i]);
+    opad(out, (int)(wsec_raw + align_to(ldata_size, FILE_ALIGN)));
 
     write_file_bytes(out_path, out);
     free(out.items);

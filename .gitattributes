@@ -3,3 +3,4 @@
 tests/expected/*.txt text eol=lf
 *.sh text eol=lf
 *.bat text eol=crlf
+tests/windows/expected/*.txt text eol=lf

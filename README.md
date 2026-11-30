@@ -1,8 +1,7 @@
 # computer program (.cp)
 
 **A C-like language with Python's comfort and compile-time memory checks, and an
-optimizing x86-64 compiler for it written from scratch in ~15k lines of
-dependency-free C++.**
+optimizing x86-64 compiler for it written from scratch in C++.**
 
 ![language: C++14](https://img.shields.io/badge/compiler-C%2B%2B14%2C%20header--only-blue)
 ![dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)
@@ -120,11 +119,13 @@ sh scripts/compile.sh                 # builds ./cpc (any C++14 compiler)
 sh scripts/compile.sh    # g++ -std=c++14 -O2 -o cpc main.cpp
 sh scripts/install.sh    # build + symlink cpc into /usr/local/bin (BIN_DIR=... to change)
 sh tests/run_tests.sh    # every example + test program, optimized and -O0, diffed
+sh tests/run_tests_windows.sh   # the same on windows (git bash), with windows only tests
 sh bench/run.sh          # cpc vs gcc -O0/-O1/-O2: time and peak memory
 ```
 
 Any C++14 compiler works (`CXX=clang++ sh scripts/compile.sh`). On Windows, build
-`main.cpp` with MinGW g++ or clang (`scripts\compile.bat` does it with clang++); the compiler runs anywhere, and `--target`
+`main.cpp` with MinGW g++ or clang (`scripts\compile.bat` does it with clang++;
+`scripts\install.bat` also puts the project folder on your user PATH); the compiler runs anywhere, and `--target`
 picks what it produces:
 
 ```sh
@@ -769,8 +770,9 @@ int main()
 - **Shared libraries:** cpc finds each one as the system loader will, records
   its SONAME, and fails the build if a declared function isn't in it. The
   executable becomes a dynamic one that `ld-linux` loads.
-- **Static C code:** `.a` and `.o` files are linked into the executable by
-  cpc's own linker, with libc and libm coming from the system as needed.
+- **Static C code:** `.a` and `.o` files (on Windows also `.lib` and `.obj`,
+  from MSVC or clang) are linked into the executable by cpc's own linker,
+  with the C runtime coming from the system as needed.
 - **No C, no change:** a program with no `extern` library is the same
   static, libc-free executable as before.
 - **Loading at run time:** `load_dynamic_lib` / `load_dynamic_func` (`dlopen`,
@@ -812,6 +814,7 @@ scripts/
     compile.sh           builds ./cpc (run from the project folder)
     compile.bat          builds cpc.exe on Windows (clang++, or %CXX%)
     install.sh           builds cpc and symlinks it onto PATH
+    install.bat          builds cpc.exe and adds the project folder to the user PATH
 src/
     utils.hpp            arena allocator, list_t, string builder, diagnostics
     dtypes.hpp           token_t, type_t, ast_node_t, ir_t - the shared vocabulary
@@ -833,6 +836,7 @@ src/
     c_interop.hpp        extern C functions: C types, finding + checking libraries, bridges, callbacks
     c_call.hpp           the C calling conventions (System V, Microsoft x64), both directions
     link.hpp             the static linker: .o / .a into the executable, relocations, PLT/GOT, copies
+    link_coff.hpp        the same for windows: COFF .obj / .lib, COMDATs, import stubs, MSVC runtime bits
     compile_linux.hpp    x86-64 encoder (both backends), -O0 code, ELF64 writer (static or
                          dynamic), _start
     compile_windows.hpp  PE64 writer + import table + syscall shim
@@ -844,6 +848,7 @@ lib/
     regex.cp             regular expressions, python syntax, never exponential (in .cp)
 examples/                eighteen programs covering every feature
 tests/run_tests.sh       golden-output test suite (both builds)
+tests/run_tests_windows.sh  the same on windows; tests/windows/ holds the windows only programs
 tests/programs/          programs pinning down semantics the optimizer must keep
 bench/                   benchmarks with equivalent C, and bench/run.sh
 language_manual.md       the precise semantics, abi and ir contract
@@ -917,7 +922,7 @@ ABI) under `if (__windows())`: argv, open, processes, threads.
   dynamic libraries, argv, files, print, time) works on both targets.
 - C interop is declared by hand for now (C header import comes later). Not
   supported: `long double`, unions and bitfields by value, thread local
-  variables in linked C code, and static linking for Windows.
+  variables in linked C code, and C++ exceptions in linked code.
 - Error messages carry file:line:col plus the offending source line and caret.
 ```
 examples/hello.cp:3:15: error: no matching function 'flurp(int)'

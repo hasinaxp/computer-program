@@ -822,7 +822,12 @@ static const char * origin_path(const char * out_path, const char * to_dir)
     char from[4096], to[4096];
     const char * slash = strrchr(out_path, '/');
     const char * od = slash ? str_dup(out_path, (int)(slash - out_path)) : ".";
+#ifdef _WIN32
+    (void)od; (void)from; (void)to;
+    return to_dir; // not reached: only a linux host fills c_runpath (c_interop.hpp)
+#else
     if (!realpath(*od ? od : "/", from) || !realpath(to_dir, to)) return to_dir;
+#endif
     size_t common = 0;
     for (size_t i = 0; from[i] && from[i] == to[i]; i++)
         if (from[i + 1] == 0 ? (to[i + 1] == 0 || to[i + 1] == '/') : from[i + 1] == '/' && (to[i + 1] == '/' || to[i + 1] == 0)) common = i + 1;

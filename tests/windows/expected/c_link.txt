@@ -1,0 +1,12 @@
+constructor set 7
+big frame: 2448
+days: mon fri never ?
+C copied 'ARCHIVE'
+back in .cp: ARCHIVE
+part 2 doubles 20
+twice_plus_one(20) = 41
+weighted = 4.464
+kernel32 ids ok: 1
+atexit registered: 0
+main returns
+C atexit ran

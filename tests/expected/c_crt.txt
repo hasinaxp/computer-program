@@ -1,0 +1,8 @@
+print 1
+printf 2
+print 3
+1 1.50 2 2.25 3 3.75 end
+sprintf: id=00042|ab  |ff (16)
+snprintf: trunc wanted 9 got 5
+sscanf: 3 42 0.50
+last 0.0001 1.234568e+04

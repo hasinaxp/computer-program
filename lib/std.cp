@@ -1823,6 +1823,18 @@ void __win_stack_guarantee()
     __wincall("SetThreadStackGuarantee", &size)
 }
 
+// linked with C (cout: C's stdout, null when it isn't): print shares its buffer
+void __out_use_c(void * cout)
+{
+    let fwrite = __libc("fwrite")
+    let fflush = __libc("fflush")
+    if (cout == null || fwrite == null || fflush == null) return
+    __out_fwrite = (extern fn(const char *, uint, uint, void *) -> uint)fwrite
+    __out_fflush = (extern fn(void *) -> int32)fflush
+    __out_cfile = cout
+    __out_buffered = true
+}
+
 void __runtime_init()   // called by the runtime before main
 {
     if (__windows())
@@ -1830,6 +1842,13 @@ void __runtime_init()   // called by the runtime before main
         // stdout: buffered unless it is a console (FILE_TYPE_CHAR)
         let out = __wincall("GetStdHandle", -11)
         __out_buffered = __u32(__wincall("GetFileType", out)) != 2
+        let iob = __libc("__acrt_iob_func")     // the UCRT hands out stdout by function
+        let setmode = __libc("_setmode")
+        if (iob != null && setmode != null)
+        {
+            ((extern fn(int32, int32) -> int32)setmode)(1, 0x8000) // _O_BINARY: "\n" stays "\n", as without C
+            __out_use_c(((extern fn(uint32) -> void *)iob)(1u))
+        }
         let handler = __crash_entry()
         if (handler == 0) return
         __win_stack_guarantee()
@@ -1842,16 +1861,8 @@ void __runtime_init()   // called by the runtime before main
     // stdout: buffered unless it is a terminal (TCGETS only works on one)
     int termios[8]
     __out_buffered = syscall(16, 1, 0x5401, termios) != 0
-    let fwrite = __libc("fwrite")
-    let fflush = __libc("fflush")
     let cout = __libc("stdout")
-    if (fwrite != null && fflush != null && cout != null) // linked with C: share its stdout
-    {
-        __out_fwrite = (extern fn(const char *, uint, uint, void *) -> uint)fwrite
-        __out_fflush = (extern fn(void *) -> int32)fflush
-        __out_cfile = *(void **)cout
-        __out_buffered = true
-    }
+    if (cout != null) __out_use_c(*(void **)cout)
 
     // the handler runs on a stack of its own, so a stack overflow still
     // gets its trace:  sigaltstack({ sp, flags, size })

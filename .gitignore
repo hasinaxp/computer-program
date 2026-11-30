@@ -11,6 +11,7 @@ a.exe
 *.o
 *.exe
 *.dll
-# the windows linker's import library for examples/plugin.dll
-examples/plugin.lib
-examples/plugin.exp
+# windows: import libraries, objects and archives the tests build
+*.lib
+*.exp
+*.obj

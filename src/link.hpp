@@ -102,6 +102,8 @@ static uint32_t lk32be(const uint8_t * p) { return (uint32_t)p[0] << 24 | (uint3
 
 static bool c_import_static(const c_import_t & c) { return c_is_static_lib(c.lib); }
 
+static void coff_object(link_t & L, const char * name, const uint8_t * b, uint64_t size); // link_coff.hpp: windows objects
+
 static int link_find(link_t & L, const char * name)
 {
     int * at = strmap_find(L.global, name);
@@ -218,7 +220,7 @@ static void link_archive(link_t & L, const char * path)
         const uint8_t * h = b + at;
         uint64_t size = strtoull(str_dup((const char *)h + 48, 10), 0, 10);
         const uint8_t * body = h + 60;
-        if (h[0] == '/' && (h[1] == ' ' || memcmp(h, "/SYM64/", 7) == 0)) // the symbol table
+        if (h[0] == '/' && (h[1] == ' ' || memcmp(h, "/SYM64/", 7) == 0) && !a.sym_names.count) // the symbol table (lib.exe adds a second, other format: skipped)
         {
             bool wide = h[1] == 'S';
             int w = wide ? 8 : 4;
@@ -248,15 +250,16 @@ static void link_member(link_t & L, link_archive_t & a, uint64_t at)
     uint64_t size = strtoull(str_dup((const char *)h + 48, 10), 0, 10);
     char nm[17]; memcpy(nm, h, 16); nm[16] = 0;
     const char * member = nm;
-    if (nm[0] == '/' && a.long_names) // "/123": the long name table at 123, up to "/\n"
+    if (nm[0] == '/' && a.long_names) // "/123": the long name table at 123, up to "/\n" (lib.exe: up to a 0)
     {
         const char * ln = a.long_names + atoi(nm + 1);
-        member = str_dup(ln, (int)(strchr(ln, '/') - ln));
+        member = str_dup(ln, (int)strcspn(ln, "/\n"));
     }
     else if (char * slash = strchr(nm, '/')) *slash = 0;
     else for (int k = 15; k >= 0 && nm[k] == ' '; k--) nm[k] = 0;
     const char * base = strrchr(a.path, '/') ? strrchr(a.path, '/') + 1 : a.path;
-    link_object(L, str_format("%s(%s)", base, member), h + 60, size);
+    if (g_target_windows) coff_object(L, str_format("%s(%s)", base, member), h + 60, size); // link_coff.hpp
+    else link_object(L, str_format("%s(%s)", base, member), h + 60, size);
 }
 
 // pull in archive members until every wanted or referenced symbol that some

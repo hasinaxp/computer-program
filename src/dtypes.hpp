@@ -379,7 +379,7 @@ struct c_entry_t { int func; int sig; };
 // or from code linked into the executable
 struct c_import_t
 {
-    const char * lib;   // the loader's name for it: "libc.so.6", "msvcrt.dll"
+    const char * lib;   // the loader's name for it: "libc.so.6", "ucrtbase.dll"
     const char * name;  // the symbol
     bool         weak;  // wanted only if the program is dynamic anyway (0 otherwise)
 };

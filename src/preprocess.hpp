@@ -36,6 +36,7 @@
 #endif
 #ifdef _WIN32 // the one win32 call the compiler makes (windows.h's macros would clash)
 extern "C" __declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void * module, char * buf, unsigned long size);
+#include <sys/stat.h>
 #endif
 
 struct macro_t
@@ -76,6 +77,10 @@ static list_t<token_t> preprocess_file(preprocessor_t & pp, const char * path);
 static const char * dir_of(const char * path)
 {
     const char * slash = strrchr(path, '/');
+#ifdef _WIN32
+    const char * back = strrchr(path, '\\'); // windows paths use either
+    if (back && (!slash || back > slash)) slash = back;
+#endif
     if (!slash) return ".";
     return str_dup(path, (int)(slash - path));
 }
@@ -394,10 +399,16 @@ static void pp_process_tokens(preprocessor_t & pp, list_t<token_t> & tokens,
             if (!full)
             {
                 const char * d = str_format("%s/%s", my_dir, module_path(arg.str_val));
+#ifdef _WIN32
+                struct _stat st;
+                bool folder = _stat(d, &st) == 0 && (st.st_mode & _S_IFDIR); // windows can't fopen a folder
+#else
                 FILE * f = fopen(str_format("%s/.", d), "rb");
                 if (f) fclose(f);
+                bool folder = f != 0;
+#endif
                 error_at(arg.pos, "cannot find module '%s'%s", arg.str_val,
-                         f ? " (the folder is not a package: add a _package.cp to it)" : "");
+                         folder ? " (the folder is not a package: add a _package.cp to it)" : "");
             }
             if (str_eq(canon_path(full), canon_path(file->path)))
                 error_at(arg.pos, "import \"%s\" finds this file itself: rename the file (it hides "

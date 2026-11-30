@@ -122,7 +122,7 @@ struct src_pos_t
 };
 
 static void error_at(src_pos_t pos, const char * fmt, ...);   // prints + exit(1)
-static void fatal(const char * fmt, ...);                     // no position
+[[noreturn]] static void fatal(const char * fmt, ...);                   // no position
 
 // ----------------------------------------------------------------------------
 // hashing: interned strings, and maps from a string / a pointer to an int.
@@ -435,7 +435,7 @@ static void error_at(src_pos_t pos, const char * fmt, ...)
     exit(1);
 }
 
-static void fatal(const char * fmt, ...)
+[[noreturn]] static void fatal(const char * fmt, ...)
 {
     char buf[4096];
     va_list args;
