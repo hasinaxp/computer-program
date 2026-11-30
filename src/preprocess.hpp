@@ -27,6 +27,9 @@
 #ifdef __linux__
 #include <unistd.h>
 #endif
+#ifdef _WIN32 // the one win32 call the compiler makes (windows.h's macros would clash)
+extern "C" __declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void * module, char * buf, unsigned long size);
+#endif
 
 struct macro_t
 {
@@ -69,6 +72,15 @@ static const char * compiler_exe_dir()
     if (n > 0)
     {
         buf[n] = 0;
+        return dir_of(str_dup(buf));
+    }
+#endif
+#ifdef _WIN32
+    char buf[4096];
+    unsigned long n = GetModuleFileNameA(0, buf, sizeof(buf));
+    if (n > 0 && n < sizeof(buf))
+    {
+        for (char * c = buf; *c; c++) if (*c == '\\') *c = '/'; // dir_of splits at '/'
         return dir_of(str_dup(buf));
     }
 #endif

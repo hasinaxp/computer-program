@@ -48,6 +48,7 @@ struct fixup_t
         RT_CRASH_ABS64,  // address of the crash signal trampoline
         RT_SIGRET_ABS64, // address of the sigreturn trampoline
         DATA_REL32,      // rip relative data reference (disp32 ends the instruction)
+        RT_THREAD_ABS64, // windows only: address of the thread entry trampoline
     } kind;
     int     pos;    // where in the code buffer to patch
     int64_t target; // function index / data offset / bss offset / label id
@@ -63,6 +64,7 @@ struct codegen_t
     bool            windows;       // target: linux syscalls vs kernel32 shim
     int             crash_entry_offset;  // signal trampoline (-1 if absent)
     int             sigreturn_offset;    // rt_sigreturn trampoline (-1 if absent)
+    int             thread_entry_offset; // windows: CreateThread's start routine
     list_t<int64_t> const_bits;          // float constant pool: value bits ...
     list_t<int>     const_offs;          // ... and their offsets in ir->data
     list_t<int>     inl_start;           // inlined bodies: code range ...
@@ -144,11 +146,24 @@ static void x_setcc_al(codegen_t & cg, int cc) { B(OP_ESC, (uint8_t)(OP2_SETCC +
 static void x_add_rsp(codegen_t & cg, int32_t n) { B(REX_W, OP_GRP1_IMM32, MODRM_RR(EXT_ADD, RSP)); b4(cg, (uint32_t)n); }
 static void x_sub_rsp(codegen_t & cg, int32_t n) { B(REX_W, OP_GRP1_IMM32, MODRM_RR(EXT_SUB, RSP)); b4(cg, (uint32_t)n); }
 
+// windows emitters, defined in compile_windows.hpp
+static void w_stack_probe(codegen_t & cg, int frame);
+static void w_call_ms_abi(codegen_t & cg, int nargs);
+static void w_push_import(codegen_t & cg, int index);
+
+// sub rsp, frame - on windows a frame of a page or more is probed page by page
+static void x_alloc_frame(codegen_t & cg, int frame)
+{
+    if (cg.windows && frame >= 4096) w_stack_probe(cg, frame);
+    else if (frame >= 128) x_sub_rsp(cg, frame);
+    else if (frame) B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_SUB, RSP), (uint8_t)frame); // sub rsp, imm8
+}
+
 static void x_prologue(codegen_t & cg, int frame)
 {
     x_push(cg, RBP);                             // push rbp
     B(REX_W, OP_MOV_STORE, MODRM_RR(RSP, RBP));  // mov rbp, rsp
-    if (frame) x_sub_rsp(cg, frame);
+    x_alloc_frame(cg, frame);
 }
 
 static void x_epilogue(codegen_t & cg)
@@ -536,7 +551,19 @@ static void gen_ins(codegen_t & cg, ir_func_t * fn, ir_ins_t & ins,
         case IR_PUSH_RT: // runtime anchor address, or 0 when this target lacks it
         {
             if (ins.a == 3) { x_push(cg, R11); break; } // a closure's record (r11 on entry)
-            bool have = !cg.windows && (ins.a == 0 || cg.ir->crash_index >= 0);
+            if (ins.a == 4) { w_push_import(cg, (int)ins.b); break; } // only emitted for windows
+            if (ins.a == 5)                                           // the windows thread entry
+            {
+                if (!cg.windows) { B(OP_XOR, MODRM_RR(RAX, RAX)); x_push_rax(cg); break; }
+                B(REX_W, OP_MOV_IMM + RAX);
+                add_fixup(cg, fixup_t::RT_THREAD_ABS64, 0);
+                b8(cg, 0);
+                x_push_rax(cg);
+                break;
+            }
+            bool have = cg.windows // windows: the table, and the exception handler's entry
+                ? ins.a == 0 || (ins.a == 1 && cg.ir->win_exception_index >= 0)
+                : ins.a == 0 || cg.ir->crash_index >= 0;
             if (!have)
             {
                 B(OP_XOR, MODRM_RR(RAX, RAX)); // xor eax, eax
@@ -585,6 +612,7 @@ static void gen_ins(codegen_t & cg, ir_func_t * fn, ir_ins_t & ins,
 
         case IR_CALL_ABI: // call C code: args into sysv registers, aligned stack
         {
+            if (cg.windows) { w_call_ms_abi(cg, (int)ins.a); break; }
             x_pop_rax(cg); // function address
             static const int arg_regs[6] = { RDI, RSI, RDX, RCX, R8, R9 };
             for (int i = (int)ins.a - 1; i >= 0; i--)
@@ -728,6 +756,51 @@ static void write_file_bytes(const char * path, list_t<uint8_t> & bytes_out)
 #endif
 }
 
+// the function table std's crash tracer reads (__func_table()), to be loaded
+// at table_vaddr with the code at code_vaddr:
+//   entry: { u64 start_vaddr, u64 end_vaddr, u64 name_vaddr }, zero terminated,
+//   then the names. inlined bodies come first, innermost before outer, then
+//   the functions: every entry containing an address is one frame, in
+//   printing order. the last function ends at code offset funcs_end.
+static list_t<uint8_t> build_func_table(codegen_t & cg, uint64_t code_vaddr, uint64_t table_vaddr, int funcs_end)
+{
+    ir_t * ir = cg.ir;
+    list_t<uint8_t> table = {};
+    uint64_t names_vaddr = table_vaddr + (uint64_t)(ir->funcs.count + cg.inl_func.count + 1) * 24;
+    uint64_t * name_of = (uint64_t *)malloc(((size_t)ir->funcs.count + 1) * sizeof(uint64_t));
+    uint64_t at = names_vaddr;
+    for (int i = 0; i < ir->funcs.count; i++)
+    {
+        name_of[i] = at;
+        at += strlen(ir->funcs[i]->name) + 1;
+    }
+    for (int i = 0; i < cg.inl_func.count; i++)
+    {
+        uint64_t start = code_vaddr + (uint64_t)cg.inl_start[i];
+        uint64_t end   = code_vaddr + (uint64_t)cg.inl_end[i];
+        uint64_t name  = name_of[cg.inl_func[i]];
+        for (int k = 0; k < 8; k++) push(table, (uint8_t)(start >> (k * 8)));
+        for (int k = 0; k < 8; k++) push(table, (uint8_t)(end >> (k * 8)));
+        for (int k = 0; k < 8; k++) push(table, (uint8_t)(name >> (k * 8)));
+    }
+    for (int i = 0; i < ir->funcs.count; i++)
+    {
+        uint64_t start = code_vaddr + (uint64_t)cg.func_offsets[i];
+        uint64_t end   = code_vaddr + (uint64_t)(i + 1 < ir->funcs.count ? cg.func_offsets[i + 1] : funcs_end);
+        for (int k = 0; k < 8; k++) push(table, (uint8_t)(start >> (k * 8)));
+        for (int k = 0; k < 8; k++) push(table, (uint8_t)(end >> (k * 8)));
+        for (int k = 0; k < 8; k++) push(table, (uint8_t)(name_of[i] >> (k * 8)));
+    }
+    free(name_of);
+    for (int k = 0; k < 24; k++) push(table, (uint8_t)0); // sentinel
+    for (int i = 0; i < ir->funcs.count; i++)
+    {
+        const char * n = ir->funcs[i]->name;
+        for (const char * c = n; ; c++) { push(table, (uint8_t)*c); if (!*c) break; }
+    }
+    return table;
+}
+
 static void compile_to_elf(ir_t * ir, const char * out_path)
 {
     const uint64_t BASE       = 0x400000;
@@ -754,49 +827,8 @@ static void compile_to_elf(ir_t * ir, const char * out_path)
     uint64_t data_vaddr = BASE + data_off;
 
     // ---- the function table (for stack traces): appended after string data ----
-    //   entry: { u64 start_vaddr, u64 end_vaddr, u64 name_vaddr }, zero terminated.
-    //   inlined bodies come first, innermost before outer, then the functions:
-    //   every entry containing an address is one frame, in printing order.
     int table_off = (ir->data.len + 15) & ~15;
-    list_t<uint8_t> table = {};
-    {
-        int entries_size = (ir->funcs.count + cg.inl_func.count + 1) * 24;
-        int name_at = table_off + entries_size;
-        int * name_off = (int *)malloc(((size_t)ir->funcs.count + 1) * sizeof(int));
-        for (int i = 0; i < ir->funcs.count; i++)
-        {
-            name_off[i] = name_at;
-            name_at += (int)strlen(ir->funcs[i]->name) + 1;
-        }
-        name_at = table_off + entries_size;
-        for (int i = 0; i < cg.inl_func.count; i++)
-        {
-            uint64_t start = CODE_VADDR + (uint64_t)cg.inl_start[i];
-            uint64_t end   = CODE_VADDR + (uint64_t)cg.inl_end[i];
-            uint64_t name  = data_vaddr + (uint64_t)name_off[cg.inl_func[i]];
-            for (int k = 0; k < 8; k++) push(table, (uint8_t)(start >> (k * 8)));
-            for (int k = 0; k < 8; k++) push(table, (uint8_t)(end >> (k * 8)));
-            for (int k = 0; k < 8; k++) push(table, (uint8_t)(name >> (k * 8)));
-        }
-        free(name_off);
-        for (int i = 0; i < ir->funcs.count; i++)
-        {
-            uint64_t start = CODE_VADDR + (uint64_t)cg.func_offsets[i];
-            uint64_t end   = CODE_VADDR + (uint64_t)(i + 1 < ir->funcs.count
-                                 ? cg.func_offsets[i + 1] : code_size);
-            uint64_t name  = data_vaddr + (uint64_t)name_at;
-            for (int k = 0; k < 8; k++) push(table, (uint8_t)(start >> (k * 8)));
-            for (int k = 0; k < 8; k++) push(table, (uint8_t)(end >> (k * 8)));
-            for (int k = 0; k < 8; k++) push(table, (uint8_t)(name >> (k * 8)));
-            name_at += (int)strlen(ir->funcs[i]->name) + 1;
-        }
-        for (int k = 0; k < 24; k++) push(table, (uint8_t)0); // sentinel
-        for (int i = 0; i < ir->funcs.count; i++)
-        {
-            const char * n = ir->funcs[i]->name;
-            for (const char * c = n; ; c++) { push(table, (uint8_t)*c); if (!*c) break; }
-        }
-    }
+    list_t<uint8_t> table = build_func_table(cg, CODE_VADDR, data_vaddr + (uint64_t)table_off, code_size);
     int      data_size  = table_off + table.count;
     uint64_t bss_vaddr  = (data_vaddr + data_size + 15) & ~15ull;
     uint64_t bss_size   = (uint64_t)(ir->globals_size ? ir->globals_size : 8);

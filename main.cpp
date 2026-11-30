@@ -87,6 +87,7 @@ int main(int argc, char ** argv)
     }
     if (!in_path) usage();
     g_main_path = in_path;
+    g_target_windows = windows; // std picks its os code with __windows()
     if (!out_path) out_path = windows ? "a.exe" : "a.out";
 
     // 1. preprocess (includes + macros) and lex

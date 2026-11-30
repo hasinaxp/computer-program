@@ -6,6 +6,11 @@
 //  real kernel threads via clone(2), joined and synchronized with futex(2).
 //  no runtime, no pthread - the compiler's __clone builtin does the delicate
 //  assembly part, everything else is ordinary code you can read right here.
+//
+//  on windows: CreateThread, joined by waiting on the thread's handle, and
+//  WaitOnAddress / WakeByAddressSingle in place of the futex. the compiler
+//  emits the thread's entry (__thread_entry: windows calls it with its own
+//  abi, it calls f(arg) with ours).
 // ============================================================================
 
 
@@ -14,12 +19,25 @@ struct thread_t
     int    tid
     int *  done    // futex cell: 1 while running, cleared by the kernel on exit
     char * stack
+    int    handle  // windows: the thread's handle
+    __thread_start_t * start   // windows: what __thread_entry runs
+}
+
+// what __thread_entry runs: run(self), which sets the thread up and calls f(arg)
+struct __thread_start_t { fn(int) -> void run; int self; fn(int) -> void f; int arg }
+
+void __win_thread_main(int self)
+{
+    let s = (__thread_start_t *)self
+    __win_stack_guarantee()        // room for a stack overflow's crash trace, as on the main thread
+    s->f(s->arg)
 }
 
 // run f(arg) on a new kernel thread:   let t = spawn(worker, 3)
 thread_t spawn(fn(int) -> void f, int arg)
 {
     __threaded = true              // from now on the heap takes its lock
+    if (__windows()) return __win_spawn_thread(f, arg)
     let stack_size = 1 << 20
     let stack = alloc_pages(stack_size)
     let done = (int *) alloc(8)
@@ -39,14 +57,62 @@ thread_t spawn(fn(int) -> void f, int arg)
 // block until the thread finishes, then give back its stack
 void join(thread_t & t)
 {
+    if (__windows()) { __win_join(t); return }
     if (t.done == null) return     // already joined
     while (*t.done != 0)
         syscall(202, t.done, 0, *t.done, 0, 0, 0)   // FUTEX_WAIT while running
     // the kernel clears `done` once the thread is gone for good
-    syscall(11, t.stack, 1 << 20)                   // munmap the stack
+    free_pages(t.stack, 1 << 20)
     free((char *)t.done)
     t.done  = null
     t.stack = null
+}
+
+// windows threads run on the stack CreateThread makes (the system tracks its
+// limits and grows it through a guard page): reserve 1 MiB, as on linux,
+// and let it be committed as it is used
+thread_t __win_spawn_thread(fn(int) -> void f, int arg)
+{
+    thread_t t = {0}
+    let start = (__thread_start_t *)alloc(sizeof(__thread_start_t))
+    start->run  = __win_thread_main
+    start->self = (int)start
+    start->f    = f
+    start->arg  = arg
+    int tid = 0
+    t.handle = __wincall("CreateThread", 0, 1 << 20, __thread_entry(), start, 0x10000, &tid) // STACK_SIZE_PARAM_IS_A_RESERVATION
+    if (t.handle == 0)
+    {
+        t.tid = __win_last_error()   // a negative errno, like a failed clone
+        free((char *)start)
+        return t
+    }
+    t.tid   = tid & 0xffffffff
+    t.start = start
+    return t
+}
+
+void __win_join(thread_t & t)
+{
+    if (t.handle == 0) return      // already joined, or never started
+    __wincall("WaitForSingleObject", t.handle, 0xffffffff)   // INFINITE
+    __wincall("CloseHandle", t.handle)
+    free((char *)t.start)
+    t.handle = 0
+    t.start  = null
+}
+
+// sleep while *p == v (it may wake without a change: callers loop), and
+// wake one sleeper on p. the 8 bytes at p are the cell.
+void __addr_wait(int * p, int v)
+{
+    if (__windows()) __wincall("api-ms-win-core-synch-l1-2-0!WaitOnAddress", p, &v, 8, 0xffffffff)
+    else syscall(202, p, 128, v, 0, 0, 0)          // FUTEX_WAIT_PRIVATE
+}
+void __addr_wake_one(int * p)
+{
+    if (__windows()) __wincall("api-ms-win-core-synch-l1-2-0!WakeByAddressSingle", p)
+    else syscall(202, p, 129, 1, 0, 0, 0)          // FUTEX_WAKE_PRIVATE one
 }
 
 // ---- mutex ------------------------------------------------------------------
@@ -63,11 +129,11 @@ void lock(mutex_t & m)
 {
     if (__atomic_xchg(&m.locked, 1) == 0) return    // it was free: ours
     while (__atomic_xchg(&m.locked, 2) != 0)        // mark it contended ...
-        syscall(202, &m.locked, 128, 2, 0, 0, 0)    // ... and sleep while it is (FUTEX_WAIT_PRIVATE)
+        __addr_wait(&m.locked, 2)                   // ... and sleep while it is
 }
 
 void unlock(mutex_t & m)
 {
     if (__atomic_xchg(&m.locked, 0) == 2)           // someone may be asleep
-        syscall(202, &m.locked, 129, 1, 0, 0, 0)    // FUTEX_WAKE_PRIVATE one
+        __addr_wake_one(&m.locked)
 }

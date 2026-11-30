@@ -5,14 +5,19 @@
 //
 //  ir -> x86-64 machine code -> PE64 executable for windows 10/11 x64.
 //
-//  It reuses the whole instruction encoder from compile_linux.hpp; the only
+//  It reuses the whole instruction encoder from compile_linux.hpp; the
 //  target differences are:
 //
 //    1. the container: a hand-written PE/COFF file instead of ELF, with an
-//       import table for kernel32.dll (windows has no stable raw syscalls).
-//    2. IR_SYSCALL: instead of the `syscall` instruction, code calls a small
-//       shim (emitted below) that translates the linux syscall numbers the
-//       standard library uses into kernel32 calls:
+//       import table (windows has no stable raw syscalls; programs talk to
+//       the system through dlls). kernel32 plus whatever dlls the program's
+//       __wincall targets name.
+//    2. __wincall("Name", args...) / __ccall: the Microsoft x64 calling
+//       convention (w_call_ms_abi). std.cp writes its windows code in .cp
+//       with these, guarded by __windows().
+//    3. IR_SYSCALL: instead of the `syscall` instruction, code calls a small
+//       shim (emitted below) that translates the linux syscall numbers that
+//       have a direct kernel32 equivalent:
 //
 //           0 read     -> ReadFile / GetStdHandle      35 nanosleep -> Sleep
 //           1 write    -> WriteFile / GetStdHandle    228 clock_get -> GetTickCount64
@@ -20,9 +25,12 @@
 //           3 close    -> CloseHandle                  10 mprotect  -> (no-op)
 //           9 mmap     -> VirtualAlloc                 anything else -> -38 (ENOSYS)
 //
-//       so print / files / alloc / time / f-strings work unchanged.
-//    3. threads (clone/futex) and the ELF dynamic loader are linux-only;
-//       __clone reports failure (-1) here.
+//       std uses it for the hot paths (print, read, write, time); anything
+//       that needs more than a one to one translation is .cp code in std.
+//    4. the stack: windows commits it one guard page at a time, so frames of
+//       a page or more are probed page by page (w_stack_probe).
+//    5. startup: the loader passes no argc / argv; std's __args_init builds
+//       them from the command line before anything else runs.
 // ============================================================================
 
 #include "compile_linux.hpp"
@@ -77,6 +85,7 @@ static const int g_win_import_count = sizeof(g_win_imports) / sizeof(g_win_impor
 #define LINUX_ENOSYS     38
 #define SYS_READ          0
 #define SYS_WRITE         1
+#undef  SYS_OPEN                // the windows crt's stdio.h has its own
 #define SYS_OPEN          2
 #define SYS_CLOSE         3
 #define SYS_MMAP          9
@@ -315,24 +324,157 @@ static int gen_windows_shim(codegen_t & cg)
     return shim_offset;
 }
 
-// windows entry point: run global init, call main(0, null), ExitProcess(result)
+// ---- code the shared generators call (declared in compile_linux.hpp) ----------
+
+// allocate a frame of `frame` (>= 4096) bytes. the stack is committed by a
+// guard page that moves down one page per touch; skipping past it is an
+// access violation. so move rsp a page at a time and touch each page (what
+// msvc's __chkstk does). rax is free: nothing arrives in it.
+static void w_stack_probe(codegen_t & cg, int frame)
+{
+    x_mov_r32_imm(cg, RAX, (uint32_t)(frame / 4096));             // mov eax, pages
+    int loop = cg.code.count;
+    x_sub_rsp(cg, 4096);                                          // sub rsp, 4096
+    B(OP_TEST, MODRM(MOD_IND, RSP, RSP), SIB_RSP);                // test [rsp], esp
+    B(OP_GRP1_IMM8, MODRM_RR(EXT_SUB, RAX), 1);                   // sub eax, 1
+    B(OP_JCC8 + CC_NE, (uint8_t)(loop - (cg.code.count + 2)));    // jnz loop
+    if (frame % 4096) x_sub_rsp(cg, frame % 4096);                // the rest: under a page
+}
+
+// IR_CALL_ABI: the stack holds the n arguments (pushed left to right) and the
+// function address on top. microsoft x64: arguments 1..4 in rcx, rdx, r8, r9,
+// the rest at [rsp + 32 + 8k], 32 bytes of shadow space below them, rsp 16
+// byte aligned at the call. rax, rcx, rdx, r8..r11 and xmm0..5 are clobbered;
+// everything our code keeps across a call (rbx, r12..r15, xmm8..15) survives.
+static void w_call_ms_abi(codegen_t & cg, int n)
+{
+    static const int regs[4] = { RCX, RDX, R8, R9 };
+    int stack_args = n > 4 ? n - 4 : 0;
+    int save = 32 + 8 * stack_args;                   // where the old rsp is kept
+    x_pop_rax(cg);                                    // the function
+    o_mov_rr(cg, R10, RSP);                           // argument i is at [r10 + 8 (n-1-i)]
+    o_lea(cg, R11, M(RSP, 8 * n));                    // rsp with the arguments consumed
+    o_alu_ri(cg, EXT_SUB, RSP, save + 8);
+    o_alu_ri(cg, EXT_AND, RSP, -16);
+    o_store(cg, 8, R11, M(RSP, save));
+    for (int i = 4; i < n; i++)
+    {
+        o_load(cg, 8, RCX, M(R10, 8 * (n - 1 - i)));
+        o_store(cg, 8, RCX, M(RSP, 32 + 8 * (i - 4)));
+    }
+    for (int i = 0; i < n && i < 4; i++)
+        o_load(cg, 8, regs[i], M(R10, 8 * (n - 1 - i)));
+    B(OP_GRP5, MODRM_RR(EXT_CALL, RAX));              // call rax
+    o_load(cg, 8, RSP, M(RSP, save));                 // mov rsp, [rsp + save]
+    x_push_rax(cg);
+}
+
+// push the address of ir->win_imports[index], read from its IAT slot (the
+// program's imports follow the shim's in the import list)
+static void w_push_import(codegen_t & cg, int index)
+{
+    B(REX_W, OP_MOV_IMM + RAX);
+    add_fixup(cg, fixup_t::IMPORT_ABS64, g_win_import_count + index);
+    b8(cg, 0);                                        // mov rax, &IAT[slot]
+    B(REX_W, OP_MOV_LOAD, MODRM(MOD_IND, RAX, RAX));  // mov rax, [rax]
+    x_push_rax(cg);
+}
+
+// ---- callbacks: windows calling into our code ------------------------------------
+// windows calls back with the microsoft abi, which expects rbx, rbp, rsi,
+// rdi, r12..r15 and xmm6..xmm15 kept. our code keeps rbx, rbp, r12..r15 and
+// the low halves of xmm8..15 (scalar floats) - so a callback saves the rest
+// around the call: everything general, and xmm6 / xmm7 whole.
+
+#define OP2_MOVUPS_LOAD  0x10  // 0F 10: xmm <- m128
+#define OP2_MOVUPS_STORE 0x11  // 0F 11: m128 <- xmm
+#define EXT_PUSH_RM      6     // grp5: push r/m64
+
+static const int g_ms_saved[8] = { RBX, RBP, RSI, RDI, R12, R13, R14, R15 };
+
+static void w_call_func(codegen_t & cg, int index) // call one of ours (pushed arguments)
+{
+    B(OP_CALL_REL32);
+    add_fixup(cg, fixup_t::FUNC_REL32, index);
+    b4(cg, 0);
+}
+
+static void w_callback_enter(codegen_t & cg) // rsp on entry = 16n + 8; leaves it 16 byte aligned
+{
+    for (int i = 0; i < 8; i++) x_push(cg, g_ms_saved[i]);
+    B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_SUB, RSP), 40);         // sub rsp, 40
+    o_sse_rm(cg, 0, OP2_MOVUPS_STORE, XMM0 + 6, M(RSP, 0));     // movups [rsp], xmm6
+    o_sse_rm(cg, 0, OP2_MOVUPS_STORE, XMM0 + 7, M(RSP, 16));    // movups [rsp+16], xmm7
+    B(OP_XOR, MODRM_RR(RBP, RBP));                              // xor ebp, ebp: crash traces stop here
+}
+
+static void w_callback_leave(codegen_t & cg)
+{
+    o_sse_rm(cg, 0, OP2_MOVUPS_LOAD, XMM0 + 6, M(RSP, 0));
+    o_sse_rm(cg, 0, OP2_MOVUPS_LOAD, XMM0 + 7, M(RSP, 16));
+    B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_ADD, RSP), 40);         // add rsp, 40
+    for (int i = 7; i >= 0; i--) x_pop(cg, g_ms_saved[i]);
+    B(OP_RET);
+}
+
+// CreateThread's start routine. rcx = the start block lib/thread.cp made:
+// { function value, argument }. calls it the way IR_CALL_PTR does (r11 =
+// the record, argument pushed) and ends the thread with exit code 0.
+static void w_gen_thread_entry(codegen_t & cg)
+{
+    cg.thread_entry_offset = cg.code.count;
+    w_callback_enter(cg);
+    o_load(cg, 8, R11, M(RCX, 0));                              // mov r11, [rcx]     (the record)
+    e_rm(cg, OP_GRP5, false, EXT_PUSH_RM, M(RCX, 8));           // push qword [rcx+8] (the argument)
+    e_rm(cg, OP_GRP5, false, EXT_CALL, M(R11, 0));              // call [r11]         (its code)
+    B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_ADD, RSP), 8);          // add rsp, 8
+    B(OP_XOR, MODRM_RR(RAX, RAX));                              // exit code 0
+    w_callback_leave(cg);
+}
+
+// the vectored exception handler std installs (__crash_entry()): rcx =
+// EXCEPTION_POINTERS. calls std's __on_win_exception(info), which never
+// returns for a crash in our code (it prints the trace and exits) and returns
+// 0, EXCEPTION_CONTINUE_SEARCH, for anything else: windows then looks on.
+static void w_gen_exception_entry(codegen_t & cg)
+{
+    cg.crash_entry_offset = -1;
+    if (cg.ir->win_exception_index < 0) return;
+    cg.crash_entry_offset = cg.code.count;
+    w_callback_enter(cg);
+    x_push(cg, RCX);                                            // push rcx (info)
+    w_call_func(cg, cg.ir->win_exception_index);
+    B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_ADD, RSP), 8);          // add rsp, 8
+    w_callback_leave(cg);                                       // rax: the verdict
+}
+
+// ---- startup -------------------------------------------------------------------
+
+// push the 8 bytes of the global at bss `offset` (0 when there is none)
+static void w_push_global(codegen_t & cg, int offset)
+{
+    if (offset < 0) { B(OP_XOR, MODRM_RR(RAX, RAX)); x_push_rax(cg); return; }
+    B(REX_W, OP_MOV_IMM + RAX);
+    add_fixup(cg, fixup_t::BSS_ABS64, offset);
+    b8(cg, 0);                                        // mov rax, &global
+    B(REX_W, OP_MOV_LOAD, MODRM(MOD_IND, RAX, RAX));  // mov rax, [rax]
+    x_push_rax(cg);
+}
+
+// windows entry point: build argc / argv, run global init and the runtime's,
+// call main(argc, argv), ExitProcess(result)
 static void gen_start_windows(codegen_t & cg)
 {
     ir_t * ir = cg.ir;
-    B(OP_CALL_REL32);
-    add_fixup(cg, fixup_t::FUNC_REL32, ir->init_index);
-    b4(cg, 0);                       // call __global_init
-
+    B(OP_XOR, MODRM_RR(RBP, RBP));   // xor ebp, ebp: the crash tracer's frame walk stops here
+    if (ir->args_init_index >= 0)
+        w_call_func(cg, ir->args_init_index); // before global init, which may read them (as on linux)
+    w_call_func(cg, ir->init_index);          // call __global_init
     if (ir->runtime_init_index >= 0)
-    {
-        B(OP_CALL_REL32);            // call __runtime_init (no-op here: no signals)
-        add_fixup(cg, fixup_t::FUNC_REL32, ir->runtime_init_index);
-        b4(cg, 0);
-    }
+        w_call_func(cg, ir->runtime_init_index);
 
-    B(OP_XOR, MODRM_RR(RAX, RAX));   // xor eax, eax
-    x_push(cg, RAX);                 // push rax (argc = 0)
-    x_push(cg, RAX);                 // push rax (argv = null)
+    w_push_global(cg, ir->argc_offset);       // main(argc, argv)
+    w_push_global(cg, ir->argv_offset);
     B(OP_CALL_REL32);
     add_fixup(cg, fixup_t::FUNC_REL32, ir->main_index);
     b4(cg, 0);                       // call main
@@ -366,6 +508,114 @@ static void oname(list_t<uint8_t> & out, const char * s) // 8 byte section name
 
 static uint32_t align_to(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 
+// the import section, written at the start of .rdata:
+//   import directory: one 20 byte entry per dll, then a null one
+//   lookup tables:    per dll, an 8 byte entry per function, then a null one
+//   address tables:   the same layout (the IAT; the loader overwrites it with
+//                     the functions' addresses, so all dlls' runs are one
+//                     contiguous block, named by data directory 12)
+//   dll names, then hint/name entries (2 byte hint, name, even padded)
+// imports are the shim's kernel32 functions (IMP_*), then ir->win_imports.
+struct pe_imports_t
+{
+    int        count;
+    uint32_t * slot_off;  // per import: its IAT entry, as an offset into .rdata
+    uint32_t   iat_off;
+    uint32_t   iat_size;
+    uint32_t   idt_size;
+};
+
+static pe_imports_t build_imports(ir_t * ir, uint32_t rdata_rva, list_t<uint8_t> & rdata)
+{
+    pe_imports_t im = {};
+    im.count = g_win_import_count + ir->win_imports.count;
+    const char ** dll_of  = allocate<const char *>(g_arena, im.count);
+    const char ** name_of = allocate<const char *>(g_arena, im.count);
+    for (int i = 0; i < im.count; i++)
+    {
+        if (i < g_win_import_count) { dll_of[i] = "kernel32.dll"; name_of[i] = g_win_imports[i]; continue; }
+        const char * spec = ir->win_imports[i - g_win_import_count]; // "dll!Name"
+        const char * bang = strchr(spec, '!');
+        dll_of[i]  = str_dup(spec, (int)(bang - spec));
+        name_of[i] = bang + 1;
+    }
+    // a function the shim imports too (std's __wincall("CloseHandle")) shares its slot
+    int * same_as = allocate<int>(g_arena, im.count);
+    int unique = 0;
+    for (int i = 0; i < im.count; i++)
+    {
+        same_as[i] = -1;
+        for (int j = 0; j < i && same_as[i] < 0; j++)
+            if (same_as[j] < 0 && str_eq(dll_of[i], dll_of[j]) && str_eq(name_of[i], name_of[j])) same_as[i] = j;
+        if (same_as[i] < 0) unique++;
+    }
+    list_t<const char *> dlls = {};
+    for (int i = 0; i < im.count; i++)
+    {
+        bool seen = false;
+        for (int d = 0; d < dlls.count; d++) if (str_eq(dlls[d], dll_of[i])) seen = true;
+        if (!seen) push(dlls, dll_of[i]);
+    }
+
+    // ---- layout ----
+    int slots = unique + dlls.count;                 // every function + a null per dll
+    im.idt_size = (uint32_t)(dlls.count + 1) * 20;
+    uint32_t ilt_off = im.idt_size;
+    im.iat_off  = ilt_off + (uint32_t)slots * 8;
+    im.iat_size = (uint32_t)slots * 8;
+    uint32_t at = im.iat_off + im.iat_size;
+    uint32_t * dll_name_off = allocate<uint32_t>(g_arena, dlls.count);
+    for (int d = 0; d < dlls.count; d++) { dll_name_off[d] = at; at = (at + (uint32_t)strlen(dlls[d]) + 2) & ~1u; }
+    uint32_t * hint_off = allocate<uint32_t>(g_arena, im.count);
+    for (int i = 0; i < im.count; i++)
+        if (same_as[i] < 0) { hint_off[i] = at; at = (at + 2 + (uint32_t)strlen(name_of[i]) + 2) & ~1u; }
+
+    // each dll's run of slots, in dll order; `order` lists the imports slot by slot (-1: null)
+    int * order = allocate<int>(g_arena, slots);
+    int * first_slot = allocate<int>(g_arena, dlls.count);
+    im.slot_off = allocate<uint32_t>(g_arena, im.count);
+    int k = 0;
+    for (int d = 0; d < dlls.count; d++)
+    {
+        first_slot[d] = k;
+        for (int i = 0; i < im.count; i++)
+            if (same_as[i] < 0 && str_eq(dll_of[i], dlls[d])) { im.slot_off[i] = im.iat_off + (uint32_t)k * 8; order[k++] = i; }
+        order[k++] = -1;
+    }
+    for (int i = 0; i < im.count; i++)
+        if (same_as[i] >= 0) im.slot_off[i] = im.slot_off[same_as[i]]; // same_as points at an earlier, unique one
+
+    // ---- bytes ----
+    for (int d = 0; d < dlls.count; d++)
+    {
+        o4(rdata, rdata_rva + ilt_off + (uint32_t)first_slot[d] * 8); // lookup table
+        o4(rdata, 0); o4(rdata, 0);                                   // time stamp, forwarder chain
+        o4(rdata, rdata_rva + dll_name_off[d]);
+        o4(rdata, rdata_rva + im.iat_off + (uint32_t)first_slot[d] * 8); // address table
+    }
+    for (int i = 0; i < 5; i++) o4(rdata, 0);                         // null terminator entry
+    for (int pass = 0; pass < 2; pass++)                              // lookup table, then IAT
+        for (int s = 0; s < slots; s++)
+            o8(rdata, order[s] < 0 ? 0 : rdata_rva + hint_off[order[s]]);
+    for (int d = 0; d < dlls.count; d++)
+    {
+        opad(rdata, (int)dll_name_off[d]);
+        for (const char * c = dlls[d]; *c; c++) o1(rdata, (uint8_t)*c);
+        o1(rdata, 0);
+    }
+    for (int i = 0; i < im.count; i++)
+    {
+        if (same_as[i] >= 0) continue;
+        opad(rdata, (int)hint_off[i]);
+        o2(rdata, 0);                                                 // hint: none, look up by name
+        for (const char * c = name_of[i]; *c; c++) o1(rdata, (uint8_t)*c);
+        o1(rdata, 0);
+    }
+    opad(rdata, (int)at);
+    free(dlls.items);
+    return im;
+}
+
 static void compile_to_pe(ir_t * ir, const char * out_path)
 {
     const uint64_t BASE      = 0x140000000ull;
@@ -382,57 +632,23 @@ static void compile_to_pe(ir_t * ir, const char * out_path)
     gen_start_windows(cg);
     for (int i = 0; i < ir->funcs.count; i++)
         gen_func_code(cg, i);
+    int funcs_end = cg.code.count;
     int shim_offset = gen_windows_shim(cg);
+    w_gen_thread_entry(cg);
+    w_gen_exception_entry(cg);
 
-    // ---- .rdata: import table + string data ----
+    // ---- .rdata: import tables, string data, then the function table ----
     list_t<uint8_t> rdata = {};
-    int n = g_win_import_count;
     uint32_t rdata_rva = align_to(TEXT_RVA + (uint32_t)cg.code.count, SECT_ALIGN);
-    uint32_t idt_off  = 0;                       // import directory (1 entry + null)
-    uint32_t ilt_off  = 40;                      // import lookup table
-    uint32_t iat_off  = ilt_off + (uint32_t)(n + 1) * 8;
-    uint32_t name_off = iat_off + (uint32_t)(n + 1) * 8;
-
-    // hint/name entry offsets (computed first so the tables can point at them)
-    uint32_t hint_off[32];
-    uint32_t at = name_off + 14; // "kernel32.dll\0" + pad to even
-    for (int i = 0; i < n; i++)
-    {
-        hint_off[i] = at;
-        at += 2 + (uint32_t)strlen(g_win_imports[i]) + 1;
-        at = (at + 1) & ~1u;
-    }
-    uint32_t data_blob_off = align_to(at, 16);
-
-    // import directory table
-    o4(rdata, rdata_rva + ilt_off); o4(rdata, 0); o4(rdata, 0);
-    o4(rdata, rdata_rva + name_off);
-    o4(rdata, rdata_rva + iat_off);
-    for (int i = 0; i < 5; i++) o4(rdata, 0); // null terminator entry
-
-    // ilt + iat (identical before the loader patches the iat)
-    for (int pass = 0; pass < 2; pass++)
-    {
-        for (int i = 0; i < n; i++) o8(rdata, rdata_rva + hint_off[i]);
-        o8(rdata, 0);
-    }
-
-    // dll name
-    const char * dll = "kernel32.dll";
-    for (const char * c = dll; *c; c++) o1(rdata, (uint8_t)*c);
-    o1(rdata, 0);
-    opad(rdata, (int)name_off + 14);
-
-    // hint/name entries
-    for (int i = 0; i < n; i++)
-    {
-        opad(rdata, (int)hint_off[i]);
-        o2(rdata, 0);
-        for (const char * c = g_win_imports[i]; *c; c++) o1(rdata, (uint8_t)*c);
-        o1(rdata, 0);
-    }
+    pe_imports_t im = build_imports(ir, rdata_rva, rdata);
+    uint32_t data_blob_off = align_to((uint32_t)rdata.count, 16);
     opad(rdata, (int)data_blob_off);
     for (int i = 0; i < ir->data.len; i++) o1(rdata, (uint8_t)ir->data.data[i]);
+    uint32_t table_off = align_to((uint32_t)rdata.count, 16);
+    opad(rdata, (int)table_off);
+    list_t<uint8_t> table = build_func_table(cg, BASE + TEXT_RVA, BASE + rdata_rva + table_off, funcs_end);
+    for (int i = 0; i < table.count; i++) o1(rdata, table[i]);
+    free(table.items);
 
     // ---- layout ----
     uint32_t text_size  = (uint32_t)cg.code.count;
@@ -461,9 +677,12 @@ static void compile_to_pe(ir_t * ir, const char * out_path)
                                               - (TEXT_RVA + (uint32_t)f.pos + 4)));
                 continue;
             case fixup_t::FUNC_ABS64:   addr = BASE + TEXT_RVA + (uint64_t)cg.func_offsets[f.target]; break;
+            case fixup_t::RT_THREAD_ABS64: addr = BASE + TEXT_RVA + (uint64_t)cg.thread_entry_offset; break;
+            case fixup_t::RT_TABLE_ABS64:  addr = BASE + rdata_rva + table_off; break;
+            case fixup_t::RT_CRASH_ABS64:  addr = BASE + TEXT_RVA + (uint64_t)cg.crash_entry_offset; break;
             case fixup_t::DATA_ABS64:   addr = BASE + rdata_rva + data_blob_off + (uint64_t)f.target; break;
             case fixup_t::BSS_ABS64:    addr = BASE + bss_rva + (uint64_t)f.target; break;
-            case fixup_t::IMPORT_ABS64: addr = BASE + rdata_rva + iat_off + (uint64_t)f.target * 8; break;
+            case fixup_t::IMPORT_ABS64: addr = BASE + rdata_rva + im.slot_off[f.target]; break;
             default: continue;
         }
         for (int k = 0; k < 8; k++) cg.code[f.pos + k] = (uint8_t)(addr >> (k * 8));
@@ -505,14 +724,14 @@ static void compile_to_pe(ir_t * ir, const char * out_path)
     o4(out, 0);                   // checksum
     o2(out, 3);                   // subsystem: console
     o2(out, 0x0100);              // dll characteristics: nx compatible
-    o8(out, 0x100000); o8(out, 0x10000); // stack reserve / commit
+    o8(out, 0x800000); o8(out, 0x10000); // stack reserve / commit (8 MiB: linux's default)
     o8(out, 0x100000); o8(out, 0x1000);  // heap reserve / commit
     o4(out, 0);                   // loader flags
     o4(out, 16);                  // number of data directories
     for (int i = 0; i < 16; i++)
     {
-        if (i == 1)       { o4(out, rdata_rva + idt_off); o4(out, 40); }           // imports
-        else if (i == 12) { o4(out, rdata_rva + iat_off); o4(out, (uint32_t)(n + 1) * 8); } // iat
+        if (i == 1)       { o4(out, rdata_rva); o4(out, im.idt_size); }                    // imports
+        else if (i == 12) { o4(out, rdata_rva + im.iat_off); o4(out, im.iat_size); }      // iat
         else              { o4(out, 0); o4(out, 0); }
     }
 

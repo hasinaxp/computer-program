@@ -3,7 +3,9 @@
 //
 //  automatically included into every program. it is written in the language
 //  itself and talks to the linux kernel directly through syscall() - there is
-//  no libc anywhere underneath.
+//  no libc anywhere underneath. on windows the same functions call win32
+//  through __wincall where a linux syscall has no one to one translation
+//  (see compile_windows.hpp for the ones that do).
 // ============================================================================
 
 // ---- process ----------------------------------------------------------------
@@ -13,6 +15,104 @@ char ** __argv
 
 int argc() => __argc
 char * arg(int i) => __argv[i]
+
+// ---- windows ------------------------------------------------------------------
+// __wincall("Name", args...) calls a win32 function (microsoft x64 abi) and
+// returns rax as is. a function returning a 32 bit value (BOOL, DWORD, int)
+// leaves the top half of rax undefined, so those results go through __u32
+// (unsigned: DWORD, BOOL) or __i32 (signed: int).
+
+int __u32(int v) => v & 0xffffffff
+int __i32(int v) => (v << 32) >> 32
+
+// a win32 error code (GetLastError) as a negative linux errno: the
+// convention every std io function reports errors in
+int __win_error(int code)
+{
+    if (code == 2 || code == 3 || code == 15 || code == 123) return -2  // ENOENT: file / path / drive / bad name
+    if (code == 5 || code == 32 || code == 33) return -13               // EACCES: denied / sharing / lock
+    if (code == 6) return -9                                            // EBADF
+    if (code == 8 || code == 14) return -12                             // ENOMEM
+    if (code == 80 || code == 183) return -17                           // EEXIST
+    if (code == 109) return -32                                         // EPIPE
+    if (code == 112) return -28                                         // ENOSPC
+    if (code == 145) return -39                                         // ENOTEMPTY
+    if (code == 206) return -36                                         // ENAMETOOLONG
+    if (code == 267) return -20                                         // ENOTDIR
+    return -22                                                          // EINVAL
+}
+int __win_last_error() => __win_error(__u32(__wincall("GetLastError")))
+
+// windows hands a program one utf-16 command line. convert it to utf-8 and
+// split it by the microsoft c runtime's rules, so the arguments arrive as a
+// C program would see them:
+//   - spaces and tabs separate arguments, except inside "double quotes"
+//   - 2n backslashes then " give n backslashes, and the quote opens / closes
+//   - 2n+1 backslashes then " give n backslashes and a literal "
+//   - inside quotes, "" is a literal "
+//   - any other backslash is literal; the program name takes no escapes
+// (utf-8 never uses those ascii bytes inside a multibyte character, so
+// splitting after the conversion is safe.) the runtime calls this before
+// global init: it must not depend on any initialized global.
+void __args_init()
+{
+    let wcmd = __wincall("GetCommandLineW")
+    let n = __i32(__wincall("WideCharToMultiByte", 65001, 0, wcmd, -1, 0, 0, 0, 0)) // bytes, with the 0
+    if (n <= 0) return
+    // one block: the utf-8 command line, the split strings (never longer
+    // than it) and the pointers (at most one argument per 2 bytes, + null)
+    let ptrs_at = (2 * n + 7) & -8
+    let cmd = alloc_pages(ptrs_at + 8 * (n / 2 + 2))
+    __wincall("WideCharToMultiByte", 65001, 0, wcmd, -1, cmd, n, 0, 0)
+    char * out = cmd + n
+    char ** argv = (char **)(cmd + ptrs_at)
+    char * p = cmd
+
+    // the program name: quotes only group, up to unquoted whitespace
+    argv[0] = out
+    int count = 1
+    bool quoted = false
+    while (*p != 0 && (quoted || (*p != ' ' && *p != '\t')))
+    {
+        if (*p == '"') quoted = !quoted
+        else { *out = *p; out++ }
+        p++
+    }
+    *out = 0
+    out++
+
+    while (true)
+    {
+        while (*p == ' ' || *p == '\t') p++
+        if (*p == 0) break
+        argv[count] = out
+        count++
+        quoted = false
+        while (*p != 0)
+        {
+            int slashes = 0
+            while (*p == '\\') { slashes++; p++ }
+            if (*p == '"')
+            {
+                for (let i = 0; i < slashes / 2; i++) { *out = '\\'; out++ }
+                if (slashes % 2 == 1)            { *out = '"'; out++; p++ }     // escaped quote
+                else if (quoted && p[1] == '"')  { *out = '"'; out++; p += 2 }  // "" inside quotes
+                else                             { quoted = !quoted; p++ }
+                continue
+            }
+            for (let i = 0; i < slashes; i++) { *out = '\\'; out++ }
+            if (*p == 0 || (!quoted && (*p == ' ' || *p == '\t'))) break
+            *out = *p
+            out++
+            p++
+        }
+        *out = 0
+        out++
+    }
+    argv[count] = null
+    __argc = count
+    __argv = argv
+}
 
 void exit(int code) { __out_sync(); syscall(231, code) }  // exit_group: ends every thread
 
@@ -24,54 +124,92 @@ uint now()
     return (uint)ts[0] * 1000000000u + (uint)ts[1]
 }
 
-// ---- processes (linux) ------------------------------------------------------
+// ---- processes --------------------------------------------------------------
 
-int  process_id() => syscall(39)                  // getpid
+int process_id()
+{
+    if (__windows()) return __u32(__wincall("GetCurrentProcessId"))
+    return syscall(39)                              // getpid
+}
 void process_exit(int code) { exit(code) }         // flushes output first
 
-// process_spawn("ls", "-l", dir): run a program as a child, returns its pid
-// (negative: fork failed). a name without '/' is searched in $PATH. the
-// arguments are strings; the child inherits the environment and open files.
+// process_spawn("ls", "-l", dir): run a program as a child, returns its pid,
+// or a negative error when it can't be started (-2: no such program). a
+// name without '/' is searched in $PATH (windows: the system's search
+// order). the arguments are strings; the child inherits the environment
+// and stdin / stdout / stderr (linux: every open fd).
 int process_spawn(const char * path, ...args)
 {
     char ** argv = (char **)alloc(8 * (args.len + 2))
     argv[0] = (char *)path
     int i = 1
     for (v in args) { const char * s = v; argv[i] = (char *)s; i++ }
+    __out_sync()                                    // output so far comes before the child's
+    if (__windows()) { let child = __win_spawn(argv); free((char *)argv); return child }
+
+    // a failed exec reports its error through a close-on-exec pipe; a
+    // successful one closes the pipe unwritten
+    int fds = 0                                     // pipe2 writes two 32 bit fds
+    let r = syscall(293, &fds, 0x80000)             // pipe2(O_CLOEXEC)
+    if (r < 0) { free((char *)argv); return r }
+    let rd = fds & 0xffffffff
+    let wr = fds >> 32
     char ** envp = __argv + __argc + 1
-    __out_sync()                                    // the child must not repeat buffered output
     int pid = syscall(57)                           // fork
-    if (pid != 0) { free((char *)argv); return pid }
-    if (index_of(path, '/') >= 0) syscall(59, path, argv, envp)
-    else
+    if (pid != 0)
     {
-        char * dirs = null
-        for (let e = envp; *e; e++) if (starts_with(*e, "PATH=")) dirs = *e + 5
-        if (!dirs) dirs = "/usr/local/bin:/usr/bin:/bin"
-        while (*dirs)
-        {
-            int n = 0
-            while (dirs[n] && dirs[n] != ':') n++
-            char full[4096]
-            if (n + len(path) + 2 < 4096)
-            {
-                memcpy(full, dirs, n)
-                full[n] = '/'
-                memcpy(full + n + 1, path, len(path) + 1)
-                syscall(59, full, argv, envp)       // execve: only returns on failure
-            }
-            dirs += n
-            if (*dirs == ':') dirs++
-        }
+        close(wr)
+        int err = 0
+        int n = -4
+        while (n == -4) n = syscall(0, rd, &err, 8) // EINTR
+        close(rd)
+        free((char *)argv)
+        if (pid < 0) return pid
+        if (n != 8) return pid                      // the program runs
+        int status = 0                              // it never started: reap the child
+        while (syscall(61, pid, &status, 0, 0) == -4) {}
+        return err
     }
-    syscall(231, 127)                               // exec failed: like a shell, 127
+    int failed = __exec_search(path, argv, envp)    // only returns on failure
+    syscall(1, wr, &failed, 8)
+    syscall(231, 127)
     return -1
 }
 
+// execve `path`, or for a name without '/' each $PATH entry in turn. only
+// returns on failure, with the error to report: like execvp, an error other
+// than "not there" (a permission error, say) beats "not found"
+int __exec_search(const char * path, char ** argv, char ** envp)
+{
+    if (index_of(path, '/') >= 0) return syscall(59, path, argv, envp)
+    int err = -2                                    // ENOENT
+    char * dirs = null
+    for (let e = envp; *e; e++) if (starts_with(*e, "PATH=")) dirs = *e + 5
+    if (!dirs) dirs = "/usr/local/bin:/usr/bin:/bin"
+    while (*dirs)
+    {
+        int n = 0
+        while (dirs[n] && dirs[n] != ':') n++
+        char full[4096]
+        if (n + len(path) + 2 < 4096)
+        {
+            memcpy(full, dirs, n)
+            full[n] = '/'
+            memcpy(full + n + 1, path, len(path) + 1)
+            let r = syscall(59, full, argv, envp)   // execve: only returns on failure
+            if (r != -2 && r != -20) err = r        // not ENOENT / ENOTDIR
+        }
+        dirs += n
+        if (*dirs == ':') dirs++
+    }
+    return err
+}
+
 // wait for a child: its exit code, 128 + n when signal n ended it, or
-// a negative error (not our child)
+// a negative error (not our child, or already waited for)
 int process_wait(int pid)
 {
+    if (__windows()) return __win_wait(pid)
     int status = 0
     int r = syscall(61, pid, &status, 0, 0)         // wait4
     while (r == -4) r = syscall(61, pid, &status, 0, 0)  // EINTR
@@ -80,8 +218,168 @@ int process_wait(int pid)
     return 128 + (status & 127)
 }
 
-// ask a child to stop (SIGTERM); 0 when the signal was sent
-int process_terminate(int pid) => syscall(62, pid, 15)
+// ask a child to stop (SIGTERM); 0 when the signal was sent. windows has no
+// signals: the child ends at once, and wait reports 143 (128 + SIGTERM) as
+// it would on linux
+int process_terminate(int pid)
+{
+    if (__windows()) return __win_terminate(pid)
+    return syscall(62, pid, 15)
+}
+
+// ---- processes on windows -------------------------------------------------------
+// a child is known by its real pid; the process handle that waiting and
+// terminating need is kept here until the child is waited for.
+
+map_t<int, int> __win_children   // pid -> process handle
+int __win_children_lock
+
+void __win_children_acquire() { if (__threaded) { while (__atomic_xchg(&__win_children_lock, 1) != 0) {} } }
+void __win_children_release() { if (__threaded) __win_children_lock = 0 }
+
+int __win_child_handle(int pid)
+{
+    __win_children_acquire()
+    let h = get(__win_children, pid, 0)
+    __win_children_release()
+    return h
+}
+
+// append one argument to a windows command line so the child's C runtime
+// splits it back exactly (the inverse of __args_init's rules): quoted when
+// it is empty or has a space, tab or quote; backslashes doubled only where
+// a quote follows them
+void __win_quote_arg(__sb_t & b, const char * a)
+{
+    bool plain = a[0] != 0
+    for (let p = a; *p; p++) if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '"') plain = false
+    if (plain) { __sb_add(b, a); return }
+    __sb_char(b, '"')
+    int slashes = 0
+    for (let p = a; *p; p++)
+    {
+        if (*p == '\\') { slashes++; continue }
+        if (*p == '"') slashes = slashes * 2 + 1    // each backslash escaped, then the quote
+        for (let i = 0; i < slashes; i++) __sb_char(b, '\\')
+        slashes = 0
+        __sb_char(b, *p)
+    }
+    for (let i = 0; i < slashes * 2; i++) __sb_char(b, '\\') // they precede the closing quote
+    __sb_char(b, '"')
+}
+
+int __win_spawn(char ** argv)
+{
+    let prog = argv[0]
+    if (index_of(prog, '"') >= 0) return -22        // EINVAL: the program name takes no escapes
+    __sb_t b = {0}
+    let spaced = index_of(prog, ' ') >= 0 || index_of(prog, '\t') >= 0
+    if (spaced) __sb_char(b, '"')
+    __sb_add(b, prog)
+    if (spaced) __sb_char(b, '"')
+    for (let i = 1; argv[i] != null; i++) { __sb_char(b, ' '); __win_quote_arg(b, argv[i]) }
+    let line = __sb_finish(b)
+    let wline = __win_wide(line)                    // CreateProcessW may write into it: our own copy
+    free(line)
+
+    // stdin / stdout / stderr as inheritable copies (ours may not be)
+    let me = __wincall("GetCurrentProcess")
+    int std_h[3]
+    for (let i = 0; i < 3; i++)
+    {
+        std_h[i] = 0
+        let h = __wincall("GetStdHandle", -10 - i)
+        if (h != 0 && h != -1) __wincall("DuplicateHandle", me, h, me, &std_h[i], 0, 1, 2) // inheritable, same access
+    }
+    // STARTUPINFOW (104 bytes): cb, dwFlags = STARTF_USESTDHANDLES at byte 60,
+    // the three handles at 80. PROCESS_INFORMATION: process, thread, pid, tid
+    int si[13] = {0}
+    si[0] = 104
+    si[7] = 0x100 << 32
+    si[10] = std_h[0]
+    si[11] = std_h[1]
+    si[12] = std_h[2]
+    int pi[3] = {0}
+    let ok = __u32(__wincall("CreateProcessW", 0, wline, 0, 0, 1, 0, 0, 0, si, pi)) != 0
+    let err = ok ? 0 : __win_last_error()           // before any other call resets it
+    for (let i = 0; i < 3; i++) if (std_h[i] != 0) __wincall("CloseHandle", std_h[i])
+    free(wline)
+    if (!ok) return err
+    __wincall("CloseHandle", pi[1])                 // its main thread: not needed
+    let pid = pi[2] & 0xffffffff
+    __win_children_acquire()
+    set(__win_children, pid, pi[0])
+    __win_children_release()
+    return pid
+}
+
+int __win_wait(int pid)
+{
+    let h = __win_child_handle(pid)
+    if (h == 0) return -10                          // ECHILD
+    __wincall("WaitForSingleObject", h, 0xffffffff) // INFINITE
+    int code = 0
+    __wincall("GetExitCodeProcess", h, &code)
+    __win_children_acquire()
+    let mine = remove(__win_children, pid)          // a second waiter finds it gone
+    __win_children_release()
+    if (mine) __wincall("CloseHandle", h)
+    return __u32(code)
+}
+
+int __win_terminate(int pid)
+{
+    let h = __win_child_handle(pid)
+    if (h == 0) return -3                           // ESRCH
+    if (__u32(__wincall("TerminateProcess", h, 143)) != 0) return 0
+    let err = __win_last_error()
+    if (__u32(__wincall("WaitForSingleObject", h, 0)) == 0) return 0 // it had ended already (kill succeeds then too)
+    return err
+}
+
+// utf-8 -> a fresh zero terminated utf-16 string (free it); null if s is too long
+char * __win_wide(const char * s)
+{
+    let n = __i32(__wincall("MultiByteToWideChar", 65001, 0, s, -1, 0, 0)) // units, with the 0
+    if (n <= 0) return null
+    let w = alloc(2 * n)
+    __wincall("MultiByteToWideChar", 65001, 0, s, -1, w, n)
+    return w
+}
+
+// `units` utf-16 units (-1: up to the 0) -> a fresh utf-8 string
+char * __win_utf8(const char * w, int units)
+{
+    let n = __i32(__wincall("WideCharToMultiByte", 65001, 0, w, units, 0, 0, 0, 0))
+    if (n < 0) n = 0
+    let s = alloc(n + 1)                            // zeroed: terminated either way
+    if (n > 0) __wincall("WideCharToMultiByte", 65001, 0, w, units, s, n, 0, 0)
+    return s
+}
+
+// ---- files and directories --------------------------------------------------
+
+// the directory for temporary files as a fresh string, without a trailing
+// separator: $TMPDIR (or /tmp) on linux, GetTempPathW on windows
+char * temp_dir()
+{
+    char * dir = null
+    if (__windows())
+    {
+        char w[2048]
+        let n = __u32(__wincall("GetTempPathW", 1024, w))   // units, ending in '\'
+        dir = n > 0 && n < 1024 ? __win_utf8(w, n) : to_str(".")
+    }
+    else
+    {
+        for (let e = __argv + __argc + 1; *e; e++)
+            if (starts_with(*e, "TMPDIR=") && (*e)[7] != 0) dir = to_str(*e + 7)
+        if (!dir) dir = to_str("/tmp")
+    }
+    let n = len(dir)
+    if (n > 1 && (dir[n - 1] == '/' || dir[n - 1] == '\\')) dir[n - 1] = 0
+    return dir
+}
 
 // ---- raw io -----------------------------------------------------------------
 
@@ -89,12 +387,35 @@ int process_terminate(int pid) => syscall(62, pid, 15)
 int write(int fd, const char * buf, int n)
 {
     if (__out_len > 0 && (fd == 1 || fd == 2)) __out_sync()
+    int r = 0
+    if (__windows() && __win_socket_hook != null && __win_socket_hook(1, fd, (char *)buf, n, &r)) return r
     return syscall(1, fd, buf, n)
 }
-int read(int fd, char * buf, int n)  => syscall(0, fd, buf, n)
-int open(const char * path, int flags, int mode) => syscall(2, path, flags, mode)
-int open(const char * path) => syscall(2, path, 0, 0)  // O_RDONLY
-int close(int fd) => syscall(3, fd)
+int read(int fd, char * buf, int n)
+{
+    int r = 0
+    if (__windows() && __win_socket_hook != null && __win_socket_hook(0, fd, buf, n, &r)) return r
+    return syscall(0, fd, buf, n)
+}
+int open(const char * path, int flags, int mode)
+{
+    if (__windows()) return __win_open(path, flags)  // no unix permissions: mode is unused
+    return syscall(2, path, flags, mode)
+}
+int open(const char * path) => open(path, 0, 0)  // O_RDONLY
+int close(int fd)
+{
+    int r = 0
+    if (__windows() && __win_socket_hook != null && __win_socket_hook(2, fd, null, 0, &r)) return r
+    return syscall(3, fd)
+}
+
+// windows sockets are not file handles: reading, writing and closing one
+// take ws2_32's recv / send / closesocket. lib/net.cp installs this hook
+// with its first socket (a program without sockets never loads ws2_32):
+// hook(op, fd, buf, n, &result) handles fd and returns true when fd is one
+// of its sockets. op: 0 read, 1 write, 2 close. (null on linux.)
+fn(int, int, char *, int, int *) -> bool __win_socket_hook
 
 // fopen style: open("log.txt", "a"). modes "r" "w" "a" "r+" "w+" "a+"; files
 // are created rw-r--r--. returns the fd, or a negative error (-2: not found).
@@ -108,7 +429,7 @@ int open(const char * path, const char * mode)
     else if (str_eq(mode, "w+")) flags = 578
     else if (str_eq(mode, "a+")) flags = 1090
     if (flags < 0) return -22                    // EINVAL: unknown mode
-    return syscall(2, path, flags, 420)          // 0644
+    return open(path, flags, 420)                // 0644
 }
 
 // handy open() flag values (o_creat | o_wronly | o_trunc = 577)
@@ -116,8 +437,38 @@ define O_RDONLY 0
 define O_WRONLY 1
 define O_RDWR   2
 define O_CREAT  64
+define O_EXCL   128
 define O_TRUNC  512
 define O_APPEND 1024
+
+// open() on windows: the linux flags as CreateFileW's access and disposition.
+// the path is utf-8; files are shared for read, write and delete, as on linux.
+int __win_open(const char * path, int flags)
+{
+    let acc = flags & 3
+    int access = 0
+    if (acc != O_WRONLY) access = 0x80000000                // GENERIC_READ
+    if (acc != O_RDONLY)
+    {
+        if ((flags & O_APPEND) != 0) access |= 0x120114     // GENERIC_WRITE without FILE_WRITE_DATA:
+        else access |= 0x40000000                           //   every write goes to the end
+    }
+    int disposition = 3                                     // OPEN_EXISTING
+    if ((flags & O_CREAT) != 0)
+    {
+        if ((flags & O_EXCL) != 0)       disposition = 1    // CREATE_NEW
+        else if ((flags & O_TRUNC) != 0) disposition = 2    // CREATE_ALWAYS
+        else                             disposition = 4    // OPEN_ALWAYS
+    }
+    else if ((flags & O_TRUNC) != 0) disposition = 5        // TRUNCATE_EXISTING
+
+    let wpath = __win_wide(path)
+    if (wpath == null) return -22
+    let h = __wincall("CreateFileW", wpath, access, 7, 0, disposition, 0x80, 0) // share all, normal file
+    free(wpath)
+    if (h == -1) return __win_last_error()                  // INVALID_HANDLE_VALUE
+    return h
+}
 
 // ---- memory -------------------------------------------------------------------
 // alloc(n) hands out zeroed memory and free(p) takes it back (calloc / free).
@@ -141,8 +492,16 @@ bool   __threaded
 
 char * alloc_pages(int n)
 {
+    if (__windows()) return (char *)__wincall("VirtualAlloc", 0, n, 0x3000, 4) // MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE
     // mmap(0, n, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
     return (char *) syscall(9, 0, n, 3, 0x22, -1, 0)
+}
+
+// give back a whole alloc_pages block (p is what it returned, n its size)
+void free_pages(char * p, int n)
+{
+    if (__windows()) __wincall("VirtualFree", p, 0, 0x8000)  // MEM_RELEASE: the whole reservation
+    else syscall(11, p, n)                                    // munmap
 }
 
 void __heap_acquire() { if (__threaded) { while (__atomic_xchg(&__heap_lock, 1) != 0) {} } }
@@ -261,7 +620,7 @@ void free(char * p)
                 }
             __heap_release()
         }
-        syscall(11, h[1], h[2])     // munmap
+        free_pages((char *)h[1], h[2])
         return
     }
     if (c >= 16 || (p - span - 16) % __class_size[c] != 0) __panic("free: not a block from alloc")
@@ -1532,6 +1891,29 @@ struct dynlib_t
     char * strtab
 }
 
+// windows has a real loader: LoadLibrary does what the ELF code below does
+// by hand (dependencies included), and lib.base is the module's handle,
+// which is its load address. a relative path means relative to the current
+// directory, as on linux: LoadLibrary would try it against its own search
+// order instead (the program's directory first), so make it absolute first.
+// that also gives it the backslashes LoadLibrary requires.
+dynlib_t __win_load_lib(const char * path)
+{
+    dynlib_t lib = {0}
+    let wpath = __win_wide(path)
+    if (wpath == null) return lib
+    let n = __u32(__wincall("GetFullPathNameW", wpath, 0, 0, 0))   // units, with the 0
+    if (n > 0)
+    {
+        let full = alloc(2 * n)
+        if (__u32(__wincall("GetFullPathNameW", wpath, n, full, 0)) < n)
+            lib.base = (char *)__wincall("LoadLibraryExW", full, 0, 8)  // LOAD_WITH_ALTERED_SEARCH_PATH:
+        free(full)                                                    //   its dlls are found next to it
+    }
+    free(wpath)
+    return lib
+}
+
 // little endian read of n bytes
 uint __ru(char * p, int n)
 {
@@ -1547,6 +1929,7 @@ uint __ru(char * p, int n)
 
 dynlib_t load_dynamic_lib(const char * path)
 {
+    if (__windows()) return __win_load_lib(path)
     dynlib_t lib = {0}
     let file = read_file(path)
     if (file == null) return lib
@@ -1620,7 +2003,8 @@ dynlib_t load_dynamic_lib(const char * path)
 // ---- crash handling ---------------------------------------------------------
 // the compiler embeds a table of every function's [start, end) address and
 // name, and emits a signal trampoline. this ordinary .cp code turns a crash
-// into a symbolized stack trace. (linux; on windows __crash_entry() is 0.)
+// into a symbolized stack trace. linux reaches it through a signal handler,
+// windows through a vectored exception handler; both end in __crash_report.
 
 void __panic(const char * msg)   // also used by --safe bounds / null checks
 {
@@ -1650,13 +2034,9 @@ void __print_frames(int addr, bool first)
     }
 }
 
+// linux: the signal handler (the compiler's trampoline calls it)
 void __on_crash(int sig, char * uc)
 {
-    // whoever held these is never coming back: printing must not wait on them
-    __out_lock = 0
-    __heap_lock = 0
-    __out_flush()                   // what the program printed comes first
-
     // ucontext_t offsets on linux x86-64: gregs start at 40; RBP=10, RSP=15,
     // RIP=16, CR2 (the faulting address) = 22
     let rip   = *(int *)(uc + 168)
@@ -1670,6 +2050,61 @@ void __on_crash(int sig, char * uc)
         what = "stack overflow (runaway recursion?)"
     if (sig == 8)  what = "arithmetic fault (division by zero?)"
     if (sig == 7)  what = "bus error"
+    __crash_report(what, rip, rbp, sig)
+}
+
+// windows: the vectored exception handler (the compiler's trampoline calls
+// it). info is EXCEPTION_POINTERS: { EXCEPTION_RECORD *, CONTEXT * }. it
+// sees every exception in the process, most of them not crashes (a dll
+// raising and catching its own, debugger notifications): only a fatal one
+// in our code is reported; for anything else it returns 0
+// (EXCEPTION_CONTINUE_SEARCH) and windows looks on.
+int __on_win_exception(char * info)
+{
+    let rec  = *(char **)info
+    let ctx  = *(char **)(info + 8)
+    let code = __u32(*(int *)rec)            // ExceptionCode
+    let rsp  = *(int *)(ctx + 0x98)          // CONTEXT (x64): Rsp, Rbp, Rip
+    let rbp  = *(int *)(ctx + 0xA0)
+    let rip  = *(int *)(ctx + 0xF8)
+
+    let what = "fatal exception"
+    int sig = 0                              // the linux signal it amounts to
+    if (code == 0xC0000005)                  // ACCESS_VIOLATION: ExceptionInformation[1] is the address
+    {
+        sig = 11
+        let fault = *(int *)(rec + 40)
+        what = "segmentation fault (invalid memory access)"
+        if (fault > rsp - 65536 && fault < rsp + 65536) what = "stack overflow (runaway recursion?)"
+    }
+    if (code == 0xC00000FD) { sig = 11; what = "stack overflow (runaway recursion?)" }   // STACK_OVERFLOW
+    if (code == 0xC0000094 || code == 0xC0000095)                                        // INT_DIVIDE_BY_ZERO,
+        { sig = 8; what = "arithmetic fault (division by zero?)" }                       //   INT_OVERFLOW
+    if (code == 0xC0000006) { sig = 7; what = "bus error" }  // IN_PAGE_ERROR: a mapped page couldn't be read
+    if (sig == 0 || !__in_our_code(rip)) return 0
+    __crash_report(what, rip, rbp, sig)
+    return 0
+}
+
+// is addr inside one of our functions?
+bool __in_our_code(int addr)
+{
+    let t = __func_table()
+    if (t == null) return false
+    for (let e = t; *(int *)e != 0; e = e + 24)
+        if (addr >= *(int *)e && addr < *(int *)(e + 8)) return true
+    return false
+}
+
+// what the program printed, a headline, then a frame per line: the faulting
+// instruction, then each return address up the rbp chain. never returns:
+// exits with 128 + sig, the way a shell reports a signal
+void __crash_report(const char * what, int rip, int rbp, int sig)
+{
+    // whoever held these is never coming back: printing must not wait on them
+    __out_lock = 0
+    __heap_lock = 0
+    __out_flush()                   // what the program printed comes first
     eprint(f"\n== {what} ==")
 
     __print_frames(rip, true)
@@ -1686,8 +2121,28 @@ void __on_crash(int sig, char * uc)
     exit(128 + sig)
 }
 
+// windows runs an exception handler on the faulting thread's own stack. keep
+// 64 KiB of it for that (linux's alternate signal stack is the same size), so
+// a stack overflow still gets its trace. per thread: thread.cp calls it too.
+void __win_stack_guarantee()
+{
+    int size = 65536
+    __wincall("SetThreadStackGuarantee", &size)
+}
+
 void __runtime_init()   // called by the runtime before main
 {
+    if (__windows())
+    {
+        // stdout: buffered unless it is a console (FILE_TYPE_CHAR)
+        let out = __wincall("GetStdHandle", -11)
+        __out_buffered = __u32(__wincall("GetFileType", out)) != 2
+        let handler = __crash_entry()
+        if (handler == 0) return
+        __win_stack_guarantee()
+        __wincall("AddVectoredExceptionHandler", 1, handler)    // first in line
+        return
+    }
     let entry = __crash_entry()
     if (entry == 0) return   // this target has no signal handling (and no buffering)
 
@@ -1720,6 +2175,7 @@ void __runtime_fini() { __out_sync() }   // called by the runtime after main ret
 char * load_dynamic_func(dynlib_t & lib, const char * name)
 {
     if (lib.base == null) return null
+    if (__windows()) return (char *)__wincall("GetProcAddress", lib.base, name)
     let count = (int)(lib.strtab - lib.symtab) / 24  // .dynsym precedes .dynstr
     for (let i = 0; i < count; i++)
     {

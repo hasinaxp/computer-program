@@ -8,3 +8,7 @@ a.out
 a.exe
 *.so
 *.exe
+*.dll
+# the windows linker's import library for examples/plugin.dll
+examples/plugin.lib
+examples/plugin.exp

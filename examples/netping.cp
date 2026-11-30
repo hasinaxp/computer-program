@@ -1,5 +1,5 @@
 // tcp networking + threads: a server and client talking in one process.
-// (linux target: lib/net.cp speaks to the kernel directly.)
+// (lib/net.cp: raw syscalls on linux, winsock on windows.)
 
 import "net"
 import "thread"

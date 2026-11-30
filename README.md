@@ -26,7 +26,7 @@ sh bench/run.sh          # cpc vs gcc -O0/-O1/-O2: time and peak memory
 ```
 
 Any C++14 compiler works (`CXX=clang++ sh compile.sh`). On Windows, build
-`main.cpp` with MinGW g++ or clang; the compiler runs anywhere, and `--target`
+`main.cpp` with MinGW g++ or clang (`compile.bat` does it with clang++); the compiler runs anywhere, and `--target`
 picks what it produces:
 
 ```sh
@@ -512,7 +512,7 @@ print(f"took {t.elapsed_ms():.2} ms")    // monotonic nanosecond timers
 UTC only (no timezone database). Works on both targets - the windows syscall
 shim translates the realtime clock to GetSystemTimeAsFileTime.
 
-### Networking (lib/net.cp, linux)
+### Networking (lib/net.cp)
 
 ```c
 import "net"
@@ -526,8 +526,9 @@ close(client)
 let c = net.tcp_connect("127.0.0.1", 8080)   // dotted quad ipv4
 ```
 
-Raw sockets over syscalls - `examples/netping.cp` runs a server thread and a
-client in one process.
+Raw sockets over syscalls on Linux, winsock on Windows (where sockets go
+through `read` / `write` / `close` just the same) - `examples/netping.cp`
+runs a server thread and a client in one process.
 
 ### Threads (lib/thread.cp, linux)
 
@@ -555,7 +556,7 @@ Real kernel threads: `spawn` is built on the compiler's `__clone` builtin
 (clone(2) with a fresh stack), `join` and `mutex_t` on futex(2), and the atomic
 `__atomic_xchg` builtin. Read lib/thread.cp — it is 60 lines.
 
-### Dynamic library loading (linux)
+### Dynamic library loading
 
 ```c
 let lib = load_dynamic_lib("plugin.so")           // std maps + relocates the ELF
@@ -563,9 +564,12 @@ let add = load_dynamic_func(lib, "add")           // finds it in .dynsym
 print(f"{__ccall(add, 20, 22)}")                  // 42 - calls with the C ABI
 ```
 
-The loader lives in lib/std.cp (plain .cp code!); `__ccall` is the compiler
-builtin that bridges into the System V ABI. Works with self-contained shared
-objects (`cc -shared -fPIC -nostdlib plugin.c`).
+On Linux the loader lives in lib/std.cp (plain .cp code!) and works with
+self-contained shared objects (`cc -shared -fPIC -nostdlib plugin.c`). On
+Windows the same functions use `LoadLibraryExW` / `GetProcAddress`, so any
+DLL works (`clang -shared -nostdlib -Wl,-noentry -o plugin.dll plugin.c`).
+`__ccall` is the compiler builtin that bridges into the platform's C ABI
+(System V, or Microsoft x64).
 
 ### Crash stack traces
 
@@ -600,6 +604,7 @@ panic: index out of range at examples/safe.cp:13
 ```
 main.cpp                 driver: args -> preprocess -> lex -> ast -> ir -> binary
 compile.sh               builds ./cpc
+compile.bat              builds cpc.exe on Windows (clang++, or %CXX%)
 src/
     utils.hpp            arena allocator, list_t, string builder, diagnostics
     dtypes.hpp           token_t, type_t, ast_node_t, ir_t - the shared vocabulary
@@ -664,9 +669,10 @@ Executables are freestanding:
 through the `syscall` builtin, and the ELF/PE files are written field by field.
 
 On Windows there are no stable syscalls, so `IR_SYSCALL` compiles to a call into
-a generated shim that translates the Linux numbers std.cp uses into kernel32
-calls (WriteFile, CreateFileA, VirtualAlloc, Sleep, ...). print, files, alloc,
-time, and f-strings work identically on both targets.
+a generated shim that translates the Linux numbers std.cp uses for its hot
+paths into kernel32 calls (WriteFile, ReadFile, Sleep, ...). Everything else
+is `.cp` code in std that calls Win32 directly with `__wincall` (Microsoft x64
+ABI) under `if (__windows())`: argv, open, processes, threads.
 
 ## Design notes & limits (honest section)
 
@@ -689,10 +695,9 @@ time, and f-strings work identically on both targets.
   `_on_destroy` are not destroyed with the container.
 - Directly called functions take up to 6 arguments in registers; calls through
   function values (and `-O0` builds) push them. There is no auto-vectorization.
-- Threads, sockets, crash traces and the dynamic loader are Linux-only; on
-  Windows `spawn` reports failure and `argc()`/`arg()` are unavailable
-  (time, files, print and everything else work there).
-- The dynamic loader handles self-contained `-nostdlib` shared objects
+- Everything in std and lib/ (threads, processes, sockets, crash traces,
+  dynamic libraries, argv, files, print, time) works on both targets.
+- The Linux dynamic loader handles self-contained `-nostdlib` shared objects
   (R_X86_64_RELATIVE relocations); it is a teaching loader, not a full ld.so.
 - Error messages carry file:line:col plus the offending source line and caret.
 ```

@@ -300,14 +300,20 @@ enum ir_op_t
                      //   child calls fn(arg) then exits. see compile_linux.hpp.
     IR_XCHG,         // atomic: pop value, pop addr, xchg [addr] <-> value,
                      //   push the old value. backs mutexes in lib/thread.cp.
-    IR_CALL_ABI,     // a = arg count (0..6). pop args, pop fn address, call fn
-                     //   using the System V ABI (args in rdi, rsi, rdx, rcx,
-                     //   r8, r9; 16-byte aligned stack). this is the bridge
-                     //   into dynamically loaded C libraries.
+    IR_CALL_ABI,     // a = arg count. pop args, pop fn address, call fn using
+                     //   the platform C ABI: on linux System V (args in rdi,
+                     //   rsi, rdx, rcx, r8, r9; at most 6), on windows the
+                     //   Microsoft x64 ABI (rcx, rdx, r8, r9, then the stack;
+                     //   32 bytes of shadow space). the bridge into C code.
     IR_PUSH_RT,      // push a runtime anchor address (0 when unavailable):
                      //   a = 0  the embedded function table (for stack traces)
                      //   a = 1  the crash signal trampoline
                      //   a = 2  the sigreturn trampoline
+                     //   a = 3  a closure's record (r11 on entry)
+                     //   a = 4  windows: the address of the imported function
+                     //          ir->win_imports[b] (read from its IAT slot)
+                     //   a = 5  windows: the thread entry trampoline (CreateThread's
+                     //          start routine, see compile_windows.hpp)
 
     // markers around an inlined function body (a = its function index), so
     // crash traces can still name it. no code, no stack effect.
@@ -367,4 +373,8 @@ struct ir_t
     int                runtime_init_index; // std's __runtime_init (-1 if absent)
     int                runtime_fini_index; // std's __runtime_fini (-1 if absent): runs after main
     int                crash_index;        // std's __on_crash     (-1 if absent)
+    int                win_exception_index; // std's __on_win_exception (-1 if absent): windows' crash handler
+    int                args_init_index;    // std's __args_init (-1 if absent): fills __argc /
+                                           //   __argv on targets whose loader doesn't (windows)
+    list_t<const char*> win_imports;       // __wincall targets, "dll!Name" (dll lower case)
 };

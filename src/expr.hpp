@@ -186,6 +186,29 @@ static void gen_word_args(genfn_t & g, list_t<ast_node_t*> & args, int from, con
     }
 }
 
+#define WIN_MAX_CALL_ARGS 12 // enough for every win32 call std makes (CreateProcessW: 10)
+
+// "CreateFileW" -> "kernel32.dll!CreateFileW", "WS2_32!send" -> "ws2_32.dll!send";
+// the index of that import in ir->win_imports (added once)
+static int win_import_index(ir_t * ir, const char * spec)
+{
+    const char * bang = strchr(spec, '!');
+    const char * full = 0;
+    if (!bang) full = str_format("kernel32.dll!%s", spec);
+    else
+    {
+        char * dll = (char *)str_dup(spec, (int)(bang - spec));
+        for (char * c = dll; *c; c++) *c = (char)tolower((unsigned char)*c);
+        size_t n = strlen(dll);
+        bool ext = n > 4 && str_eq(dll + n - 4, ".dll");
+        full = str_format(ext ? "%s%s" : "%s.dll%s", dll, bang);
+    }
+    for (int i = 0; i < ir->win_imports.count; i++)
+        if (str_eq(ir->win_imports[i], full)) return i;
+    push(ir->win_imports, full);
+    return ir->win_imports.count - 1;
+}
+
 static type_t * gen_variant(genfn_t & g, int vi, list_t<ast_node_t*> & args, ast_node_t * node);
 static int find_variant(genfn_t & g, const char * name);
 
@@ -249,22 +272,53 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
         emit(g, str_eq(name, "__memcpy") ? IR_MEMCOPY : IR_MEMFILL);
         return type_prim(TYPE_VOID);
     }
-    // runtime anchors used by std's crash tracer (0 when the target lacks them)
-    if (str_eq(name, "__func_table") || str_eq(name, "__crash_entry") || str_eq(name, "__sigreturn_entry"))
+    // runtime anchors used by std's crash tracer and windows threads (0 when
+    // the target lacks them)
+    if (str_eq(name, "__func_table") || str_eq(name, "__crash_entry") || str_eq(name, "__sigreturn_entry")
+        || str_eq(name, "__thread_entry"))
     {
         if (args.count != 0) error_at(pos, "%s takes no arguments", name);
-        int which = str_eq(name, "__func_table") ? 0 : str_eq(name, "__crash_entry") ? 1 : 2;
+        int which = str_eq(name, "__func_table") ? 0 : str_eq(name, "__crash_entry") ? 1
+                  : str_eq(name, "__sigreturn_entry") ? 2 : 5;
         emit(g, IR_PUSH_RT, which);
         return which == 0 ? type_ptr(type_prim(TYPE_CHAR)) : type_prim(TYPE_INT);
     }
-    if (str_eq(name, "__ccall")) // call into C code (system v abi): __ccall(fn, a, b, ...)
+    if (str_eq(name, "__ccall")) // call into C code (the platform C abi): __ccall(fn, a, b, ...)
     {
-        if (args.count < 1 || args.count > 7)
-            error_at(pos, "__ccall takes a function address plus up to 6 arguments");
+        int max_args = g_target_windows ? WIN_MAX_CALL_ARGS : 6;
+        if (args.count < 1 || args.count > max_args + 1)
+            error_at(pos, "__ccall takes a function address plus up to %d arguments", max_args);
         gen_word_args(g, args, 1, name);
         if (gen_expr(g, args[0])->kind == TYPE_FUNC) emit(g, IR_LOAD, 8); // function address on top
         emit(g, IR_CALL_ABI, args.count - 1);
         return type_prim(TYPE_INT);
+    }
+    // __wincall("Name", args...): call a win32 function through the import
+    // table. "dll!Name" imports from that dll, a bare name from kernel32.
+    // std guards these with __windows(); on other targets the call is still
+    // type checked but compiles to 0.
+    if (str_eq(name, "__wincall"))
+    {
+        if (args.count < 1 || args[0]->kind != AST_STR_LIT)
+            error_at(pos, "__wincall needs the function's name as a string literal: __wincall(\"Name\", args...)");
+        if (args.count > WIN_MAX_CALL_ARGS + 1)
+            error_at(pos, "__wincall takes at most %d arguments", WIN_MAX_CALL_ARGS);
+        gen_word_args(g, args, 1, name);
+        if (!g_target_windows)
+        {
+            for (int i = 1; i < args.count; i++) emit(g, IR_POP);
+            emit(g, IR_PUSH_INT, 0);
+            return type_prim(TYPE_INT);
+        }
+        emit(g, IR_PUSH_RT, 4, win_import_index(g.sema->ir, args[0]->str_val));
+        emit(g, IR_CALL_ABI, args.count - 1);
+        return type_prim(TYPE_INT);
+    }
+    if (str_eq(name, "__windows")) // the target, as a constant: std picks its os code with it
+    {
+        if (args.count != 0) error_at(pos, "__windows takes no arguments");
+        emit(g, IR_PUSH_INT, g_target_windows ? 1 : 0);
+        return type_prim(TYPE_BOOL);
     }
 
     // __sb_hole(b, v): append v to a string builder exactly as an f-string

@@ -1007,6 +1007,8 @@ static ir_t * generate_ir(ast_node_t * program)
     sema.ir->runtime_init_index = -1;
     sema.ir->runtime_fini_index = -1;
     sema.ir->crash_index = -1;
+    sema.ir->args_init_index = -1;
+    sema.ir->win_exception_index = -1;
 
     // ---- pass 1: hoist every declaration ----
     for (int i = 0; i < program->children.count; i++)
@@ -1185,8 +1187,12 @@ static ir_t * generate_ir(ast_node_t * program)
             sema.ir->runtime_init_index = get_instance(sema, fn, no_bindings, fn->pos)->index;
         if (str_eq(fn->name, "__runtime_fini"))
             sema.ir->runtime_fini_index = get_instance(sema, fn, no_bindings, fn->pos)->index;
-        if (str_eq(fn->name, "__on_crash"))
+        if (str_eq(fn->name, "__on_crash") && !g_target_windows) // windows: __on_win_exception
             sema.ir->crash_index = get_instance(sema, fn, no_bindings, fn->pos)->index;
+        if (str_eq(fn->name, "__args_init") && g_target_windows) // linux: _start reads them off the stack
+            sema.ir->args_init_index = get_instance(sema, fn, no_bindings, fn->pos)->index;
+        if (str_eq(fn->name, "__on_win_exception") && g_target_windows)
+            sema.ir->win_exception_index = get_instance(sema, fn, no_bindings, fn->pos)->index;
     }
 
     // every function of the program itself is compiled (and so checked) even

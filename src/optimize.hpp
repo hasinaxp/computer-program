@@ -1329,7 +1329,8 @@ static void optimize_program(ir_t * ir)
         {
             bool folded = fold_constants(fn);
             bool forwarded = forward_function(ir, fn);
-            bool known = propagate_constants(ir, fn) | evaluate_calls(ir, fn);
+            bool known = propagate_constants(ir, fn);
+            if (evaluate_calls(ir, fn)) known = true; // both passes must run
             if (folded || known) cleanup_function(ir, fn);
             if (!folded && !forwarded && !known) break;
         }

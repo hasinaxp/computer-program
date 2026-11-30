@@ -1,4 +1,4 @@
-// real kernel threads with a mutex, from lib/thread.cp (linux target).
+// real kernel threads with a mutex, from lib/thread.cp.
 
 import "thread"
 

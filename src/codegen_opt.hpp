@@ -645,8 +645,10 @@ static frame_plan_t plan_frame(opt_t & o)
     for (int x = XMM_SAVED_FIRST; x < 16; x++)
         if (reg_used[XREG(x)]) o.xsaved[o.nxsaved++] = x;
 
-    bool calls_c = false; // C code may clobber every xmm register
-    for (int i = 0; i < n; i++) if (fn->code[i].op == IR_CALL_ABI) calls_c = true;
+    // system v C code may clobber every xmm register; the microsoft abi
+    // preserves xmm6..15, which covers the xmm8..15 our float locals live in
+    bool calls_c = false;
+    for (int i = 0; i < n; i++) if (fn->code[i].op == IR_CALL_ABI && !o.cg->windows) calls_c = true;
 
     // below the pushed registers: preserved xmm registers, the __ccall save
     // area, then every slot that still needs memory
@@ -1447,9 +1449,10 @@ static void plan_calls(codegen_t & cg)
     ir_t * ir = cg.ir;
     cg.regcall = allocate<bool>(g_arena, ir->funcs.count + 1);
     for (int f = 0; f < ir->funcs.count; f++) cg.regcall[f] = ir->funcs[f]->arg_words <= 6;
-    int entry[5] = { ir->main_index, ir->init_index, ir->runtime_init_index, ir->crash_index,
-                     ir->runtime_fini_index };
-    for (int k = 0; k < 5; k++) if (entry[k] >= 0) cg.regcall[entry[k]] = false;
+    // called by the runtime's own code (_start, trampolines), which pushes the arguments
+    int entry[] = { ir->main_index, ir->init_index, ir->runtime_init_index, ir->crash_index,
+                    ir->runtime_fini_index, ir->args_init_index, ir->win_exception_index };
+    for (size_t k = 0; k < sizeof(entry) / sizeof(entry[0]); k++) if (entry[k] >= 0) cg.regcall[entry[k]] = false;
     for (int f = 0; f < ir->funcs.count; f++)
     {
         ir_func_t * fn = ir->funcs[f];
@@ -1891,7 +1894,7 @@ static void gen_func_code_opt(codegen_t & cg, int index)
     x_push(cg, RBP);
     o_mov_rr(cg, RBP, RSP);
     for (int i = 0; i < o.nsaved; i++) x_push(cg, o.saved[i]);
-    if (o.frame) o_alu_ri(cg, EXT_SUB, RSP, o.frame);
+    x_alloc_frame(cg, o.frame);
     for (int i = 0; i < o.nxsaved; i++)
         o_sse_rm(cg, PFX_F2, OP2_MOVSD_STORE, o.xsaved[i], M(RBP, o.xsave_off[i]));
     for (int w = 0; w < plan.nparams; w++)

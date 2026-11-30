@@ -88,8 +88,7 @@ int main()
     child = process_spawn("sleep", "5")
     print(process_terminate(child), process_wait(child))   // 0 143
     print(process_wait(child) < 0)            // true: already reaped
-    child = process_spawn("/no/such/program")
-    print(process_wait(child))                // 127
+    print(process_spawn("/no/such/program"))  // -2: ENOENT, it never started
     process_exit(0)
     print("not reached")
     return 1

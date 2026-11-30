@@ -30,4 +30,4 @@ hello from echo
 0
 0 143
 true
-127
+-2

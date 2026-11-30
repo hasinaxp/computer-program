@@ -1,0 +1,5 @@
+# test outputs are diffed byte-for-byte against program output (LF), and sh
+# scripts break with CRLF; keep both LF even with core.autocrlf=true
+tests/expected/*.txt text eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf

@@ -1378,14 +1378,15 @@ These are available in every program without an import. Most are plain
 | `flush()` | push buffered stdout out now (also automatic at exit, before stderr, on a crash) |
 | `open(path, mode)` | fopen style: `"r" "w" "a" "r+" "w+" "a+"`, new files `rw-r--r--`. Returns an fd, or a negative errno (-2 not found, -22 bad mode). `open(path)` / `open(path, flags, perm)` stay |
 | `close(fd)` | close an fd |
+| `temp_dir()` | the directory for temporary files, a fresh string without a trailing separator: `$TMPDIR` or `/tmp` on Linux, the user's temp folder on Windows |
 | `sizeof(T)` | size in bytes (compile time) |
 | `allocate(n)` | `n` zeroed bytes from the heap (same as `alloc`); give them back with `free` |
 | `free(p)` | release `allocate` / `alloc` / f-string memory |
 | `now()` | `uint` nanoseconds since the unix epoch |
 | `min(a, b, ...)` / `max(a, b, ...)` | any count of numbers, mixing `int` / `uint` / `float` / `char`; the result has their common type. **Only primitives**: other types declare their own `min` / `max` overloads, which are then used |
-| `process_spawn(prog, args...)` | run a child: string arguments, `$PATH` searched when `prog` has no `/`, environment and open fds inherited. Returns the pid |
+| `process_spawn(prog, args...)` | run a child: string arguments, `$PATH` searched when `prog` has no `/`, environment and stdin / stdout / stderr inherited (Linux: every open fd). Returns the pid, or a negative errno when the program can't be started (-2: not found) |
 | `process_wait(pid)` | wait for a child: its exit code, `128 + n` if signal `n` ended it, negative if not a child |
-| `process_terminate(pid)` | send SIGTERM; 0 when sent |
+| `process_terminate(pid)` | send SIGTERM; 0 when sent. Windows has no signals: the child ends at once, and `process_wait` reports 143 as on Linux |
 | `process_id()` | this process's pid |
 | `process_exit(code)` | flush output and exit (all threads) |
 | `read_line()` | the next line of stdin without its `\n` / `\r\n`, a fresh string; `null` at the end of input |
@@ -1421,10 +1422,11 @@ process_terminate(pid)
 print(process_wait(pid))                 // 143: 128 + SIGTERM
 ```
 
-The process functions use Linux syscalls (fork / execve / wait4 / kill) and
-don't work on the Windows target yet. `process_spawn` flushes buffered output
-before forking, so the child never repeats it. A program that fails to exec
-exits with 127, like a shell.
+On Linux the process functions use fork / execve / wait4 / kill, on Windows
+CreateProcessW / WaitForSingleObject / TerminateProcess, with the arguments
+quoted so the child's C runtime splits them back exactly. `process_spawn`
+flushes buffered output first, so the child never repeats it and its output
+comes after ours.
 
 ### 8.8 Builtins (handled by the compiler, not std)
 
@@ -1433,9 +1435,11 @@ exits with 127, like a shell.
 | `min(...)`, `max(...)` on numbers | see 8.7 |
 | `__sb_hole(builder, v)` | append `v` to a string builder exactly as the f-string hole `{v}` does (backs `print(a, b, ...)`) |
 | `syscall(n, a1..a6)` | raw Linux syscall; returns `int` (negative errno on failure). Arguments must be integers or pointers. On Windows, it goes through the shim (11.6). |
-| `__clone(flags, stack_top, ctid, fn, arg)` | create a kernel thread; returns the child tid, or -1 on Windows. The child runs `fn(arg)` and then `exit` (thread only). |
+| `__clone(flags, stack_top, ctid, fn, arg)` | create a kernel thread; returns the child tid, or -1 on Windows (where `spawn` uses `CreateThread`). The child runs `fn(arg)` and then `exit` (thread only). |
+| `__windows()` | `true` when compiling for Windows: a constant, so the other branch costs nothing |
+| `__wincall("Name", args...)` | call a Win32 function (Microsoft x64 ABI, up to 12 arguments); `"dll!Name"` for a dll other than kernel32. Returns `rax` as an `int`. On Linux it compiles to 0 |
 | `__atomic_xchg(ptr, v)` | atomically sets `*ptr = v` (64-bit) and returns the old value. |
-| `__ccall(fn, a1..a6)` | call C code with the System V ABI; integer and pointer arguments only; returns `int` (rax). |
+| `__ccall(fn, a1..a6)` | call C code with the platform's C ABI (System V; on Windows Microsoft x64, up to 12 arguments); integer and pointer arguments only; returns `int` (all of rax: give the C function 64-bit results). |
 | `__sqrt(x)` | square root (`sqrtsd`): correctly rounded, NaN below zero. An integer argument converts to float. |
 | `__memcpy(dst, src, n)` | copy `n` bytes front to back (`rep movsb`); `void`. `n` must not be negative. |
 | `__memset(dst, byte, n)` | set `n` bytes to the low byte of `byte` (`rep stosb`); `void`. |
@@ -1557,8 +1561,8 @@ int n = {5}                                     // a scalar in braces
   a 64 KiB-aligned base. `free` keeps up to 8 freed mappings (each up to 16
   MiB) in a cache that the next big `alloc` of a similar size reuses,
   re-zeroing only the part that was used. A loop that allocates and frees a
-  big array costs no system calls. Mappings past the cache are unmapped. (On Windows the unmap is a
-  no-op: the shim has no `munmap`.)
+  big array costs no system calls. Mappings past the cache are unmapped
+  (`free_pages`: `munmap`, on Windows `VirtualFree`).
 - **Threads:** the heap is thread-safe. `spawn` sets std's `__threaded`, and
   from then on `alloc` and `free` take a spin lock. Single-threaded programs
   never touch the lock.
@@ -1580,7 +1584,7 @@ int n = {5}                                     // a scalar in braces
   `exit()`, when `main` returns, and by the crash handler. Only a kill from
   outside (`SIGKILL`, an unhandled signal) or a raw `syscall(60, ...)` can
   lose buffered output. With threads, the buffer is guarded by a spin lock
-  like the heap. (Windows: always unbuffered.)
+  like the heap. (Windows: a console counts as the terminal.)
 - A line built by `print` / `eprint` allocates nothing unless it exceeds 80
   bytes.
 
@@ -1911,11 +1915,12 @@ but these rules hold at every boundary.
   - The optimized build keeps register locals in the preserved registers.
     `-O0` code never touches them, so it preserves them trivially.
   - C code (System V) preserves `rbx`, `r12`–`r15` but no xmm register, so
-    a function containing `__ccall` saves and restores `xmm8`–`xmm15` around
-    each one.
-  - The Windows API preserves all of them.
-- The stack is **not** kept 16-byte aligned internally. Only `__ccall` and the
-  Windows shim realign.
+    on Linux a function containing `__ccall` saves and restores
+    `xmm8`–`xmm15` around each one.
+  - The Windows ABI preserves all of them (and `xmm6`–`xmm15` whole), so
+    `__ccall` / `__wincall` there need no saves.
+- The stack is **not** kept 16-byte aligned internally. Only `__ccall`,
+  `__wincall` and the Windows shim realign.
 
 A call `f(a, b)` in each convention:
 
@@ -2015,9 +2020,53 @@ Function names follow the entries as C strings.
   | anything else | returns -38 (ENOSYS) |
 
 - The shim saves the registers that are non-volatile on Windows and realigns
-  the stack itself.
-- `__clone` returns -1, there are no crash traces (`IR_PUSH_RT` pushes 0),
-  and `argc`/`argv` are not filled in.
+  the stack itself. std uses it for the hot paths (print, read, write, time).
+- Everything that is not a one-to-one translation is ordinary `.cp` code in
+  std, picked with `__windows()` (a compile-time constant) and calling Win32
+  with `__wincall("Name", args...)`: open (`CreateFileW`), processes
+  (`CreateProcessW`), argv, page allocation, threads, dynamic libraries
+  (`LoadLibraryExW` / `GetProcAddress`: the ELF loader is Linux-only). `"dll!Name"` imports
+  from another dll; a bare name comes from kernel32. The import table lists
+  each dll once.
+- `__wincall` and `__ccall` use the Microsoft x64 convention: arguments 1-4
+  in `rcx`, `rdx`, `r8`, `r9`, the rest on the stack above 32 bytes of shadow
+  space, `rsp` 16-byte aligned (up to 12 arguments). A Win32 function
+  returning a 32-bit value leaves the top half of `rax` undefined: std reads
+  those through `__u32` / `__i32`.
+- **Startup:** the loader passes no `argc` / `argv`. The entry code first
+  calls std's `__args_init`, which converts `GetCommandLineW` to UTF-8 and
+  splits it by the Microsoft C runtime's rules, then runs global init and
+  calls `main(argc, argv)`.
+- **Stack:** 8 MiB reserved, as on Linux. Windows commits stack memory one
+  guard page at a time, so a function whose frame is a page (4 KiB) or more
+  moves `rsp` down a page at a time and touches each one (like MSVC's
+  `__chkstk`) before using it.
+- **Threads:** `spawn` uses `CreateThread` (1 MiB reserved). Windows calls a
+  thread's start routine with its own convention, so the compiler emits an
+  entry trampoline (`__thread_entry()`) that saves what the Windows ABI
+  requires kept, calls the function value with ours, and returns 0. Mutexes
+  sleep with `WaitOnAddress` / `WakeByAddressSingle` where Linux uses the
+  futex. `__clone` itself is Linux-only (it returns -1 on Windows).
+- **Sockets:** lib/net.cp uses winsock (`ws2_32`, started on the first
+  socket). A Windows socket is not a file handle, so net.cp keeps the set of
+  live sockets and installs std's `__win_socket_hook`, through which `read`,
+  `write` and `close` reach `recv`, `send` and `closesocket` for them; code
+  uses a socket exactly as on Linux. A program without sockets never loads
+  ws2_32. `tcp_listen` sets `SO_EXCLUSIVEADDRUSE` there: Windows'
+  `SO_REUSEADDR` would let another socket take the port, and rebinding past
+  TIME_WAIT (what Linux's gives) is already the default.
+- **Crash traces:** `__runtime_init` installs a vectored exception handler
+  (`AddVectoredExceptionHandler`). Windows calls it before any frame-based
+  unwinding (our code has no `.pdata`), so it is reached however broken the
+  stack is. It sees every exception in the process, so std's
+  `__on_win_exception` reports only fatal ones (access violation, stack
+  overflow, integer divide / overflow, in-page error) raised **in our code**,
+  checked against the function table; anything else, such as an exception a
+  dll raises and handles itself, is passed on. The trace and exit code
+  (`128 + signal`) are the same as on Linux. The handler runs on the
+  faulting thread's stack: `SetThreadStackGuarantee` keeps 64 KiB of it for
+  that on every thread, so a stack overflow, in `main` or a spawned thread,
+  still gets its trace.
 
 ## 12. The IR (frontend ↔ backend contract)
 

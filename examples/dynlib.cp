@@ -1,16 +1,18 @@
-// dynamic library loading (linux target): std maps the shared object, applies
-// its relocations and resolves symbols. call into C code with __ccall.
+// dynamic library loading: on linux std maps the shared object, applies its
+// relocations and resolves symbols itself; on windows it asks LoadLibrary.
+// call into C code with __ccall.
 //
-// build the plugin first:
-//     cc -shared -fPIC -nostdlib -o examples/plugin.so examples/plugin.c
+// build the plugin first (see examples/plugin.c):
+//     linux:    cc -shared -fPIC -nostdlib -o examples/plugin.so examples/plugin.c
+//     windows:  clang -shared -nostdlib -Wl,-noentry -o examples/plugin.dll examples/plugin.c
 
 int main()
 {
-    let lib = load_dynamic_lib("examples/plugin.so")
+    let path = __windows() ? "examples/plugin.dll" : "examples/plugin.so"
+    let lib = load_dynamic_lib(path)
     if (lib.base == null)
     {
-        print("could not load examples/plugin.so")
-        print("build it:  cc -shared -fPIC -nostdlib -o examples/plugin.so examples/plugin.c")
+        print(f"could not load {path}: build it as examples/plugin.c says")
         return 1
     }
 

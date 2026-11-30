@@ -236,6 +236,7 @@ struct constant_t { const char * name; int64_t value; }; // enum members
 // --safe: insert bounds / null checks at every risky access
 static bool g_safe_mode = false;
 static bool g_check_only = false; // --check: a file without main (a library) is fine
+static bool g_target_windows = false; // --target windows: __windows() is true, __wincall is live
 static const char * g_main_path = ""; // the file named on the command line
 
 struct sema_t
