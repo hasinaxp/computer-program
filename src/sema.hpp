@@ -285,8 +285,6 @@ struct local_t
     char         auto_free;  // 'o': owns a scoped heap block (let s = f"..." / T[n]),
                              // 'd': freed by a `defer free(x)`, 'a': points into
                              // one of those (let p = s), 0: none of these
-    scope_t *    freed_in;   // set by a `free(x)` statement, until that block ends
-    int          freed_line;
     int          alive;      // owns a value with _on_destroy: the slot of its alive flag (else 0)
     int          loops;      // loops around its declaration (it can't be moved in a deeper one)
     int          moved_line; // its value was moved away there (until assigned again)

@@ -9,6 +9,7 @@
 // ============================================================================
 
 #include "expr.hpp"
+#include "analysis.hpp"
 
 // ---- initializer lists ------------------------------------------------------
 
@@ -297,7 +298,7 @@ static void gen_var_stmt(genfn_t & g, ast_node_t * node)
     }
 
     bool owns = is_owning_expr(g, init);
-    local_t * root = !owns && init && init->kind != AST_INIT_LIST ? auto_freed_root(g, init) : 0;
+    local_t * root = !owns && init ? auto_freed_root(g, init) : 0;
     local_t * local = add_local(g, node->name, type, node->pos);
     if (owns) local->auto_free = 'o';
     if (root) local->auto_free = root->auto_free == 'c' ? 'c' : 'a'; // let p = s: same rules, but it may move
@@ -545,27 +546,12 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             bool scoped = !(node->op && str_eq(node->op, "no_scope"));
             int dbase = g.defers.count;
             if (scoped) push_scope(g);
-            for (int i = 0; i < node->children.count; i++)
-            {
-                ast_node_t * st = node->children[i];
-                gen_stmt(g, st);
-                // `free(x)` as a statement: x is dead for the rest of this block
-                // (until it is assigned again)
-                ast_node_t * e = st->kind == AST_EXPR_STMT ? st->children[0] : 0;
-                if (e && e->kind == AST_CALL && e->children[0]->kind == AST_IDENT
-                    && str_eq(e->children[0]->name, "free") && e->children.count == 2
-                    && e->children[1]->kind == AST_IDENT)
-                    if (local_t * l = find_local(g, e->children[1]->name))
-                    { l->freed_in = g.scope; l->freed_line = e->pos.line; }
-            }
+            for (int i = 0; i < node->children.count; i++) gen_stmt(g, node->children[i]);
             if (scoped)
             {
                 end_defers(g, dbase); // scope exit: run this block's defers
+                pop_scope(g);
             }
-            for (scope_t * s = g.scope; s; s = s->parent) // frees made here end here
-                for (int k = 0; k < s->locals.count; k++)
-                    if (s->locals[k].freed_in == g.scope) s->locals[k].freed_in = 0;
-            if (scoped) pop_scope(g);
             return;
         }
 
@@ -789,6 +775,10 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
                     error_at(node->children[i]->pos, "returning '%s' leaves a dangling pointer: it %s%s",
                              own->name, auto_free_why(own), own->auto_free == 'c' ? ""
                              : " (return the f-string or T[n] itself to hand it to the caller)");
+            for (int i = 0; i < node->children.count; i++)
+                if (local_t * l = stack_addr_root(g, node->children[i]))
+                    error_at(node->children[i]->pos, "returning the address of '%s' leaves a dangling "
+                             "pointer: it lives on this function's stack (return it by value, or use alloc)", l->name);
 
             // return x, y  ->  build the anonymous tuple, then return it
             if (node->children.count > 1)
@@ -1001,6 +991,7 @@ static void gen_function(sema_t & sema, func_inst_t * inst)
     if (inst->generated) return;
     inst->generated = true;
     ctx_scope_t ctx(inst->node->pos.file);
+    analyze_function(inst->node); // use after free, double free (on every path)
     genfn_t g = {};
     gen_body(g, sema, inst, sema.ir->funcs[inst->index]);
 

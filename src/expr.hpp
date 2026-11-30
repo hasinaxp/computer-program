@@ -90,8 +90,44 @@ static local_t * auto_freed_root(genfn_t & g, ast_node_t * n)
             if (l) return l;
             n = n->children[2];
         }
+        else if (n->kind == AST_INIT_LIST || n->kind == AST_TUPLE_LIT) // h_t{s}, {s, 1}, (s, 1): holds it
+        {
+            for (int i = 0; i < n->children.count; i++)
+            {
+                ast_node_t * c = n->children[i];
+                if (local_t * l = auto_freed_root(g, c->kind == AST_INIT_ITEM ? c->children[0] : c)) return l;
+            }
+            return 0;
+        }
         else return 0;
     }
+}
+
+// the stack variable whose address `n` is: &x, &x.f, &arr[i], arr (a fixed
+// array), through casts and ?: - none for a reference or a pointer deref
+static local_t * stack_addr_root(genfn_t & g, ast_node_t * n)
+{
+    while (n->kind == AST_CAST) n = n->children[1];
+    if (n->kind == AST_TERNARY)
+    {
+        local_t * l = stack_addr_root(g, n->children[1]);
+        return l ? l : stack_addr_root(g, n->children[2]);
+    }
+    bool addr = n->kind == AST_UNOP && str_eq(n->op, "&");
+    if (addr) n = n->children[0];
+    while (addr)
+    {
+        if (n->kind == AST_MEMBER) n = n->children[0];
+        else if (n->kind == AST_INDEX && infer_type(g, n->children[0])->kind == TYPE_ARRAY) n = n->children[0];
+        else break;
+    }
+    if (n->kind != AST_IDENT) return 0;
+    local_t * l = find_local(g, n->name);
+    if (!l || (!addr && l->type->kind != TYPE_ARRAY)) return 0;
+    if (l->offset < 0) return l->type->kind == TYPE_REF ? 0 : l; // a let& points elsewhere
+    for (int i = 0; i < g.inst->param_names.count; i++) // a by-value param is the caller's copy
+        if (str_eq(g.inst->param_names[i], l->name)) return g.inst->param_types[i]->kind == TYPE_REF ? 0 : l;
+    return 0;
 }
 
 // `pt_t[n]` / `T[n]` parse as indexing; return the element type node when the
@@ -147,12 +183,9 @@ static void check_free_arg(genfn_t & g, const char * fname, ast_node_t * arg)
         error_at(arg->pos, "%s of an f-string: one passed straight to a call cleans up by itself", fname);
     if (arg->kind == AST_IDENT)
     {
-        local_t * l = find_local(g, arg->name);
         type_t * t = var_type(g, arg->name);
         if (t && t->kind == TYPE_ARRAY)
             error_at(arg->pos, "%s of '%s': it is a fixed array, not a block from alloc", fname, arg->name);
-        if (l && l->freed_in)
-            error_at(arg->pos, "double free: '%s' was already freed on line %d", arg->name, l->freed_line);
     }
     local_t * own = auto_freed_root(g, arg);
     if (own && str_eq(fname, "realloc") && own->auto_free == 'd' && arg->kind == AST_IDENT)
@@ -954,11 +987,8 @@ static type_t * gen_assign(genfn_t & g, ast_node_t * node)
             if (l->auto_free == 'd' && !str_eq(node->op, "="))
                 error_at(node->pos, "'%s %s' moves '%s', and its 'defer free' would free the wrong "
                          "address", l->name, node->op, l->name);
-            if (str_eq(node->op, "="))
-            {
-                l->freed_in = 0;                       // assigned again: alive
-                if (l->auto_free == 'a') l->auto_free = 0; // re-marked below if it still aliases
-            }
+            if (str_eq(node->op, "=") && l->auto_free == 'a')
+                l->auto_free = 0; // re-marked below if it still aliases
         }
     if (local_t * own = auto_freed_root(g, rhs))
     {
@@ -969,8 +999,8 @@ static type_t * gen_assign(genfn_t & g, ast_node_t * node)
                      "(store a copy, e.g. to_str(%s), or use alloc)", own->name, auto_free_why(own), own->name);
         if (local_depth(g, base->name) > local_depth(g, own->name))
             error_at(rhs->pos, "'%s' outlives '%s', which %s", base->name, own->name, auto_free_why(own));
-        if (lhs->kind == AST_IDENT)
-            if (local_t * l = find_local(g, lhs->name)) if (!l->auto_free) l->auto_free = own->auto_free == 'c' ? 'c' : 'a';
+        if (local_t * l = find_local(g, base->name)) // p = s / h.name = s: p, h now hold it
+            if (!l->auto_free) l->auto_free = own->auto_free == 'c' ? 'c' : 'a';
     }
 
     if (str_eq(node->op, "="))
@@ -1794,8 +1824,6 @@ static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
         {
             local_t * local = find_local(g, node->name);
             global_var_t * global = local ? 0 : find_global(*g.sema, node->name);
-            if (local && local->freed_in)
-                error_at(node->pos, "use of '%s' after free (freed on line %d)", node->name, local->freed_line);
             if (local || global)
             {
                 type_t * t = gen_addr(g, node);

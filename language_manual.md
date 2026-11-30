@@ -1670,7 +1670,12 @@ whoever receives it owns.
 | `free(s)` where `s` is scoped or `defer free`d | it is already freed automatically |
 | `free(p); free(p)` | double free: 'p' was already freed on line N |
 | `free(p); p[0] = 1` | use of 'p' after free (until `p` is assigned again) |
+| `if (c) free(p); free(p)` | double free: 'p' may already be freed (on some path) |
+| `if (c) free(p); p[0] = 1` | use of 'p', which may be freed |
+| `for (let i in 0..2) free(p)` | double free: 'p' may already be freed (the 2nd turn) |
 | `return s` (or `s + 1`, or an alias `t = s`) | returning it leaves a dangling pointer |
+| `return h_t{s}`, `return (s, 1)`, `h.name = s; return h` | returning it leaves a dangling pointer |
+| `int x; return &x` (or `&x.f`, `&arr[i]`, `arr`) | returning the address of 'x' leaves a dangling pointer |
 | `global = s`, `obj->name = s`, `arr[i] = s` | storing it here leaves a dangling pointer |
 | `outer = s` where `outer` is declared outside `s`'s block | 'outer' outlives 's' |
 | `s = ...`, `s++`, `s += 1` on a scoped value | it can't be moved or reassigned; walk a copy (`let p = s`) |
@@ -1679,6 +1684,30 @@ whoever receives it owns.
 | `alloc(-1)`, `int[-4]` | negative size |
 | defining `alloc`, `free` or `realloc` yourself | part of the language's memory core |
 | `return` / `break` / `continue` / `defer` inside a defer | not allowed inside defer |
+
+**Every path is checked.** The compiler follows each local pointer through
+the function's branches and loops (`src/analysis.hpp`): at each point it is
+live, freed, or *maybe freed* (freed on some paths only). Where paths join,
+after an `if`, a loop, a `switch`, a `match`, `&&` / `||` or `?:`, the
+states merge. Freeing or using a maybe-freed pointer is an error, just like a
+freed one. To free on one path only, set the pointer to `null` after the
+`free`: assigning makes it live again, and `free(null)` does nothing.
+Comparing a freed pointer with `null` is allowed. A path that ends
+(`return`, `break`, `continue`, `exit()`) doesn't reach the join.
+
+```c
+let p = alloc(64)
+if (done) free(p)
+free(p)                         // error: double free: 'p' may already be freed
+
+let q = alloc(64)
+if (done) { free(q); q = null } // fine: q is live (null) on both paths
+free(q)
+
+let r = alloc(64)
+if (bad) { free(r); return 1 }  // fine: that path left the function
+free(r)
+```
 
 Aliases are followed: `let p = s` gives `p` the same restrictions, except
 that `p` may move (`p++`). Whether a function "stores or frees" its
@@ -1691,8 +1720,10 @@ calls. Library functions are compiled only when used.
 
 **Limits.** These are checks, not a proof. Memory can still be misused
 through raw pointers the compiler can't follow: a pointer cast to an
-integer and back, a struct copy holding a scoped pointer that is returned,
-or a pointer kept in a block that outlives it. A double `free` through two
+integer and back, a pointer kept in a block that outlives it, a field
+of a struct (`free(h.p)` is not tracked, only plain locals), or a stack
+address returned through a variable (`let q = &x; return q`), or a `free`
+inside a lambda (its body runs at another time, so it isn't followed). A double `free` through two
 different manual pointers (`let q = p; free(p); free(q)` on an `alloc`
 block) is not caught, and corrupts the heap as in C. The runtime check
 `free` makes ("not a block from alloc") remains as a backstop.

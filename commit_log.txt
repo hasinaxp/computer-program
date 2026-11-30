@@ -1,54 +1,17 @@
-scripts/: build scripts moved here; scripts/install.sh
+memory checks: flow-sensitive free tracking, return &local, scoped values in struct literals
 
-- compile.sh / compile.bat moved to scripts/ (still run from the project folder).
-- scripts/install.sh: must be run from the project folder; builds cpc and symlinks
-  $BIN_DIR/cpc (default /usr/local/bin, sudo if not writable) -> ./cpc, so lib/ is
-  found via the real binary path and rebuilds update the installed compiler.
-- README: build commands and project structure point at scripts/.
-- tests/run_tests.sh, bench/run.sh: call scripts/compile.sh.
+- src/analysis.hpp (new): per function, before codegen, each local pointer is live /
+  freed / maybe freed at every point; states merge where paths join (if, loops run to
+  a fixpoint, switch with fallthrough, match, && ||, ?:). return / break / continue /
+  exit() end a path. free or use of a maybe-freed pointer is an error
+  ("may already be freed ... set it to null after that free"); `p = ...` revives;
+  `p == null` / `p != null` is not a use. free((T *)p) and realloc(p, n) count.
+  replaces local_t::freed_in (which forgot frees at the end of their block).
+- returning a stack address is an error: &x, &x.f, &arr[i], a fixed array, through
+  casts and ?:, for locals and by-value params (stack_addr_root in expr.hpp).
+- auto_freed_root sees through struct literals, init lists and tuples: return h_t{s},
+  let h = h_t{s}; return h, and h.name = s; return h (the field's struct is marked).
+- manual 9.5: refused-code table, "every path is checked" with examples, limits.
+- tests/errors: free_maybe, use_after_free_branch, free_in_loop, return_stack_addr,
+  scoped_in_struct.
 
-for-in declares its variable like C++'s range for (`in` for `:`); the type is required
-- for (let x in c) / const let x / T x: a fresh copy per iteration (T converts);
-  for (let& x in c) / const let& x / T& x / const T& x: a reference to the element.
-  let& keeps the element's constness; a named T& must match (const T& for const).
-  for (x in c) is an error asking for the type; a..b ranges give values only.
-- parser: the for (...) header is a for-in when `name in` comes before any `;` / `=`;
-  the declared type is kept on ast_node_t::var_type.
-- ir: for_in_var() binds the variable for all four loop kinds (range, array/bytes,
-  __iter__/__next__ or __len__/[], variadic pack). values become { T x = #el; body }
-  so copies, conversions and destruction use the normal declaration rules; copying
-  an element with _on_destroy is an error naming let& / const let&.
-- range counters are hidden: assigning to i no longer changes the iteration.
-- codegen_opt fixes (were latent; value loops exposed them):
-  - a promoted cell is live through the next instruction, so a copy's source and
-    target split structs never share registers (r12/r13 swapped and clobbered).
-  - gen_copy_sra: a source address in a register the split target owns is moved
-    to a scratch register before the fields are written.
-- every .cp, README, manual (for-in section rewritten as a table), vscode snippet
-  and go-to-definition updated; tests/errors/for_in_untyped, for_in_range_ref.
-
-cheatsheet.md: every public lib function (std, thread, net, time) and the compiler
-builtins, a table per area with short examples; listed in the README structure.
-
-lib/ds.cp: data structures and algorithms, a module outside std (import "ds")
-- vec_t -> ds.vector, map_t -> ds.map (moved out of std with their protocol
-  functions), new ds.list<T> (doubly linked: push/pop front/back, front, back,
-  remove, reverse, clear, for-in, in, len, print), algorithms reverse / find /
-  binary_search next to sort. split / join / free_all moved to ds (they make vectors).
-- std no longer depends on any container: its windows child-process table is a
-  small linked list; __hash__ / key_eq / __repr_add stay in std for user types.
-- library types lose _t: thread.thread, thread.mutex, time.datetime, time.timer,
-  dynlib (internal __str_iter, __thread_start). net imports ds for its windows
-  socket set; module headers say import, not include.
-bugs fixed on the way
-- self referential structs (struct node { node * next }) were rejected as
-  "contains itself by value": a struct behind a pointer may be incomplete
-  (sema.behind_ptr); by-value containment is still caught.
-- (name<T> *) casts parsed as expressions: is_cast_start skips template args.
-- a module's template called UFCS style inside the module (b.put(3)) didn't
-  resolve: unify_type compared the written name (box) with the qualified one
-  (m.box); it now resolves the name in the parameter's own file.
-- print(v) (any variadic call) moved an _on_destroy value away: pack elements of
-  such types are lent by reference now; args.values as an array of them errors.
-- tests: programs/datastructs.cp (ds + the fixes above); std_more expects the
-  "vector index" panic text. README, manual, cheatsheet updated.
