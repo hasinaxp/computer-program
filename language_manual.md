@@ -24,7 +24,7 @@ Rules for using this document:
 Contents
 
 1. Source text and lexing
-2. Modules and macros
+2. Modules, packages and macros
 3. Program structure
 4. Types and memory representation
 5. Conversions
@@ -108,7 +108,7 @@ let j = f"one long line, \
 split in the source"   // the trailing \ drops the newline
 ```
 
-## 2. Modules and macros
+## 2. Modules, packages and macros
 
 ### 2.1 Modules
 
@@ -188,7 +188,89 @@ int main()
 `include` is gone: it pasted a file's text in. A program that still uses it
 gets an error pointing at `import`.
 
-### 2.2 Macros
+### 2.2 Packages
+
+A folder with a `_package.cp` file in it is a **package**. The rules follow
+Python's (`_package.cp` plays the role of `__init__.py`):
+
+```
+geo/
+  _package.cp      // geo.<name>: runs first, re-exports
+  shapes.cp        // geo.shapes.<name>
+  lines.cp         // geo.lines.<name>
+  solid/
+    _package.cp    // geo.solid.<name>: a package inside a package
+    cube.cp        // geo.solid.cube.<name>
+```
+
+```c
+// geo/_package.cp
+from "shapes" import area, circle, square   // re-exported: geo.area, geo.circle
+import "solid"                              // geo.solid
+define VERSION 2
+float _scale = 2.0                          // private to the package
+char * describe() => f"geo v{VERSION}"
+
+// geo/shapes.cp
+import "."                                  // this package, as geo
+enum shape_t { circle(float r), square(float side) }
+float area(shape_t s) => match (s) { circle(r) => 3.0 * r * r, square(x) => x * x }
+float scaled(float v) => v * geo._scale     // fine: same package
+
+// geo/solid/cube.cp
+import ".."                                 // the parent package: geo
+int edges() => 12
+```
+
+```c
+// main.cp
+import "geo"                         // geo/_package.cp
+import "geo.shapes" as sh            // or "geo/shapes"; default name: shapes
+from "geo" import describe, lines    // a name, and a whole module
+from "geo/solid" import volume
+
+int main()
+{
+    print(geo.describe(), geo.VERSION)              // geo v2 2
+    print(geo.area(geo.circle(1.0)))                // 3.000000: re-exported
+    print(sh.area(sh.square(3.0)))                  // 9.000000
+    print(geo.lines.length(3.0, 4.0))               // 10.000000: loaded on first use
+    print(geo.solid.cube.edges())                   // 12
+    geo.shapes.shape_t s = geo.square(2.0)          // types: the full path works too
+    geo._scale                                      // error: '_scale' is private to module 'geo'
+}
+```
+
+- **What a package is:** `import "geo"` finds the folder `geo/` (next to this
+  file, then in `--lib`, ...). If it holds `_package.cp`, that file is the
+  module `geo`. A package wins over a `geo.cp` next to it. A folder without
+  `_package.cp` is an error that says so. The file can be empty.
+- **Names:** a file in a package is `<package>.<file>`, so `geo/shapes.cp`'s
+  `area` is `geo.shapes.area` and `geo/solid/cube.cp`'s is `geo.solid.cube.edges`.
+  The folder names must be identifiers.
+- **Python's order:** loading any module of a package loads `_package.cp`
+  first. A package inside a package loads its parent's first.
+- **Dotted access** walks the modules: `geo.shapes.area`. A submodule that no
+  one imported is loaded the first time code names it (`geo.lines.length`).
+  Python would need `import geo.lines` first. When a module and a name
+  collide, the module wins.
+- **Re-exports:** a `from` import in a module is visible through it, so the
+  package's `from "shapes" import area` makes `geo.area` work everywhere, and
+  `from "geo" import area` too.
+- **`from "geo" import lines`** binds a submodule (like Python). `import
+  "geo.shapes"` and `import "geo/shapes"` are the same. Both bind `shapes`,
+  or the name you give with `as`.
+- **Relative imports**, as in Python:
+  - `"."` is this file's package, and `".shapes"` is `shapes` in it;
+  - `".."` is the parent package, and `"..util"` is `util` in it;
+  - they look only next to the file, never in `--lib`.
+- **Private names:** `_name` is private to the **package**, not just the file.
+  Every module inside `geo` (and inside `geo.solid`) can use `geo._scale`;
+  code outside the package can't.
+- **std libs** can be packages too: drop a folder with `_package.cp` into
+  `lib/`.
+
+### 2.3 Macros
 
 Macros work on tokens, before parsing.
 

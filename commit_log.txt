@@ -1,29 +1,29 @@
-error handling: RESULT / OPTION / ERROR in std, opt in for the user
+packages: a folder with _package.cp, python style; README front page
 
-- lib/std.cp: enum ERROR { NOT_FOUND EXISTS DENIED INVALID EOF TIMEOUT CLOSED
-  NO_MEMORY OS(code) }, RESULT<T> { OK, ERR(ERROR) }, OPTION<T> { SOME, NONE };
-  message(e), e == f, r.error(), unwrap, or_else, if (r) (__bool__), printing
-  (the value / "error: not found" / "none"), os_error(errno), os_result(n).
-- std functions that can fail now return RESULT: parse_int / parse_float (INVALID
-  unless the whole string is a number; overflow caught; spaces and + accepted),
-  read_file (EINTR retried, a read error no longer truncates silently, grows with
-  realloc), write_file (writes all of it, short writes / EINTR; OK(bytes)), open(path,
-  mode), process_spawn / process_wait / process_terminate. raw calls (syscall, open
-  with flags, read, write, close) stay c style.
-- lib/net.cp: tcp_listen / tcp_accept / tcp_connect / sock_port / send_str (sends all
-  of it) / recv_str (CLOSED at end) / recv_all return RESULT with the real errno
-  (was -1 / null).
-- compiler: std's RESULT / OPTION used as a plain value is its value, an ERR / NONE
-  stops the program ("unhandled error: not found (at f.cp:7)"): let, typed
-  declarations, assignment (and +=), return, T parameters (after any exact or `...`
-  overload, so print(r) shows the error), arithmetic / comparison operands, unary - ~,
-  `?` in a function that doesn't return a union, and an ignored RESULT statement.
-  (sema: is_wrapper / wrapped_value / emit_unwrap, conv_cost; expr: unwrap_operand,
-  "unwrap" postop; ir: gen_discarded, let.)
-- fixes: a template union member built from another member (ERR(OS(5))) lost its
-  type from the return (the inner one overwrote the expected type); `a? + b?` parsed
-  as a ternary (the parser now looks for the ':').
-- tests: new tests/programs/errors.cp; variadic (open / process results) and
-  examples/files.cp, netping.cp updated to the new style.
-- docs: manual 8.10 (errors), std table, tagged unions note; cheatsheet Errors section
-  and file / process / net tables; README "Errors without ceremony".
+- preprocess: a folder holding _package.cp is a package. import "geo" loads
+  geo/_package.cp (a package wins over geo.cp); its files are geo.<file>, nested
+  packages geo.solid.<file>. loading any module of a package loads _package.cp
+  first (and a parent package before a child one).
+- dotted access walks modules: geo.shapes.area; a submodule nobody imported
+  loads on first use (its tokens go after everything, not mid-statement).
+- re-exports: a module's `from` imports are visible through it (_package.cp's
+  from "shapes" import area -> geo.area, from "geo" import area).
+  from "geo" import shapes binds a submodule. "geo.shapes" == "geo/shapes".
+- relative imports: "." this package, ".shapes", "..", "..util" (next to the
+  file only). import binds the module's last name (import "." -> geo).
+- _names are private to the package (every file in it and in nested packages),
+  not just the file. "cannot find module" says when a folder lacks _package.cp.
+- module registry (g_modules: path, prefix, package, folder, file) replaces
+  pp.modules; sema's bare_name / ufcs module lookup use the last dot
+  (geo.shapes.point_t).
+- fixes: macros now expand in f-string holes; a spliced file's first token
+  starts a line (a module starting with a declaration after an import failed to
+  parse); `return` restoring moved-state read past its saved list when the
+  return added a hidden local (crash).
+- tests: tests/programs/packages.cp + tests/programs/geo/ (re-exports, nested
+  package, first-use loading, relative imports, package-private names);
+  errors/package_private.cp, errors/package_missing.cp.
+- docs: manual 2.2 Packages (macros now 2.3), cheatsheet "Modules and packages",
+  README rewritten front page (pitch, badges, showcase program, highlights,
+  quick start, contents), packages in its modules section, std RESULT in the
+  tagged union example, stale f-string macro limit removed.

@@ -313,8 +313,10 @@ static ast_node_t * parse_expr_from_text(parser_t & p, const char * text, src_po
     for (int i = 0; i < raw.count; i++) // module.name, as the preprocessor does
     {
         token_t t = raw[i];
-        i += pos.file ? pp_qualify(pos.file, raw, i, t) : 0;
-        push(sub.tokens, t);
+        i += pos.file ? pp_qualify(0, pos.file, raw, i, t) : 0;
+        macro_t * m = g_pp && pos.file && t.kind == TOK_IDENT ? pp_lookup_macro(*g_pp, pos.file, t.text) : 0;
+        for (int k = 0; m && k < m->body.count; k++) { token_t b = m->body[k]; b.pos = t.pos; push(sub.tokens, b); }
+        if (!m) push(sub.tokens, t);
     }
     free(raw.items);
     sub.paren_depth = 1; // ignore newlines

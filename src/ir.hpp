@@ -547,15 +547,21 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
 {
     if (node->kind == AST_RETURN && !g.in_return) // `if (x) return r` moves r on that path only
     {
-        list_t<int> was = {};
+        list_t<int> was = {}; // per scope: its local count, then their moved_line
         for (scope_t * s = g.scope; s; s = s->parent)
+        {
+            push(was, s->locals.count);
             for (int k = 0; k < s->locals.count; k++) push(was, s->locals[k].moved_line);
+        }
         g.in_return = true;
         gen_stmt(g, node);
         g.in_return = false;
         int i = 0;
-        for (scope_t * s = g.scope; s; s = s->parent)
-            for (int k = 0; k < s->locals.count; k++) s->locals[k].moved_line = was[i++];
+        for (scope_t * s = g.scope; s; s = s->parent) // the return may have added hidden locals
+        {
+            int n = was[i++];
+            for (int k = 0; k < n; k++) s->locals[k].moved_line = was[i++];
+        }
         free(was.items);
         return;
     }

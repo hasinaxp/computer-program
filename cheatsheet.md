@@ -12,6 +12,20 @@ automatically when it goes out of scope.
 
 ---
 
+## Modules and packages
+
+```c
+import "geometry"                  // geometry.cp: geometry.dist(a, b)
+import "util" as u                 // u.f()
+from "geometry" import dist        // dist(a, b)
+import "geo"                       // a folder with _package.cp: a package
+geo.shapes.area(s)                 // geo/shapes.cp, loaded on first use
+from "geo" import shapes, area     // a submodule, a (re-exported) name
+import "."    import ".shapes"    import ".."   // relative, inside a package
+```
+
+`_name` is private to its file, or to its package when it's in one.
+
 ## Builtins (in the compiler)
 
 | call | what |

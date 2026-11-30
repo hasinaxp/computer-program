@@ -506,11 +506,20 @@ template<typename F> static auto in_scope(const char * name, F find) -> decltype
     return find(name);
 }
 
+// the dot ending a qualified name's module ("geo.shapes.box_t<a.b>": the
+// second one), 0 for a bare name
+static const char * module_dot(const char * n)
+{
+    const char * end = strchr(n, '<'), * dot = 0;
+    for (const char * c = n; *c && c != end; c++) if (*c == '.') dot = c;
+    return dot;
+}
+
 // "geometry.circle" -> "circle" (a union member is matched by either)
 static const char * bare_name(const char * n)
 {
-    const char * dot = strchr(n, '.');
-    return dot && (!strchr(n, '<') || dot < strchr(n, '<')) ? dot + 1 : n;
+    const char * dot = module_dot(n);
+    return dot ? dot + 1 : n;
 }
 
 struct ctx_scope_t // compile with `file`'s names until the end of this scope
@@ -542,8 +551,8 @@ static int func_heads(sema_t & sema, const char * name, int heads[4], type_t * u
     if (ufcs && ufcs->kind == TYPE_STRUCT && !strchr(name, '.'))
     {
         const char * sn = ufcs->strct->name;
-        const char * dot = strchr(sn, '.'), * lt = strchr(sn, '<');
-        if (dot && (!lt || dot < lt)) add(str_format("%.*s.%s", (int)(dot - sn), sn, name));
+        const char * dot = module_dot(sn);
+        if (dot) add(str_format("%.*s.%s", (int)(dot - sn), sn, name));
     }
     return n;
 }

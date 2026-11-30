@@ -1,19 +1,108 @@
 # computer program (.cp)
 
-A small, modern, C-like language — and a complete, optimizing compiler for it,
-written from scratch in header-only C++14 with **zero dependencies**. No lex/yacc,
-no LLVM, no assembler, no linker, no libc: the compiler encodes x86-64 machine
-code byte by byte and writes the executable container by hand. Generated code
-runs within a few tens of percent of `gcc -O2` on most of the benchmarks in
-`bench/` (see below).
+**A C-like language with Python's comfort and compile-time memory checks, and an
+optimizing x86-64 compiler for it written from scratch in ~15k lines of
+dependency-free C++.**
+
+![language: C++14](https://img.shields.io/badge/compiler-C%2B%2B14%2C%20header--only-blue)
+![dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)
+![targets](https://img.shields.io/badge/targets-Linux%20x64%20%7C%20Windows%20x64-lightgrey)
+![tests](https://img.shields.io/badge/tests-124%20passing-brightgreen)
+
+No LLVM, no lex/yacc, no assembler, no linker, no libc. `cpc` turns source into
+machine code byte by byte and writes the ELF / PE file itself. The programs it
+produces run within a few tens of percent of `gcc -O2` (see
+[Performance](#performance)) and start with about 200 KB of memory.
+
+```c
+import "ds"
+
+struct vec2_t { float x; float y }
+vec2_t operator+(vec2_t a, vec2_t b) => vec2_t{a.x + b.x, a.y + b.y}
+char * __str__(vec2_t v) => f"({v.x:.1}, {v.y:.1})"
+
+enum shape_t { circle(float r), rect(float w, float h) }
+float area(shape_t s) => match (s) { circle(r) => 3.14159 * r * r, rect(w, h) => w * h }
+
+int fib(int n) => n < 2 ? n : fib(n - 1) + fib(n - 2)
+
+int main()
+{
+    let counts = ds.map<char *, int>{}
+    for (let w in ds.split("the cat saw the dog", " ")) counts[w] += 1
+    print(counts.get("the", 0))                      // 2
+
+    let shapes = ds.vector<shape_t>{}
+    shapes.push(circle(1.0)); shapes.push(rect(2.0, 3.0))
+    for (let s in shapes) print(f"area {s.area():.2}")  // area 3.14, area 6.00
+
+    print(vec2_t{1.0, 2.0} + vec2_t{3.0, 4.0})       // (4.0, 6.0)
+
+    let n = parse_int(argc() > 1 ? arg(1) : "x").or_else(20)   // errors only when you care
+    print(f"fib({n}) = {fib(n)}")                    // fib(20) = 6765
+}
+```
 
 ```
-$ ./cpc examples/hello.cp -o hello && ./hello
-hello, world!
+$ ./cpc show.cp -o show && ./show 30
+2
+area 3.14
+area 6.00
+(4.0, 6.0)
+fib(30) = 832040
 ```
 
-Targets **Linux x64** (static ELF, talks to the kernel via raw syscalls) and
-**Windows 10/11 x64** (PE, talks to kernel32.dll).
+## Highlights
+
+- **Feels like C, types less:** optional semicolons, `let` inference, `=>`
+  function bodies, f-strings, default and named arguments, and methods on any
+  struct (UFCS), without classes.
+- **Memory without a GC and without annotations:** `let s = f"..."` and
+  `let a = int[n]` free themselves at the end of their block. The compiler
+  rejects double frees, use after free and dangling returns at compile time.
+- **Errors without ceremony:** functions that can fail return `RESULT`, but
+  ignoring it is fine: the program stops with `file:line`. Use `?`, `or_else`
+  or `if (r)` only where you care.
+- **Modern types:** tagged unions with exhaustive `match`, templates, tuples,
+  lambdas, operator overloading, destructors (`_on_destroy`), and Python-style
+  special functions (`__str__`, `__len__`, `__iter__`, ...).
+- **Modules and packages** the Python way: `import "geo"`, `geo.shapes.area`,
+  `_package.cp`, relative imports, `_private` names.
+- **The library is written in the language itself:**
+  - core: strings, files, processes, data structures, bigint math and time;
+  - concurrency: TCP sockets and real kernel threads;
+  - runtime: a dynamic library loader and crash stack traces.
+- **Two targets from any host:** static Linux ELF over raw syscalls, and
+  Windows PE over kernel32.
+- **Tooling:** a VS Code extension with live errors, go to definition, hover
+  and completion. Errors show `file:line:col` with a caret.
+
+## Quick start
+
+```sh
+git clone https://github.com/hasinaxp/computer-program.git
+cd computer-program
+sh scripts/compile.sh                 # builds ./cpc (any C++14 compiler)
+./cpc examples/hello.cp -o hello && ./hello
+./cpc examples/tour.cp -o tour && ./tour   # a walk through the language
+```
+
+**Documentation**
+
+- This README: the language in five minutes.
+- [language_manual.md](language_manual.md): the exact semantics, every
+  section with examples.
+- [cheatsheet.md](cheatsheet.md): every library function.
+- [examples/](examples/): eighteen small programs.
+
+## Contents
+
+- [Building the compiler](#building-the-compiler) · [Performance](#performance)
+- [The language in five minutes](#the-language-in-five-minutes)
+- [Modules and packages](#modules-and-packages) · [Errors without ceremony](#errors-without-ceremony)
+- [The standard library](#the-standard-library-libstdcp)
+- [Project structure](#project-structure) · [How the backend works](#how-the-backend-works)
+- [Design notes & limits](#design-notes--limits-honest-section)
 
 ---
 
@@ -215,7 +304,6 @@ describe(suffix = "?", day = monday)   // named arguments, any order, python sty
 
 ```c
 enum shape { circle(float r), rect(float w, float h), empty }
-template<T> enum result { ok(T value), err(char * msg) }
 
 area(shape s) => match (s)
 {
@@ -224,10 +312,10 @@ area(shape s) => match (s)
     empty      => 0.0
 }
 
-result<int> sum2(char * a, char * b)
+RESULT<int> sum2(char * a, char * b)   // std's RESULT: OK(value) or ERR(ERROR)
 {
-    int x = parse(a)?               // ok: the value; err: returned to the caller
-    return ok(x + parse(b)?)
+    int x = parse_int(a)?           // OK: the value; ERR: returned to the caller
+    return OK(x + parse_int(b)?)
 }
 ```
 
@@ -395,7 +483,7 @@ f"{n:04}"     // zero padded (sign aware)      f"{f:.2}"  2 decimals
 f"{pi:10.3}"  // width and precision           f"{s:.5}"  truncate a string
 ```
 
-### Modules
+### Modules and packages
 
 Every file is a module. Its top-level names are reached through the module's
 name; names starting with `_` stay private to it.
@@ -429,6 +517,22 @@ int main()
 Each module loads once (import cycles are fine). std is always there,
 unprefixed. Special functions (`__len__`, `__str__`, ...) and operators are
 found by type, so they work across modules with no import.
+
+A folder with a `_package.cp` is a **package**, with Python's rules:
+
+```
+geo/_package.cp        // geo.describe(): runs first; from "shapes" import area -> geo.area
+geo/shapes.cp          // geo.shapes.area()
+geo/solid/cube.cp      // geo.solid.cube.edges(): packages nest
+```
+
+```c
+import "geo"
+from "geo" import shapes, area     // a submodule, a re-exported name
+print(geo.solid.cube.edges())      // submodules load on first use
+// inside the package: import "." (this package), ".shapes", ".." (the parent)
+// _names are private to the package, shared by its files
+```
 
 ### Macros
 
@@ -532,7 +636,7 @@ int sum(...n) { int s = 0; for (let i in 0..n.len) s += n.values[i]; return s }
 
 log("start", 42, "ok", 2.5)
 print("total", sum(1, 2, 3), "max", max(4, 9.5, 1))   // total 6 max 9.500000
-int pid = process_spawn("ls", "-l")
+int pid = process_spawn("ls", "-l")      // a RESULT used as a plain int
 print("ls exited with", process_wait(pid))
 ```
 
@@ -665,7 +769,7 @@ scripts/
 src/
     utils.hpp            arena allocator, list_t, string builder, diagnostics
     dtypes.hpp           token_t, type_t, ast_node_t, ir_t - the shared vocabulary
-    preprocess.hpp       modules (import / from, a.name) + define macros (token level)
+    preprocess.hpp       modules and packages (import / from, a.b.name) + define macros
     lex.hpp              tokenizer: multiline f-strings, the newline flags ASI needs
     ast.hpp              recursive descent parser -> ast
     sema.hpp             types, hoisting, overloads, templates, escape analysis,
@@ -740,9 +844,8 @@ ABI) under `if (__windows())`: argv, open, processes, threads.
 - Everything is zero initialized, including `alloc`'d memory.
 - Lambdas capture enclosing locals by reference, so a capturing lambda can't
   escape its scope (the ownership checks refuse it).
-- Macros don't expand inside f-string `{holes}` (holes are parsed after
-  preprocessing), and ternaries in a hole need parens (`{(a ? b : c)}`) since
-  `:` starts a format spec.
+- Ternaries in an f-string hole need parens (`{(a ? b : c)}`) since `:`
+  starts a format spec.
 - A line beginning with a binary operator starts a NEW statement (that's the
   price of optional semicolons) - wrap multi-line expressions in parens.
 - Plain `enum` members are int constants and `switch` over them is not
