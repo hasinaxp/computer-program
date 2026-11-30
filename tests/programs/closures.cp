@@ -1,7 +1,7 @@
 // lambdas capture the enclosing function's locals by reference: they read
 // and write them in place, and can't outlive them
 
-void each(int * a, int n, fn(int) -> void visit) { for (i in 0..n) visit(a[i]) }
+void each(int * a, int n, fn(int) -> void visit) { for (let i in 0..n) visit(a[i]) }
 int apply(fn(int) -> int f, int x) => f(x)
 int twice(int x) => x * 2
 
@@ -35,7 +35,7 @@ int main()
     print(add_base(3), apply(twice, 21), apply((int x) => x - 1, 8))
 
     int n = 0
-    for (i in 0..3)
+    for (let i in 0..3)
     {
         int step = i * 10
         each(xs, 2, (int v) => { n += v + step })

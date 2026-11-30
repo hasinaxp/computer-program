@@ -405,7 +405,8 @@ function declAt(s, at, name) {
         if (/\blet\s+$/.test(before)) {
             const init = /^\s*=\s*(.*)/.exec(after.split('\n')[0]);
             type = init ? inferInit(init[1]) : '';
-        } else if (/\bfor\s*\(\s*$/.test(before) && /^\s+in\b/.test(after)) type = '';
+        } else if (/^\s+in\b/.test(after) && (mm = /\bfor\s*\(\s*(.*?)\s*$/.exec(before))) // for (const T& x in c)
+            type = /\blet\b/.test(mm[1]) ? '' : mm[1];
         else if ((mm = /((?:const\s+)?(?:fn\s*\([^)]*\)\s*->\s*)?[A-Za-z_]\w*(?:\s*<[^>]*>)?(?:\s*[*&])*)\s*$/.exec(before))
             && /\s|[*&>]$/.test(before.slice(-1) || ' ') && /^\s*(=(?!=)|;|,|\)|\[|$|\n)/.test(after)
             && !NOT_TYPES.has(mm[1].trim().split(/\s/)[0]) && !/[.\w]$/.test(before.slice(0, mm.index).trimEnd())) {

@@ -13,12 +13,12 @@ bytes<4> ipv4(int a, int b, int c, int d)
 int checksum(bytes<4> b)        // by value: a copy
 {
     int s = 0
-    for (x in b) s += x
+    for (let x in b) s += x
     b[0] = 0                    // only the copy changes
     return s
 }
 
-void fill(bytes<4> & b, byte v) { for (x in b) x = v }
+void fill(bytes<4> & b, byte v) { for (let& x in b) x = v }
 
 template<T> bool same(T a, T b) => a == b
 

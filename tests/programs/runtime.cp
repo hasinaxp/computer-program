@@ -87,14 +87,14 @@ line")
 
     // f-string temporaries vs heap strings
     keep_it(f"kept {1}")
-    for (i in 0..3) print(f"temporary {i} reuses the stack ........................................")
+    for (let i in 0..3) print(f"temporary {i} reuses the stack ........................................")
     print(kept)
     print(vowel_count(f"banana {2}"))
     print(eat(f"owned {3}"))
 
     // scoped heap values: freed on every way out of their block
     let acc = 0
-    for (i in 0..2000) {
+    for (let i in 0..2000) {
         let name = f"n{i}"
         let big = int[3000]           // over 4 KiB: the big-block cache
         let pts = pt_t[3]

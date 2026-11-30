@@ -6,7 +6,7 @@
 # every binary prints the same result.
 set -e
 cd "$(dirname "$0")/.."
-sh compile.sh > /dev/null
+sh scripts/compile.sh > /dev/null
 
 flags=""
 while [ $# -gt 0 ] && [ "${1#-}" != "$1" ]; do flags="$flags $1"; shift; done

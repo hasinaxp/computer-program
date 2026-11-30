@@ -184,7 +184,7 @@ enum ast_kind_t
 
     AST_TUPLE_LIT,   // (a, b, c) - a tuple literal (an anonymous struct value)
     AST_DEFER,       // defer stmt   children: [stmt], run at scope exit
-    AST_FOR_IN,      // for (x in a..b) / for (x in arr)
+    AST_FOR_IN,      // for (let x in a..b) / for (let x in arr)
                      //   name = x; op = "range"|"array"
                      //   children: [start, end, body]  or  [array_expr, body]
     AST_ENUM,        // enum name { a, b = 4, c }  children: AST_FIELD with int_val
@@ -215,6 +215,7 @@ struct ast_node_t
     list_t<const char*> template_params; // empty => normal function / struct
     bool                is_lambda;
     bool                fs_view;  // AST_FSTRING passed to a param that only reads it
+    ast_node_t *        var_type; // AST_FOR_IN: the variable's type (AST_NOP op "let" / "let&" / "const let&" ...)
 };
 
 static ast_node_t * make_node(ast_kind_t kind, src_pos_t pos)

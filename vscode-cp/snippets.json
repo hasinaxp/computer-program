@@ -9,7 +9,7 @@
   "if else": { "prefix": "ife", "body": ["if (${1:cond})", "{", "\t$2", "}", "else", "{", "\t$0", "}"] },
   "while": { "prefix": "while", "body": ["while (${1:cond})", "{", "\t$0", "}"] },
   "for": { "prefix": "for", "body": ["for (let ${1:i} = 0; $1 < ${2:n}; $1++)", "{", "\t$0", "}"] },
-  "for in": { "prefix": "forin", "body": ["for (${1:x} in ${2:xs})", "{", "\t$0", "}"] },
+  "for in": { "prefix": "forin", "body": ["for (${1|let,let&,const let&|} ${2:x} in ${3:xs})", "{", "\t$0", "}"] },
   "match": { "prefix": "match", "body": ["match (${1:value})", "{", "\t${2:member}(${3:v}) => $4", "\telse => $0", "}"] },
   "switch": { "prefix": "switch", "body": ["switch (${1:value})", "{", "\tcase ${2:0}:", "\t\t$0", "\t\tbreak", "\tdefault:", "\t\tbreak", "}"] },
   "defer": { "prefix": "defer", "body": ["defer ${0:free(p)}"] },

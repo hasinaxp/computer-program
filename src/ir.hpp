@@ -183,7 +183,47 @@ static void leave_loop(genfn_t & g, bool has_continue)
     pop(g.continue_defer_base);
 }
 
-// for (v in args): the body once per argument, v a reference to it
+// the for-in variable, declared like C++'s range for (`in` for `:`). a reference
+// (let& x, const let& x, T& x, const T& x) is the element itself: the returned
+// local is it, set to the element's address each iteration. a value (let x,
+// const let x, T x) is a fresh copy per iteration: the returned hidden local gets
+// the element's address (by_addr) or the value itself (a range's counter), and the
+// body becomes { T x = #el; body }, so copies, conversions, moves and destruction
+// follow the usual declaration rules.
+static local_t * for_in_var(genfn_t & g, ast_node_t * node, type_t * elem, ast_node_t ** body, bool by_addr = true)
+{
+    ast_node_t * vt = node->var_type;
+    bool let = vt->kind == AST_NOP;
+    type_t * rt = let ? 0 : resolve_type(*g.sema, vt, g.bindings);
+    if (let ? strchr(vt->op, '&') != 0 : rt->kind == TYPE_REF)
+    {
+        if (!by_addr)
+            error_at(node->pos, "a range gives values, not references: use 'let %s' or 'int %s'", node->name, node->name);
+        type_t * want = !let ? rt->inner : str_eq(vt->op, "const let&") ? type_const(unconst(elem)) : elem;
+        if (!type_equal(unconst(want), unconst(elem)))
+            error_at(node->pos, "'%s' cannot refer to a '%s' element (use let& or a value type)",
+                     type_to_string(type_ref(want)), type_to_string(elem));
+        if (elem->is_const && !want->is_const)
+            error_at(node->pos, "the elements are const: use 'const let& %s'", node->name);
+        return add_local(g, node->name, type_ref(want), node->pos);
+    }
+    if (by_addr && needs_drop(*g.sema, elem))
+        error_at(node->pos, "'%s' would copy a '%s' (it has _on_destroy): use 'let& %s' or 'const let& %s'",
+                 node->name, type_to_string(elem), node->name, node->name);
+    local_t * hid = add_local(g, str_format("#el%d", new_label(g)), by_addr ? type_ref(elem) : elem, node->pos, true);
+    ast_node_t * var = make_node(AST_VAR, node->pos);
+    var->name = node->name;
+    if (let && str_eq(vt->op, "const let")) var->op = "const";
+    add_child(var, let ? make_node(AST_NOP, node->pos) : vt);
+    add_child(var, synth_ident(hid->name, node->pos));
+    ast_node_t * block = make_node(AST_BLOCK, node->pos);
+    add_child(block, var);
+    add_child(block, *body);
+    *body = block;
+    return hid;
+}
+
+// for (let v in args): the body once per argument, v a reference to it
 static void gen_pack_for(genfn_t & g, ast_node_t * node)
 {
     ast_node_t * body = node->children[1];
@@ -194,11 +234,11 @@ static void gen_pack_for(genfn_t & g, ast_node_t * node)
         int dbase = g.defers.count;
         int l_next = new_label(g);
         enter_loop(g, l_end, l_next);
-        type_t * t = g.inst->param_types[g.inst->pack_first + k];
-        local_t * var = add_local(g, node->name, type_ref(t), node->pos);
+        ast_node_t * b = body;
+        local_t * var = for_in_var(g, node, g.inst->param_types[g.inst->pack_first + k], &b);
         gen_addr(g, pack_elem(g, k, node->pos));
         emit_set_local(g, var->offset);
-        gen_stmt(g, body);
+        gen_stmt(g, b);
         leave_loop(g, true);
         emit(g, IR_LABEL, l_next);
         end_defers(g, dbase);
@@ -399,7 +439,7 @@ static void gen_switch(genfn_t & g, ast_node_t * node)
     free(body_labels.items);
 }
 
-// for (x in c) on anything but a range or a fixed array, python style:
+// for (let x in c) on anything but a range or a fixed array, python style:
 //   __iter__(c) gives an iterator (or c is one: it has __next__); each
 //   __next__(it) returns a pointer to the next element, null at the end, and
 //   x is a reference to it. no __iter__: __len__(c) and c[i] (operator[]
@@ -411,7 +451,7 @@ static void gen_for_iter(genfn_t & g, ast_node_t * node)
     push_scope(g);
     int dbase = g.defers.count;
     int l_next = new_label(g), l_end = new_label(g);
-    if (!is_lvalue_node(g, src)) // a temporary (for (p in split(s, " "))) lives through the loop
+    if (!is_lvalue_node(g, src)) // a temporary (for (let p in split(s, " "))) lives through the loop
     {
         ast_node_t * keep = make_node(AST_VAR, pos);
         keep->name = str_format("#src%d", l_next);
@@ -441,7 +481,7 @@ static void gen_for_iter(genfn_t & g, ast_node_t * node)
         if (pt->kind != TYPE_PTR)
             error_at(pos, "for-in: __next__ must return a pointer to the next element (null ends the loop), "
                      "not '%s'", type_to_string(pt));
-        local_t * var = add_local(g, node->name, type_ref(pt->inner), pos);
+        local_t * var = for_in_var(g, node, pt->inner, &body);
         emit(g, IR_LABEL, l_next);
         gen_expr(g, next);
         emit_set_local(g, var->offset);
@@ -468,7 +508,7 @@ static void gen_for_iter(genfn_t & g, ast_node_t * node)
         int l_cond = new_label(g);
         ast_node_t * elem = synth_op(AST_INDEX, 0, pos, src, synth_ident(idx->name, pos));
         type_t * et = infer_type(g, elem);
-        local_t * var = add_local(g, node->name, type_ref(et), pos);
+        local_t * var = for_in_var(g, node, et, &body);
         emit(g, IR_JMP, l_cond);
         int l_body = new_label(g);
         emit(g, IR_LABEL, l_body);
@@ -650,9 +690,9 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             int idx_tmp = alloc_temp(g, 8);   // array index
 
             int elem_size = 0, count = 0;
-            if (range) // for (i in a..b)
+            if (range) // for (let i in a..b)
             {
-                var = add_local(g, node->name, type_prim(TYPE_INT), node->pos);
+                var = for_in_var(g, node, type_prim(TYPE_INT), &body, false);
                 type_t * st = gen_expr(g, node->children[0]);
                 if (!is_int_family(st)) error_at(node->pos, "range bounds must be integers");
                 emit_set_local(g, var->offset);
@@ -660,10 +700,10 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
                 if (!is_int_family(et)) error_at(node->pos, "range bounds must be integers");
                 emit_set_local(g, end_tmp);
             }
-            else // for (x in arr): x is a reference to each element
+            else // for (let x in arr): x is a reference to each element
             {
                 type_t * at = infer_type(g, node->children[0]);
-                if (is_bytes(at)) // for (b in raw): each byte, as a char&
+                if (is_bytes(at)) // for (let b in raw): each byte, as a char&
                 {
                     type_t * arr = type_array(type_prim(TYPE_BYTE), at->strct->bytes_n);
                     at = at->is_const ? type_const(arr) : arr;
@@ -673,7 +713,7 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
                              "ranges (got '%s')", type_to_string(at));
                 elem_size = type_size(at->inner);
                 count = at->array_size;
-                var = add_local(g, node->name, type_ref(at->is_const ? type_const(at->inner) : at->inner), node->pos);
+                var = for_in_var(g, node, at->is_const ? type_const(at->inner) : at->inner, &body);
                 gen_addr(g, node->children[0]);
                 emit_set_local(g, end_tmp); // array base
                 emit(g, IR_PUSH_INT, 0);

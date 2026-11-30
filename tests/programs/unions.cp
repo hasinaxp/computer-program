@@ -35,7 +35,7 @@ result<float> ratio(char * s)              // `?` turns result<int>'s err into r
 
 option<int> find(int * a, int n, int x)
 {
-    for (i in 0..n) if (a[i] == x) return some(i)
+    for (let i in 0..n) if (a[i] == x) return some(i)
     return none
 }
 
@@ -54,7 +54,7 @@ describe(result<int> r) => match (r) { ok(v) => v, err(m) => -1 }
 int main()
 {
     shape shapes[4] = {circle(1.0), rect(2.0, 3.0), tri(4.0, 5.0), empty}
-    for (s in shapes) print(area(s))
+    for (let s in shapes) print(area(s))
     shape c = circle(1.5)
     grow(c)
     shape r = rect(1.0, 1.0)

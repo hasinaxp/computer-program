@@ -48,7 +48,7 @@ Contents
 **Keywords:** `if else while for return break continue struct let switch case
 default sizeof true false null template operator fn define defer enum
 const typedef int uint float char byte bool void bytes`.
-`in` is *not* a keyword: it is recognized in `for (x in ...)` and as the
+`in` is *not* a keyword: it is recognized in `for (let x in ...)` and as the
 binary operator `x in c` (8.9), and stays usable as a name. `import`, `from`
 and `as` aren't either: they only mean something at the start of a line
 followed by a string (2.1).
@@ -172,7 +172,7 @@ int main()
   Overloads from all of these join; on a tie the nearer one wins, so a
   module's private `_sq` never clashes with another file's `_sq`.
 - **Found by type, no prefix needed:** operators and special functions stay
-  global, so `a + b`, `for (x in v)`, `print(v)`, `len(v)` work on a module's
+  global, so `a + b`, `for (let x in v)`, `print(v)`, `len(v)` work on a module's
   types anywhere. A UFCS call `p.norm()` also searches the module that declares
   `p`'s struct; a plain call `norm(p)` does not.
 - **`match`** arms name union members bare or qualified:
@@ -358,7 +358,7 @@ hashes, addresses, fixed-width names and wire formats.
 - It converts implicitly to `char*`, `byte*` and `void*` (and their const
   forms), a view of its bytes, so std's string and memory functions accept it.
   A `const bytes<N>` only converts to the const forms.
-- `for (x in b)` walks its bytes as `byte&`.
+- `for (let& x in b)` walks its bytes as `byte&` (`let x`: copies).
 - An operator overload on `bytes<N>` takes priority over the built-in `==`.
 
 ```c
@@ -375,7 +375,7 @@ bytes<16> name = "bob"           // zero padded
 print(name)                      // bob: a const char* view
 memcpy(name, "alice", 5)         // a char* view: writes into name
 
-int checksum(bytes<4> b) { int s = 0; for (x in b) s += x; return s }  // by value
+int checksum(bytes<4> b) { int s = 0; for (let x in b) s += x; return s }  // by value
 bytes<2> bad = "abc"             // error: the string is 3 bytes: it doesn't fit bytes<2>
 ```
 
@@ -869,7 +869,7 @@ int vowels(char * s) {                   // only reads s: callers pass temporari
     return n
 }
 
-for (i in 0..1000000) {
+for (let i in 0..1000000) {
     print(f"row {i}")                    // temporary: no alloc, nothing to free
     let v = vowels(f"name {i}")          // temporary too
 }
@@ -910,19 +910,45 @@ an error; shadowing a name from an outer scope is allowed.
 - an empty `cond` means forever;
 - `continue` jumps to `inc`.
 
-**`for (i in a..b)`:**
-- `i` is a fresh `int`, initialized to `a`;
-- `b` is evaluated **once**, before the first iteration;
-- the loop runs while `i < b`, and `i += 1` after each iteration (also on
-  `continue`);
-- assigning to `i` in the body affects the iteration.
+**`for (decl in ...)`:** C++'s range for, with `in` for `:`. The variable's
+declaration is required, because it says how each element is taken:
 
-**`for (x in arr)`:**
-- on a fixed-size array: its address is evaluated once, `x` is a
-  **reference** to `arr[k]` for k = 0..n-1, n is the compile-time length;
+| written | `x` is | like C++ |
+|---|---|---|
+| `for (let x in c)` | a fresh **copy** of each element (writable, changes stay local) | `auto x` |
+| `for (const let x in c)` | a read only copy | `const auto x` |
+| `for (let& x in c)` | a **reference** to the element: writes change `c` | `auto & x` |
+| `for (const let& x in c)` | a read only reference: no copy | `const auto & x` |
+| `for (T x in c)`, `for (T& x in c)`, `for (const T& x in c)` | the same, with the type named; a value `T` converts each element | `T x`, ... |
+
+```c
+int xs[3] = {1, 2, 3}
+for (let x in xs) x *= 10          // xs unchanged: x is a copy
+for (let& x in xs) x *= 10         // xs is {10, 20, 30}
+for (const let& s in names) print(s)
+for (float f in xs) print(f / 4.0) // each int converted
+for (i in xs) ...                  // error: for-in needs the variable's type
+```
+
+- A copy follows the rules of `T x = element`: an element type with
+  `_on_destroy` can't be copied (use `let&` / `const let&`).
+- A reference keeps the element's constness, like `auto&`: `let&` over const
+  elements is a const reference; a named `T&` over them is an error (`const T&`).
+
+**`for (let i in a..b)`:**
+- the range's values are `int`s, so `i` is a value (`let i`, `int i`,
+  `float i`...; a reference is an error);
+- `b` is evaluated **once**, before the first iteration;
+- the loop runs while the hidden counter is `< b`, adding 1 after each
+  iteration (also on `continue`); `i` is a copy of it, so assigning to `i`
+  does not change the iteration.
+
+**`for (decl x in arr)`:**
+- on a fixed-size array: its address is evaluated once, `x` is taken from
+  `arr[k]` for k = 0..n-1, n is the compile-time length;
 - on anything else, the iteration protocol of 8.9 (`__iter__` / `__next__`,
-  or `__len__` + `operator[]`). `x` is again a reference.
-- A temporary (`for (p in split(s, " "))`) is kept alive until the loop ends.
+  or `__len__` + `operator[]`), each element taken as `decl` says.
+- A temporary (`for (const let& p in split(s, " "))`) is kept alive until the loop ends.
 
 **`switch (e)`:**
 - `e` must be an integer kind or a pointer. A `char*` scrutinee compares with
@@ -1019,9 +1045,9 @@ for (let i = 0; i < 10; i++)
 }
 for (;;) { if (done()) break }   // an empty condition loops forever
 
-for (i in 0..5) print(i)     // 0 1 2 3 4: the end is evaluated once
+for (let i in 0..5) print(i)     // 0 1 2 3 4: the end is evaluated once
 int xs[4] = {1, 2, 3, 4}
-for (x in xs) x *= 10        // x is a reference: xs is {10, 20, 30, 40}
+for (let& x in xs) x *= 10        // x is a reference: xs is {10, 20, 30, 40}
 ```
 
 `switch`:
@@ -1288,7 +1314,7 @@ let add = (int a, int b) => a + b       // a lambda (no captures)
 fn(int, int) -> int op = add
 print(op(2, 3))                         // 5
 
-void each(int * a, int n, fn(int) -> void visit) { for (i in 0..n) visit(a[i]) }
+void each(int * a, int n, fn(int) -> void visit) { for (let i in 0..n) visit(a[i]) }
 each(xs, 3, (int v) => print(v))        // 4 9 2
 
 struct button_t { char * label; fn(int) -> int on_click }
@@ -1306,12 +1332,12 @@ lost, and there are no `va_start` / `va_arg` / format strings to get wrong.
 |---|---|
 | `args.len` | how many extra arguments came: a compile-time `int` |
 | `args.values[k]` | the k-th one, with its own type (`k` a constant; also `args[k]`) |
-| `for (v in args)` | the body runs once per argument, `v` a `T&` of that argument's type; `break` / `continue` work |
+| `for (let& v in args)` | the body runs once per argument, `v` a `T&` of that argument's type (`let v`: a copy, `const let& v`: read only); `break` / `continue` work |
 | `args.values` as an array | a stack array `T[len]`: a run-time index `args.values[i]`, or passing it on. Only when every argument has the same type (zero arguments: an empty `int` array) |
 
 - **How it compiles:** each distinct call shape (the extra arguments' types)
   compiles its own copy of the function, like a template. That makes it zero
-  cost, and `for (v in args)` resolves overloads per element.
+  cost, and `for (let v in args)` resolves overloads per element.
 - **Passing:** extra arguments pass **by value**. Arrays decay to pointers and
   `const` drops (they are copies). Writing to `v` changes the copy, not the
   caller's variable.
@@ -1328,7 +1354,7 @@ lost, and there are no `va_start` / `va_arg` / format strings to get wrong.
 int sum(...nums)                      // one type: nums.values is an array
 {
     int s = 0
-    for (i in 0..nums.len) s += nums.values[i]
+    for (let i in 0..nums.len) s += nums.values[i]
     return s
 }
 sum(1, 2, 3)                          // 6
@@ -1337,14 +1363,14 @@ sum()                                 // 0
 void describe(char * label, ...args)  // mixed types: unrolled per argument
 {
     print(label, args.len)
-    for (v in args) print("  ", v)    // v is int, then float, then char*, ...
+    for (let v in args) print("  ", v)    // v is int, then float, then char*, ...
 }
 describe("mixed", 1, 2.5, "three", true)
 
 float avg(float first, ...rest)
 {
     float s = first
-    for (v in rest) s += v            // int and float both add into s
+    for (let v in rest) s += v            // int and float both add into s
     return s / (rest.len + 1)
 }
 
@@ -1462,8 +1488,8 @@ virtual and a call that the optimizer inlines costs what the body costs.
 
 | written | calls | notes |
 |---|---|---|
-| `for (x in c)` | `it = __iter__(c)`, then `__next__(it)` until null | `__next__` returns a **pointer** to the next element, `null` at the end; `x` is a reference to it. Without `__iter__`, a `c` with `__next__` is the iterator and is advanced in place. |
-| `for (x in c)` (no `__iter__` / `__next__`) | `__len__(c)` once, then `c[i]` for i = 0..len-1 | the sequence protocol: `operator[]` must return a pointer |
+| `for (let x in c)` | `it = __iter__(c)`, then `__next__(it)` until null | `__next__` returns a **pointer** to the next element, `null` at the end; `x` is taken from it (`let&`: a reference). Without `__iter__`, a `c` with `__next__` is the iterator and is advanced in place. |
+| `for (let x in c)` (no `__iter__` / `__next__`) | `__len__(c)` once, then `c[i]` for i = 0..len-1 | the sequence protocol: `operator[]` must return a pointer |
 | `x in c` | `__contains__(c, x)` | at the precedence of `<`. `c` is evaluated first. Not on a new line (that starts a statement). |
 | `if (c)`, `while (c)`, `!c`, `c && d`, `c ? a : b` | `__bool__(c)`, else `__len__(c) != 0` | `&&` / `\|\|` short circuit. A declared `operator&&` / `operator!` wins. A struct with neither is an error. |
 | `len(c)` | `__len__(c)` | |
@@ -1475,7 +1501,7 @@ The rest of python's list already has a form: `a[i]` is `operator[]`, `f(x)`
 on a struct is `operator()`, `==` / `<` / `+` ... are `operator==` ... (6.8),
 and the destructor is `_on_destroy` (9.7).
 
-std gives strings (`for (c in s)` walks the chars, `"ab" in s`, `'a' in s`),
+std gives strings (`for (let c in s)` walks the chars, `"ab" in s`, `'a' in s`),
 `vec_t` (iterate, `in`, `len`, truth, prints as `[1, 2]`) and `map_t`
 (iterates its keys, `in`, `len`, truth, prints as `{"a": 1}`) these.
 
@@ -1483,23 +1509,23 @@ std gives strings (`for (c in s)` walks the chars, `"ab" in s`, `'a' in s`),
 struct deck_t { int cards[52]; int n }
 int    __len__(deck_t & d) => d.n
 int *  operator[](deck_t & d, int i) => &d.cards[i]          // with __len__: for-in works
-bool   __contains__(deck_t & d, int c) { for (x in d) if (x == c) return true; return false }
+bool   __contains__(deck_t & d, int c) { for (let x in d) if (x == c) return true; return false }
 char * __str__(deck_t & d) => f"deck of {d.n}"
 
 struct countdown_t { int at; int cur }                       // an iterator: values it makes itself
 int * __next__(countdown_t & c) { if (c.at <= 0) return null; c.cur = c.at; c.at--; return &c.cur }
 
 deck_t d = {{5, 3, 9}, 3}
-for (c in d) c *= 10          // c is a reference: d.cards is {50, 30, 90, ...}
+for (let& c in d) c *= 10          // c is a reference: d.cards is {50, 30, 90, ...}
 print(30 in d, len(d), d)     // true 3 deck of 3
 if (d) print("not empty")     // __len__(d) != 0
-for (v in countdown_t{3, 0}) print(v)   // 3 2 1
+for (let v in countdown_t{3, 0}) print(v)   // 3 2 1
 
 let v = vec_t<int>{}
 v.push(1); v.push(4)
-for (x in v) x += 1           // [2, 5]
+for (let& x in v) x += 1           // [2, 5]
 print(v, 5 in v, len(v))      // [2, 5] true 2
-for (ch in "hello") if (ch == 'l') print("l")
+for (let ch in "hello") if (ch == 'l') print("l")
 ```
 
 ## 9. Initialization and storage
@@ -1664,11 +1690,11 @@ block) is not caught, and corrupts the heap as in C. The runtime check
 ```c
 struct pt_t { int x; int y }
 
-int total(int * a, int n) { let t = 0; for (i in 0..n) t += a[i]; return t }
+int total(int * a, int n) { let t = 0; for (let i in 0..n) t += a[i]; return t }
 char * label(int i) => f"item {i}"          // returned: the caller owns it
 
 int main() {
-    for (i in 0..1000000) {
+    for (let i in 0..1000000) {
         let name = f"arthur {i}"            // freed at the end of each iteration
         let data = int[10000]               // zeroed, freed at the end of the iteration
         let pts  = pt_t[4]
@@ -1733,7 +1759,7 @@ The pointer itself can still move.
   By-value `T` drops it, because the parameter is a copy.
 
 ```c
-int sum(const int * p, int n) { int s = 0; for (i in 0..n) s += p[i]; return s }
+int sum(const int * p, int n) { int s = 0; for (let i in 0..n) s += p[i]; return s }
 void scale(vec2_t & v, float k) { v.x *= k; v.y *= k }
 
 int buf[4] = {1, 2, 3, 4}
@@ -1844,7 +1870,7 @@ in both builds (see 11.4).
 ```c
 int main(int argc, char ** argv)    // or int main() / void main()
 {
-    for (i in 0..argc) print(argv[i])
+    for (let i in 0..argc) print(argv[i])
     if (argc < 2) exit(2)           // exit code 2 (stdout is flushed first)
     return 0                        // the exit code
 }

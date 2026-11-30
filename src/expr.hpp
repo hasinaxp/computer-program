@@ -1118,7 +1118,7 @@ static void emit_bounds_check(genfn_t & g, int size, src_pos_t pos)
 //
 // inside `f(int a, ...args)`: args.len is a constant, args.values[k] (k a
 // constant) is the k-th extra argument with its own type, and
-// for (v in args) is unrolled once per argument. args.values used as an
+// for (let v in args) is unrolled once per argument. args.values used as an
 // array (a run-time index, or passed on) needs all arguments of one type.
 
 static bool is_pack_ident(genfn_t & g, ast_node_t * n)
@@ -1166,7 +1166,7 @@ static type_t * gen_pack_array(genfn_t & g, src_pos_t pos)
     for (int k = 1; k < n; k++)
         if (!type_equal(in->param_types[in->pack_first + k], et))
             error_at(pos, "'%s.values' as an array needs arguments of one type (got '%s' and '%s'): "
-                     "index it with a constant, or use for (v in %s)", in->pack_name, type_to_string(et),
+                     "index it with a constant, or use for (let v in %s)", in->pack_name, type_to_string(et),
                      type_to_string(in->param_types[in->pack_first + k]), in->pack_name);
     type_t * at = type_array(et, n);
     int tmp = alloc_temp_of(g, at);
@@ -1800,7 +1800,7 @@ static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
             }
             if (is_pack_ident(g, node))
                 error_at(node->pos, "'%s' is the function's ...pack: use %s.len, %s.values[i] "
-                         "or for (v in %s)", node->name, node->name, node->name, node->name);
+                         "or for (let v in %s)", node->name, node->name, node->name, node->name);
             constant_t * c = find_constant(*g.sema, node->name); // enum member
             if (c)
             {

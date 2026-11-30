@@ -13,9 +13,9 @@ int pow_int(int b, int e)
 int table_sum(int n)                       // a local array, a loop, a struct
 {
     int t[8] = {0}
-    for (i in 0..8) t[i] = i * i
+    for (let i in 0..8) t[i] = i * i
     int s = 0
-    for (i in 0..n) s += t[i % 8]
+    for (let i in 0..n) s += t[i % 8]
     return s
 }
 

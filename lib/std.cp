@@ -143,7 +143,7 @@ int process_spawn(const char * path, ...args)
     char ** argv = (char **)alloc(8 * (args.len + 2))
     argv[0] = (char *)path
     int i = 1
-    for (v in args) { const char * s = v; argv[i] = (char *)s; i++ }
+    for (const let& v in args) { const char * s = v; argv[i] = (char *)s; i++ }
     __out_sync()                                    // output so far comes before the child's
     if (__windows()) { let child = __win_spawn(argv); free((char *)argv); return child }
 
@@ -1166,7 +1166,7 @@ void print(...args)
 {
     __sb_t b = {0}
     bool first = true
-    for (v in args) { if (!first) __sb_char(b, ' '); first = false; __sb_hole(b, v) }
+    for (let& v in args) { if (!first) __sb_char(b, ' '); first = false; __sb_hole(b, v) }
     __sb_line(b, 1)
 }
 
@@ -1175,7 +1175,7 @@ void print<int fd>(...args)
 {
     __sb_t b = {0}
     bool first = true
-    for (v in args) { if (!first) __sb_char(b, ' '); first = false; __sb_hole(b, v) }
+    for (let& v in args) { if (!first) __sb_char(b, ' '); first = false; __sb_hole(b, v) }
     __sb_line(b, fd)
 }
 
@@ -1579,7 +1579,7 @@ float parse_float(const char * s)
 
 // ---- vec_t<T>: a growable array ----------------------------------------------------
 //     let v = vec_t<int>{}       v.push(3)    v[0] = 4    v.count    v.pop()
-//     for (x in v) x *= 2         `3 in v`     len(v)     if (v)     print(v)
+//     for (let& x in v) x *= 2         `3 in v`     len(v)     if (v)     print(v)
 // it frees its buffer when it goes out of scope (it has _on_destroy, so a copy
 // out of a local moves it). elements are copied in and out as plain bytes:
 // they are not destroyed with it (free strings with free_all).
@@ -1694,7 +1694,7 @@ char * join(vec_t<char *> & parts, const char * sep)
 // ---- map_t<K, V>: a hash map ---------------------------------------------------------
 //     let m = map_t<char *, int>{}    m.set("a", 1)    m["b"] += 2    m.get("a") (a V*, null
 //     when missing)    m.has("a")    m.remove("a")    m.count
-//     for (k in m) print(k, m[k])     `k in m`    len(m)    if (m)    print(m)
+//     for (let k in m) print(k, m[k])     `k in m`    len(m)    if (m)    print(m)
 // string keys are copied in (and freed with the map). other key types work when
 // they have `uint __hash__(K)` and `==` (or `bool key_eq(K, K)`).
 
@@ -1801,7 +1801,7 @@ template<K, V> bool remove(map_t<K, V> & m, K key)
 // len() __len__, `x in c` __contains__, print and f-strings __str__, and a
 // struct in a condition __bool__ (or __len__ != 0).
 
-// strings: for (c in s) gives each char; "ab" in s and 'a' in s search s
+// strings: for (let c in s) gives each char; "ab" in s and 'a' in s search s
 struct __str_iter_t { const char * at }
 __str_iter_t __iter__(const char * s) => __str_iter_t{s}
 const char * __next__(__str_iter_t & it)

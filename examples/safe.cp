@@ -6,7 +6,7 @@ int main()
 {
     int a[4] = {1, 2, 3, 4}
     let sum = 0
-    for (x in a) sum += x
+    for (let x in a) sum += x
     print(f"sum = {sum}")
 
     let oops = 7

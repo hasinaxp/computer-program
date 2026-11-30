@@ -1,7 +1,7 @@
 int main()
 {
     float xs[12] = {-1e5, -7.5, -3.14159, -1.0, -0.5, -1e-10, 0.0, 0.3, 1.0, 2.5, 100.0, 123456.789}
-    for (i in 0..12)
+    for (let i in 0..12)
     {
         let x = xs[i]
         print(f"{x:.12} {sin(x):.12} {cos(x):.12} {atan(x):.12} {floor(x):.12} {ceil(x):.12} {round(x):.12}")

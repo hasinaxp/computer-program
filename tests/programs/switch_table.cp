@@ -62,9 +62,9 @@ int sparse(int x) // too sparse for a table: compares
 
 int main()
 {
-    for (i in -4..7) print(f"{i} -> {classify(i)}")
+    for (let i in -4..7) print(f"{i} -> {classify(i)}")
     print(classify(-9223372036854775807 - 1), classify(9223372036854775807))
-    for (k in 8..16) print(f"u{k} -> {no_default((uint)k)}")
+    for (let k in 8..16) print(f"u{k} -> {no_default((uint)k)}")
     print(no_default((uint)-1), no_default(18446744073709551615u))
     print(letter('a'), letter('c'), letter('d'), letter('f'), letter('g'), letter('A'))
     print(sparse(100), sparse(5), sparse(1000000))

@@ -22,7 +22,7 @@ struct ivec_t { int items[N]; int len }
 int * operator [] (ivec_t & v, int i) => &v.items[i]
 const int * operator [] (const ivec_t & v, int i) => &v.items[i]
 void operator += (ivec_t & v, int x) { v.items[v.len] = x; v.len++ }
-int  operator () (ivec_t & v, int scale) { int s = 0; for (i in 0..v.len) s += v.items[i] * scale; return s }
+int  operator () (ivec_t & v, int scale) { int s = 0; for (let i in 0..v.len) s += v.items[i] * scale; return s }
 
 struct flag_t { bool on }
 flag_t operator && (flag_t a, flag_t b) { flag_t r = {a.on && b.on}; return r }
@@ -35,7 +35,7 @@ count_t operator + (count_t a, int b) { count_t r = {a.n + b}; return r }
 int sum(const int * p, int n)
 {
     int s = 0
-    for (i in 0..n) s += p[i]
+    for (let i in 0..n) s += p[i]
     return s
 }
 

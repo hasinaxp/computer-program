@@ -1048,13 +1048,33 @@ static ast_node_t * parse_statement(parser_t & p)
 
     if (match_kw(p, "for"))
     {
-        // for (x in 0..10)  /  for (x in arr)
-        if (is_punct(p, "(") && peek(p, 1).kind == TOK_IDENT
-            && peek(p, 2).kind == TOK_IDENT && str_eq(peek(p, 2).text, "in"))
+        // for (let x in 0..10)  /  for (const T & x in arr): `in` before any `;` or `=`
+        int k = 1, depth = 0;
+        for (; is_punct(p, "(") && cur(p).kind != TOK_EOF; k++)
+        {
+            token_t & t = peek(p, k);
+            if (t.kind == TOK_EOF || tok_is_punct(t, ";") || tok_is_punct(t, "=")) { k = 0; break; }
+            if (tok_is_punct(t, "(") || tok_is_punct(t, "[")) depth++;
+            if (tok_is_punct(t, ")") || tok_is_punct(t, "]")) { if (--depth < 0) { k = 0; break; } }
+            if (depth == 0 && t.kind == TOK_IDENT && str_eq(t.text, "in") && peek(p, k - 1).kind == TOK_IDENT) break;
+        }
+        if (k > 0 && is_punct(p, "("))
         {
             ast_node_t * n = make_node(AST_FOR_IN, pos);
             advance(p); // (
             p.paren_depth++;
+            if (k == 2)
+                error_at(cur(p).pos, "for-in needs the variable's type, like C++'s range for: "
+                         "for (let %s in ...), let& (a reference), const let& or a type (int %s)",
+                         cur(p).text, cur(p).text);
+            if (is_kw(p, "let") || (is_kw(p, "const") && tok_is_kw(peek(p, 1), "let")))
+            {
+                bool c = match_kw(p, "const");
+                advance(p); // let
+                n->var_type = make_node(AST_NOP, pos);
+                n->var_type->op = match_punct(p, "&") ? (c ? "const let&" : "let&") : (c ? "const let" : "let");
+            }
+            else n->var_type = parse_type(p);
             n->name = expect_ident(p);
             advance(p); // in
             ast_node_t * first = parse_ternary(p);

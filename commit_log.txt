@@ -1,29 +1,28 @@
-modules: import "x" [as y] / from "x" import a, b, x.name qualified access, _private names
+scripts/: build scripts moved here; scripts/install.sh
 
-- every file is a module. import "x" loads x.cp once (next to the file, then --lib,
-  then <compiler>/lib; cycles fine) and binds x (or `as y`); its top-level names are
-  x.name: functions, structs, enums + members, union members, globals, typedefs,
-  defines. from "x" import a, b also makes them usable unqualified.
-- names starting with _ are private to their module (x._f and from-importing _f are
-  errors); __special__ functions and _on_destroy stay public.
-- the parser prefixes a module's top-level names ("geometry.dist"); operators and
-  special functions stay global so they are found by type across modules.
-- sema lookups (functions, globals, constants, structs, enums, typedefs, variants)
-  resolve a bare name from the current file: its module's own, then from-imports,
-  then global. overload sets from all of these join; ties go to the nearest scope.
-  UFCS p.f() also searches the module that declares p's struct.
-- preprocessor: alias.name becomes one qualified identifier (also inside f-string
-  holes); private names checked there; module defines are module.NAME.
-- match arms name union members bare or qualified; `?` maps members by bare name.
-- errors: "did you mean geometry.dist?" for names only a module has; a local can't
-  take an imported module's name; include is removed (error points at import).
-- module paths: "../x" and "dir/x" work (.cp optional).
-- lib/thread.cp, net.cp, time.cp are plain modules now (no include "std");
-  time's to_str(datetime_t) is __str__. examples and tests use thread.spawn, ...
-- tests: programs/modules.cp (+ mods/geometry.cp, mods/parity.cp: a cycle),
-  errors/module_private, module_private_from, module_shadow, module_unqualified,
-  include_removed.
-- docs: manual section 2 is now "Modules and macros"; README "Modules" section and
-  the time/net/thread examples.
-- vscode-cp: import/from/as highlighting, snippets, hover docs; import "..." path
-  completion; module.<names> completion; imported files feed go-to-definition.
+- compile.sh / compile.bat moved to scripts/ (still run from the project folder).
+- scripts/install.sh: must be run from the project folder; builds cpc and symlinks
+  $BIN_DIR/cpc (default /usr/local/bin, sudo if not writable) -> ./cpc, so lib/ is
+  found via the real binary path and rebuilds update the installed compiler.
+- README: build commands and project structure point at scripts/.
+- tests/run_tests.sh, bench/run.sh: call scripts/compile.sh.
+
+for-in declares its variable like C++'s range for (`in` for `:`); the type is required
+- for (let x in c) / const let x / T x: a fresh copy per iteration (T converts);
+  for (let& x in c) / const let& x / T& x / const T& x: a reference to the element.
+  let& keeps the element's constness; a named T& must match (const T& for const).
+  for (x in c) is an error asking for the type; a..b ranges give values only.
+- parser: the for (...) header is a for-in when `name in` comes before any `;` / `=`;
+  the declared type is kept on ast_node_t::var_type.
+- ir: for_in_var() binds the variable for all four loop kinds (range, array/bytes,
+  __iter__/__next__ or __len__/[], variadic pack). values become { T x = #el; body }
+  so copies, conversions and destruction use the normal declaration rules; copying
+  an element with _on_destroy is an error naming let& / const let&.
+- range counters are hidden: assigning to i no longer changes the iteration.
+- codegen_opt fixes (were latent; value loops exposed them):
+  - a promoted cell is live through the next instruction, so a copy's source and
+    target split structs never share registers (r12/r13 swapped and clobbered).
+  - gen_copy_sra: a source address in a register the split target owns is moved
+    to a scratch register before the fields are written.
+- every .cp, README, manual (for-in section rewritten as a table), vscode snippet
+  and go-to-definition updated; tests/errors/for_in_untyped, for_in_range_ref.

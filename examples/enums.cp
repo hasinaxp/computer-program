@@ -23,13 +23,13 @@ int main()
 
     // for-in over a range (half open: monday..friday is mon, tue, wed, thu)
     let total = 0
-    for (d in monday..friday) total += d
+    for (let d in monday..friday) total += d
     print(f"sum mon..thu = {total}")
 
     // for-in over an array: the loop variable is a reference
     float temps[4] = {21.5, 23.0, 19.25, 22.75}
-    for (t in temps) t *= 2.0
-    for (t in temps) putstr(f"{t:8.2}")   // width 8, 2 decimals
+    for (let& t in temps) t *= 2.0
+    for (let t in temps) putstr(f"{t:8.2}")   // width 8, 2 decimals
     print("")
 
     // more format specs

@@ -17,7 +17,7 @@ template<T> void push(stack_t<T> & s, T v) { s.items[s.count] = v; s.count++ }
 int apply(binop_t f, id_t a, id_t b) => f(a, b)
 float length2(vec3_t v) => v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
 void greet(cstr who) { print(f"hello {who}") }
-int sum_x(pos_ptr p, int n) { int s = 0; for (i in 0..n) s += p[i].x; return s }
+int sum_x(pos_ptr p, int n) { int s = 0; for (let i in 0..n) s += p[i].x; return s }
 
 int main()
 {

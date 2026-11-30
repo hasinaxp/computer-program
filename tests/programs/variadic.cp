@@ -6,31 +6,31 @@ char * to_str(pt_t & p) => f"({p.x}, {p.y})"
 int sum(...nums)                      // one type: args.values is a real array
 {
     int s = 0
-    for (i in 0..nums.len) s += nums.values[i]
+    for (let i in 0..nums.len) s += nums.values[i]
     return s
 }
 
 void describe(char * label, ...args)  // mixed types: unrolled per argument
 {
     print(label, args.len)
-    for (v in args) print("  ", v)
+    for (let v in args) print("  ", v)
 }
 
 float avg(float first, ...rest)
 {
     float s = first
-    for (v in rest) s += v
+    for (let v in rest) s += v
     return s / (rest.len + 1)
 }
 
 int count_up(...xs)
 {
     int n = 0
-    for (v in xs) { if (v < 0) continue; if (v > 100) break; n++ }
+    for (let v in xs) { if (v < 0) continue; if (v > 100) break; n++ }
     return n
 }
 
-void bump(...xs) { for (v in xs) v++ ; print(xs.values[0]) }   // v aliases the copy
+void bump(...xs) { for (let& v in xs) v++ ; print(xs.values[0]) }   // v aliases the copy
 
 int main()
 {

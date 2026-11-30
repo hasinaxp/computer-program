@@ -22,7 +22,7 @@ int main()
     process(true)
     print("---")
 
-    for (i in 0..3)
+    for (let i in 0..3)
     {
         defer print(f"  end of iteration {i}")   // per iteration scope
         print(f"iteration {i}")

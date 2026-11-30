@@ -17,7 +17,7 @@ int main()
 
     // vec
     let v = vec_t<int>{}
-    for (i in 0..100) v.push((i * 37) % 101)
+    for (let i in 0..100) v.push((i * 37) % 101)
     v.sort()
     print(f"{v.count} {v[0]} {v[1]} {v[99]} {v.last()} {v.pop()} {v.count}")
     v.insert(0, -5)
@@ -35,17 +35,17 @@ int main()
     // map
     let m = map_t<char *, int>{}
     let text = split("the cat and the hat and the bat", " ")
-    for (i in 0..text.count) m[text[i]] += 1
+    for (let i in 0..text.count) m[text[i]] += 1
     text.free_all()
     print(f"{m.count} the={*m.get("the")} and={m.get("and", 0)} dog={m.get("dog", -1)} {m.has("cat")} {m.has("dog")}")
     m.remove("the")
     print(f"{m.count} {m.has("the")} {m.get("hat", 0)}")
     let big = map_t<int, int>{}
-    for (i in 0..10000) big.set(i * 7, i)
+    for (let i in 0..10000) big.set(i * 7, i)
     let ok = true
-    for (i in 0..10000) if (big.get(i * 7, -1) != i) ok = false
-    for (i in 0..5000) big.remove(i * 14)
-    for (i in 0..10000) if (big.has(i * 7) != (i % 2 == 1)) ok = false
+    for (let i in 0..10000) if (big.get(i * 7, -1) != i) ok = false
+    for (let i in 0..5000) big.remove(i * 14)
+    for (let i in 0..10000) if (big.has(i * 7) != (i % 2 == 1)) ok = false
     print(f"{big.count} {ok}")
     print(v[500])
     return 0

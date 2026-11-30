@@ -8,7 +8,7 @@
 set -e
 cd "$(dirname "$0")/.."
 
-sh compile.sh > /dev/null
+sh scripts/compile.sh > /dev/null
 mkdir -p build
 
 # the dynlib example needs its plugin; build it if a c compiler is around

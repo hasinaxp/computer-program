@@ -16,7 +16,7 @@ int, v2 pairish(int k) { v2 v = {(float)k, (float)(k * 2)}; return k + 1, v }
 int g_counter
 v2 g_vec = {1.0, 2.0}
 
-int sum_arr(arr_s s) { let t = 0; for (x in s.a) t += x; return t }
+int sum_arr(arr_s s) { let t = 0; for (let x in s.a) t += x; return t }
 
 void touch(v2 * p) { p->x = p->x + 100.0 }
 

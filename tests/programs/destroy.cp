@@ -50,14 +50,14 @@ int main()
         print(p.n + q.x)
     }
     print("loop:")
-    for (i in 0..3)
+    for (let i in 0..3)
     {
         res r = make(30 + i)
         if (i == 1) continue
         if (i == 2) break
     }
     print("conditional:")
-    for (i in 0..2)
+    for (let i in 0..2)
     {
         res r = make(40 + i)
         if (i == 0) take(r)                // moved on one path: destroyed only on the other

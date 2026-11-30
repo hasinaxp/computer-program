@@ -43,7 +43,7 @@ int main()
 
     float arr[5] = {1.0, 2.0, 3.0, 4.0, 5.0}
     float sum = 0.0
-    for (v in arr) { v = v * v; sum += v }
+    for (let& v in arr) { v = v * v; sum += v }
     show("sum", sum)
     show("arr4", arr[4])
 

@@ -20,13 +20,14 @@ Targets **Linux x64** (static ELF, talks to the kernel via raw syscalls) and
 ## Building the compiler
 
 ```sh
-sh compile.sh            # g++ -std=c++14 -O2 -o cpc main.cpp
+sh scripts/compile.sh    # g++ -std=c++14 -O2 -o cpc main.cpp
+sh scripts/install.sh    # build + symlink cpc into /usr/local/bin (BIN_DIR=... to change)
 sh tests/run_tests.sh    # every example + test program, optimized and -O0, diffed
 sh bench/run.sh          # cpc vs gcc -O0/-O1/-O2: time and peak memory
 ```
 
-Any C++14 compiler works (`CXX=clang++ sh compile.sh`). On Windows, build
-`main.cpp` with MinGW g++ or clang (`compile.bat` does it with clang++); the compiler runs anywhere, and `--target`
+Any C++14 compiler works (`CXX=clang++ sh scripts/compile.sh`). On Windows, build
+`main.cpp` with MinGW g++ or clang (`scripts\compile.bat` does it with clang++); the compiler runs anywhere, and `--target`
 picks what it produces:
 
 ```sh
@@ -168,15 +169,15 @@ leave it. (Not allowed to `return` from inside a defer.)
 ### for-in loops
 
 ```c
-for (i in 0..n)  print(i)      // half open range
-for (x in arr)   x *= 2        // fixed arrays; x is a REFERENCE to the element
-for (x in v)     x *= 2        // anything with __iter__ / __next__ (vec_t, map_t keys, strings)
+for (let i in 0..n)  print(i)      // half open range
+for (let& x in arr)  x *= 2        // fixed arrays; x is a REFERENCE to the element
+for (let& x in v)    x *= 2        // anything with __iter__ / __next__ (vec_t, map_t keys, strings)
 ```
 
 ### Special functions (python style)
 
 Like operator overloading, plain functions with reserved names hook a type
-into the syntax: `for (x in c)` → `__iter__` / `__next__` (or `__len__` +
+into the syntax: `for (let x in c)` → `__iter__` / `__next__` (or `__len__` +
 `operator[]`), `x in c` → `__contains__`, `if (c)` / `!c` / `&&` →
 `__bool__` (or `__len__ != 0`), `len(c)` → `__len__`, `print(c)` / `f"{c}"` →
 `__str__`, `hash(k)` → `__hash__`. They inline like any call.
@@ -188,10 +189,10 @@ int * __next__(range_t & r) { if (r.at >= r.end) return null; r.cur = r.at; r.at
 struct bag_t { int items[8]; int n }
 int    __len__(bag_t & b) => b.n
 int *  operator[](bag_t & b, int i) => &b.items[i]
-bool   __contains__(bag_t & b, int x) { for (y in b) if (y == x) return true; return false }
+bool   __contains__(bag_t & b, int x) { for (let y in b) if (y == x) return true; return false }
 char * __str__(bag_t & b) => f"bag of {b.n}"
 
-for (e in range_t{0, 7, 0}) print(e)        // 0 2 4 6
+for (let e in range_t{0, 7, 0}) print(e)        // 0 2 4 6
 bag_t b = {{4, 8}, 2}
 print(8 in b, len(b), b, b ? "full" : "empty")   // true 2 bag of 2 full
 let names = vec_t<char *>{}
@@ -455,7 +456,7 @@ let counts = map_t<char *, int>{}
 let line = read_line()                   // null at the end of input
 defer free(line)
 let words = split(line, " ")             // a vec_t<char *>
-for (i in 0..words.count) counts[words[i]] += 1
+for (let i in 0..words.count) counts[words[i]] += 1
 words.free_all()                         // split's strings; the vec frees itself
 print(counts.get("the", 0))
 
@@ -471,9 +472,9 @@ print(v[0], v.count, sqrt(abs(v[0])) * PI)
 void log(char * tag, ...args)          // each extra argument keeps its own type
 {
     print<2>(tag, args.len, "values:")
-    for (v in args) print<2>("  ", v)  // unrolled per argument: v is int, then char*, ...
+    for (let v in args) print<2>("  ", v)  // unrolled per argument: v is int, then char*, ...
 }
-int sum(...n) { int s = 0; for (i in 0..n.len) s += n.values[i]; return s }
+int sum(...n) { int s = 0; for (let i in 0..n.len) s += n.values[i]; return s }
 
 log("start", 42, "ok", 2.5)
 print("total", sum(1, 2, 3), "max", max(4, 9.5, 1))   // total 6 max 9.500000
@@ -603,8 +604,10 @@ panic: index out of range at examples/safe.cp:13
 
 ```
 main.cpp                 driver: args -> preprocess -> lex -> ast -> ir -> binary
-compile.sh               builds ./cpc
-compile.bat              builds cpc.exe on Windows (clang++, or %CXX%)
+scripts/
+    compile.sh           builds ./cpc (run from the project folder)
+    compile.bat          builds cpc.exe on Windows (clang++, or %CXX%)
+    install.sh           builds cpc and symlinks it onto PATH
 src/
     utils.hpp            arena allocator, list_t, string builder, diagnostics
     dtypes.hpp           token_t, type_t, ast_node_t, ir_t - the shared vocabulary

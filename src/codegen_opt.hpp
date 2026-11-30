@@ -576,7 +576,7 @@ static frame_plan_t plan_frame(opt_t & o)
         {
             if (!used[c]) first[c] = c < ncells ? i : 0; // parameters are live from entry
             used[c] = true;
-            last[c] = i;
+            last[c] = i + 1; // through the next push: a copy's source and target are live together
             weight[c] += (int64_t)1 << (depth > 6 ? 18 : depth * 3);
             if (!direct) escapes[c] = true;
         }
@@ -1332,6 +1332,19 @@ static void gen_copy_sra(opt_t & o, int n)
     if (src.kind != V_SRA) ms = mem_of(o, src, owned(dst));
     if (dst.kind != V_SRA) md = mem_of(o, dst, owned(src));
     uint32_t keep = owned(src) | owned(dst);
+    uint32_t dregs = 0; // the source address must survive the target's registers being written
+    for (int off = 0; dst.kind == V_SRA && src.kind != V_SRA && off < n; off += 8)
+    {
+        mem_t m;
+        int r = sra_field(o, dst, off, &m);
+        if (r >= 0 && r < 16) dregs |= reg_bit(r);
+    }
+    if (dregs & (reg_bit(ms.base) | reg_bit(ms.idx)))
+    {
+        int r = alloc_reg(o, dregs | owned(dst));
+        o_lea(*o.cg, r, ms);
+        ms = M(r, 0);
+    }
     for (int off = 0; off < n; off += 8)
     {
         mem_t sm = ms, dm = md;
