@@ -1220,9 +1220,8 @@ template<T> void swap(T & a, T & b) { T t = a; a = b; b = t }
 int abs(int v)     => v < 0 ? -v : v
 float abs(float v) => v < 0.0 ? -v : v
 
-float sqrt(float x) => x <= 0.0 ? 0.0 : __sqrt(x)   // one sqrtsd, correctly rounded
-
-float pow(float base, int e)  // by squaring: log2(e) multiplications
+// base^e by squaring: log2(e) multiplications (parse_float; math.pow(float, int))
+float __powi(float base, int e)
 {
     let r = 1.0
     let neg = e < 0
@@ -1245,151 +1244,6 @@ void assert(bool cond, const char * msg)
     }
 }
 
-// ---- math ----------------------------------------------------------------------
-// written here over + - * / and sqrtsd; accurate to about 1 ulp on the usual
-// ranges (sin / cos lose precision past |x| ~ 1e6, like most fast libms).
-
-define PI 3.141592653589793
-
-int   __fbits(float f) => *(int *)&f        // a float's bits as an int
-float __bitsf(int b)   => *(float *)&b
-bool  is_nan(float x) => x != x
-bool  is_inf(float x) => x == x && x - x != x - x
-float __inf() { float z = 0.0; return 1.0 / z }
-float __nan() { float z = 0.0; return z / z }
-
-float floor(float x)
-{
-    if (!(abs(x) < 4503599627370496.0)) return x   // 2^52 and up, inf, nan: already whole
-    let t = (float)(int)x
-    return t > x ? t - 1.0 : t
-}
-float ceil(float x)  => -floor(-x)
-float trunc(float x) => x < 0.0 ? ceil(x) : floor(x)
-float round(float x) => x < 0.0 ? -floor(0.5 - x) : floor(x + 0.5)   // halves away from zero
-float fmod(float a, float b) => a - b * trunc(a / b)
-
-float __scale2(float x, int k)   // x * 2^k
-{
-    while (k > 1023)  { x = x * 8.98846567431158e307; k -= 1023 }
-    while (k < -1022) { x = x * 2.2250738585072014e-308; k += 1022 }
-    return x * __bitsf((k + 1023) << 52)
-}
-
-float exp(float x)
-{
-    if (x != x) return x
-    if (x > 709.782712893384) return __inf()
-    if (x < -745.1332191019411) return 0.0
-    let k = (int)floor(x * 1.4426950408889634 + 0.5)
-    let fk = (float)k
-    let r = x - fk * 0.6931471803691238 - fk * 1.9082149292705877e-10   // |r| <= ln2 / 2
-    let p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0
-          + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * (1.0 / 362880.0
-          + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0))))))))))))
-    return __scale2(p, k)
-}
-
-float log(float x)   // natural log
-{
-    if (x != x || x < 0.0) return __nan()
-    if (x == 0.0) return -__inf()
-    if (is_inf(x)) return x
-    let adj = 0
-    if (x < 2.2250738585072014e-308) { x = x * 18014398509481984.0; adj = 54 }   // subnormal
-    let b = __fbits(x)
-    let e = ((b >> 52) & 2047) - 1023 - adj
-    let m = __bitsf((b & 4503599627370495) | (1023 << 52))   // [1, 2)
-    if (m > 1.4142135623730951) { m = m * 0.5; e++ }
-    let f = (m - 1.0) / (m + 1.0)
-    let s = f * f
-    let t = s * (1.0 / 3.0 + s * (1.0 / 5.0 + s * (1.0 / 7.0 + s * (1.0 / 9.0 + s * (1.0 / 11.0
-          + s * (1.0 / 13.0 + s * (1.0 / 15.0 + s * (1.0 / 17.0 + s * (1.0 / 19.0)))))))))
-    return (float)e * 0.6931471805599453 + 2.0 * f * (1.0 + t)
-}
-float log2(float x)  => log(x) * 1.4426950408889634
-float log10(float x) => log(x) * 0.4342944819032518
-
-float pow(float x, float y)
-{
-    if (abs(y) < 9007199254740992.0 && (float)(int)y == y) return pow(x, (int)y)
-    if (x < 0.0) return __nan()
-    if (x == 0.0) return y > 0.0 ? 0.0 : __inf()
-    return exp(y * log(x))
-}
-
-// |r| <= pi/4
-float __sin_k(float r)
-{
-    let s = r * r
-    return r + r * s * (-1.0 / 6.0 + s * (1.0 / 120.0 + s * (-1.0 / 5040.0 + s * (1.0 / 362880.0
-         + s * (-1.0 / 39916800.0 + s * (1.0 / 6227020800.0 + s * (-1.0 / 1307674368000.0)))))))
-}
-float __cos_k(float r)
-{
-    let s = r * r
-    return 1.0 + s * (-0.5 + s * (1.0 / 24.0 + s * (-1.0 / 720.0 + s * (1.0 / 40320.0
-         + s * (-1.0 / 3628800.0 + s * (1.0 / 479001600.0 + s * (-1.0 / 87178291200.0
-         + s * (1.0 / 20922789888000.0))))))))
-}
-// x = k pi/2 + r: returns r, and k's quadrant (0..3) in q
-float __reduce(float x, int & q)
-{
-    let k = (int)floor(x * 0.6366197723675814 + 0.5)
-    let fk = (float)k
-    q = k & 3
-    return ((x - fk * 1.5707963267341256) - fk * 6.077100506303966e-11) - fk * 2.0222662487111665e-21
-}
-float sin(float x)
-{
-    if (!(abs(x) < 1e15)) return __nan()
-    int q
-    let r = __reduce(x, q)
-    if (q == 0) return __sin_k(r)
-    if (q == 1) return __cos_k(r)
-    if (q == 2) return -__sin_k(r)
-    return -__cos_k(r)
-}
-float cos(float x)
-{
-    if (!(abs(x) < 1e15)) return __nan()
-    int q
-    let r = __reduce(x, q)
-    if (q == 0) return __cos_k(r)
-    if (q == 1) return -__sin_k(r)
-    if (q == 2) return -__cos_k(r)
-    return __sin_k(r)
-}
-float tan(float x) => sin(x) / cos(x)
-
-float atan(float x)
-{
-    if (x != x) return x
-    let neg = x < 0.0
-    if (neg) x = -x
-    let big = x > 1.0
-    if (big) x = 1.0 / x
-    x = x / (1.0 + sqrt(1.0 + x * x))   // atan(x) = 2 atan(x / (1 + sqrt(1 + x^2))), twice:
-    x = x / (1.0 + sqrt(1.0 + x * x))   // |x| <= tan(pi/16)
-    let s = x * x
-    let r = 4.0 * x * (1.0 + s * (-1.0 / 3.0 + s * (1.0 / 5.0 + s * (-1.0 / 7.0 + s * (1.0 / 9.0
-          + s * (-1.0 / 11.0 + s * (1.0 / 13.0 + s * (-1.0 / 15.0 + s * (1.0 / 17.0
-          + s * (-1.0 / 19.0 + s * (1.0 / 21.0 + s * (-1.0 / 23.0))))))))))))
-    if (big) r = 1.5707963267948966 - r
-    return neg ? -r : r
-}
-float atan2(float y, float x)
-{
-    if (x != x || y != y) return __nan()
-    if (x > 0.0) return atan(y / x)
-    if (x < 0.0) return y < 0.0 ? atan(y / x) - PI : atan(y / x) + PI
-    if (y > 0.0) return PI / 2.0
-    if (y < 0.0) return -PI / 2.0
-    return 0.0
-}
-float asin(float x) => abs(x) > 1.0 ? __nan() : atan2(x, sqrt(1.0 - x * x))
-float acos(float x) => abs(x) > 1.0 ? __nan() : atan2(sqrt(1.0 - x * x), x)
-
 // ---- time ----------------------------------------------------------------------
 
 void sleep_ms(int ms)
@@ -1406,23 +1260,6 @@ int time_ms()
     syscall(228, 1, ts)         // clock_gettime(CLOCK_MONOTONIC)
     return ts[0] * 1000 + ts[1] / 1000000
 }
-
-// ---- (pseudo) random ------------------------------------------------------------
-
-uint __rand_state
-
-uint rand()
-{
-    if (__rand_state == 0u) __rand_state = (uint)time_ms() * 2654435761u + 1u
-    let x = __rand_state       // xorshift64
-    x = x ^ (x << 13)
-    x = x ^ (x >> 7)
-    x = x ^ (x << 17)
-    __rand_state = x
-    return x
-}
-
-int rand_range(int lo, int hi) => lo + (int)(rand() % (uint)(hi - lo))
 
 // ---- files -----------------------------------------------------------------------
 
@@ -1589,11 +1426,11 @@ float parse_float(const char * s)
         exp10 += eneg ? -e : e
     }
     let r = (float)mant
-    if (exp10 > 0) r = r * pow(10.0, exp10)
+    if (exp10 > 0) r = r * __powi(10.0, exp10)
     else if (exp10 < 0)
     {
         if (exp10 < -300) { r = r / 1e300; exp10 += 300 }
-        r = r / pow(10.0, -exp10)
+        r = r / __powi(10.0, -exp10)
     }
     return neg ? -r : r
 }

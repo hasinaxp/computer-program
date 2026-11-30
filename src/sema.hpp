@@ -320,6 +320,7 @@ struct genfn_t // per-function generation state
     int               frame_size;
     type_t *          ret;       // null => inferring (lambda)
     bool              is_lambda;
+    bool              in_return; // generating a return: its moves end with that path
     bool              infer_ret;  // the first `return` decides the result type (see infer_return)
     list_t<int>       break_labels;
     list_t<int>       continue_labels;
@@ -2092,7 +2093,8 @@ static void own_value(genfn_t & g, const char * name, src_pos_t pos)
 // a fresh value nobody else holds: a call's result, a T{...}, an operator's result
 static bool is_temporary(ast_node_t * n)
 {
-    return n->kind == AST_CALL || n->kind == AST_CAST || n->kind == AST_BINOP || n->kind == AST_TUPLE_LIT;
+    return n->kind == AST_CALL || n->kind == AST_CAST || n->kind == AST_BINOP || n->kind == AST_TUPLE_LIT
+        || (n->kind == AST_UNOP && (str_eq(n->op, "-") || str_eq(n->op, "~") || str_eq(n->op, "!")));
 }
 
 // the value of type t is copied out of `src` and kept elsewhere: a local

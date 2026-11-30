@@ -1,6 +1,8 @@
 // structs, initializer lists, operator overloading, ufcs method calls.
 // note that main comes first: declaration order never matters (hoisting).
 
+import "math"
+
 int main()
 {
     vec2_t a = {.x = 3.0, .y = 4.0}   // designated initializers
@@ -35,7 +37,7 @@ vec2_t operator + (vec2_t a, vec2_t b)
 
 bool operator == (vec2_t a, vec2_t b) => a.x == b.x && a.y == b.y
 
-float length(vec2_t & v) => sqrt(v.x * v.x + v.y * v.y)
+float length(vec2_t & v) => math.sqrt(v.x * v.x + v.y * v.y)
 
 void scale(vec2_t & v, float s)
 {

@@ -1,4 +1,6 @@
 // constant folding must compute exactly what the machine would at runtime
+import "math"
+
 int sq(int x) => x * x
 int pick(bool fast, int a, int b) { if (fast) return a; return b }
 
@@ -12,7 +14,7 @@ int main() {
     float zero = 0.0
     float nan = zero / zero
     print(nan == nan, nan != nan, nan < 1.0)
-    print(sqrt(16.0), 1.0 / 3.0, -(2.5))
+    print(math.sqrt(16.0), 1.0 / 3.0, -(2.5))
     print(sq(7) + sq(3), pick(true, 1, 2), pick(false, 1, 2))
     byte b = (byte)(250 + 10)
     char c = (char)300

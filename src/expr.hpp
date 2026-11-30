@@ -246,6 +246,23 @@ static type_t * gen_variant(genfn_t & g, int vi, list_t<ast_node_t*> & args, ast
 static int find_variant(genfn_t & g, const char * name);
 
 // the general named call path: overloads, templates, ufcs.
+// a temporary with _on_destroy (a call's result, T{...}, a + b) handed to a
+// `T&` / `const T&` parameter: kept in a slot and destroyed right after the call,
+// so a + b * c works on values that own memory (bigint)
+struct lent_t { type_t * type; int slot; };
+static bool lend_temporary(genfn_t & g, type_t * pt, ast_node_t * arg, list_t<lent_t> & lent)
+{
+    if (pt->kind != TYPE_REF || !is_temporary(arg)) return false;
+    type_t * t = infer_type(g, arg);
+    if (t->kind != TYPE_STRUCT || !needs_drop(*g.sema, t)) return false;
+    gen_expr(g, arg); // a struct rvalue: its address
+    int slot = alloc_temp(g, 8);
+    emit_set_local(g, slot);
+    emit_get_local(g, slot);
+    push(lent, lent_t{ t, slot });
+    return true;
+}
+
 static type_t * gen_call_named(genfn_t & g, const char * name,
                                list_t<ast_node_t*> & args, bool ufcs_obj, src_pos_t pos, addr_t * into = 0)
 {
@@ -459,6 +476,7 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
             vals[slot[k]]->fs_view = true;
     }
     list_t<const char*> drops = {};
+    list_t<lent_t>      lent  = {};
 
     // an auto-freed block handed to a parameter that keeps or frees it would
     // dangle (or be freed twice) once its block ends
@@ -480,7 +498,8 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
     if (in_order)
         for (int a = 0; a < vals.count; a++)
         {
-            emit_call_arg(g, inst->param_types[a], vals[a], ufcs_obj && a == 0);
+            if (!lend_temporary(g, inst->param_types[a], vals[a], lent))
+                emit_call_arg(g, inst->param_types[a], vals[a], ufcs_obj && a == 0);
             if (vals[a]->fs_view) { push(drops, g.fs_view_builder); vals[a]->fs_view = false; }
         }
     else
@@ -491,7 +510,7 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
             int k = 0;
             while (slot[k] != a) k++;
             type_t * pt = inst->param_types[k];
-            emit_call_arg(g, pt, vals[a], ufcs_obj && a == 0);
+            if (!lend_temporary(g, pt, vals[a], lent)) emit_call_arg(g, pt, vals[a], ufcs_obj && a == 0);
             if (vals[a]->fs_view) { push(drops, g.fs_view_builder); vals[a]->fs_view = false; }
             held[k] = alloc_temp(g, 8, pt->kind == TYPE_FLOAT ? 1 : 0);
             emit_set_local(g, held[k]);
@@ -529,6 +548,9 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
     }
 
     type_t * ret = finish_call(g, inst, np, into);
+    for (int i = lent.count - 1; i >= 0; i--) // the lent temporaries: done with
+        emit_destroy(g, lent[i].type, addr_t{ IR_LOCAL_ADDR, lent[i].slot, true, 0 });
+    free(lent.items);
     for (int i = 0; i < drops.count; i++) // release the stack f-strings' spill, if any
     {
         gen_expr(g, synth_call("__sb_drop", pos, synth_ident(drops[i], pos)));
@@ -603,7 +625,9 @@ static type_t * gen_call(genfn_t & g, ast_node_t * node)
 
         // ufcs: v.f(a) -> f(&v, a)      p->f(a) -> f(p, a)
         list_t<ast_node_t*> full = {};
-        push(full, callee->kind == AST_MEMBER && ot->kind != TYPE_PTR ? synth_op(AST_UNOP, "&", callee->pos, obj) : obj);
+        // (a temporary with _on_destroy goes as itself: lent to a T& for the call)
+        bool lend = ot->kind == TYPE_STRUCT && is_temporary(obj) && needs_drop(*g.sema, ot);
+        push(full, callee->kind == AST_MEMBER && ot->kind != TYPE_PTR && !lend ? synth_op(AST_UNOP, "&", callee->pos, obj) : obj);
         for (int i = 0; i < args.count; i++) push(full, args[i]);
         type_t * result = gen_call_named(g, callee->name, full, true, node->pos, into);
         free(full.items);

@@ -1,3 +1,5 @@
+from "math" import sin, cos, tan, atan, atan2, asin, acos, floor, ceil, round, exp, log, log10, pow, fmod
+
 int main()
 {
     float xs[12] = {-1e5, -7.5, -3.14159, -1.0, -0.5, -1e-10, 0.0, 0.3, 1.0, 2.5, 100.0, 123456.789}

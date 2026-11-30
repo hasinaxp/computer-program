@@ -150,30 +150,19 @@ The heap is thread safe once a second thread exists.
 
 ---
 
-## Generic helpers and math
+## Generic helpers
 
 | function | what |
 |---|---|
+| `min(...)`, `max(...)` | any count of numbers (built in) |
 | `clamp(v, lo, hi)` | any `T` with `<` |
 | `swap(a, b)` | swap two `T&` |
 | `abs(x)` | `int` or `float` |
 | `assert(cond, msg)` | prints `assertion failed: msg` to stderr and exits 1 |
-| `sqrt(x)` | one instruction, correctly rounded (0 for x <= 0) |
-| `pow(base, int e)` / `pow(x, float y)` | by squaring / general |
-| `exp`, `log`, `log2`, `log10` | `log` is natural |
-| `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)` | radians |
-| `floor`, `ceil`, `trunc`, `round`, `fmod(a, b)` | `round`: halves away from zero |
-| `is_nan(x)`, `is_inf(x)` | |
-| `PI` | 3.141592653589793 |
-| `rand()` | `uint`, xorshift64 seeded from the clock |
-| `rand_range(lo, hi)` | `int` in `[lo, hi)` |
 
 ```c
 let r = clamp(x, 0, 255)
-let d = sqrt(dx * dx + dy * dy)
-let a = atan2(1.0, 1.0) * 180.0 / PI   // 45.0
-let die = rand_range(1, 7)             // 1..6
-assert(d >= 0.0, "distance is never negative")
+assert(r >= 0, "never negative")
 ```
 
 ---
@@ -247,6 +236,63 @@ if (pid > 0) print("exit code", process_wait(pid))
 let lib = load_dynamic_lib("./libadd.so")
 let add = load_dynamic_func(lib, "add")
 print(__ccall(add, 2, 3))              // 5
+```
+
+---
+
+## import "math"
+
+Floats, random numbers and big integers. Everything is `math.name`.
+
+| function | what |
+|---|---|
+| `math.sqrt(x)` | one instruction, correctly rounded (0 for x <= 0) |
+| `math.cbrt(x)` / `math.hypot(x, y)` | cube root / `sqrt(x² + y²)` without overflow |
+| `math.pow(base, int e)` / `math.pow(x, float y)` | by squaring / general |
+| `exp`, `log`, `log2`, `log10` | `log` is natural |
+| `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)` | radians |
+| `sinh`, `cosh`, `tanh` | |
+| `floor`, `ceil`, `trunc`, `round`, `fmod(a, b)` | `round`: halves away from zero |
+| `math.gcd(a, b)` / `math.lcm(a, b)` | `int` |
+| `math.PI` `TAU` `E` `SQRT2` `LN2` `LN10` | constants |
+| `math.inf()`, `math.nan()`, `is_nan(x)`, `is_inf(x)` | |
+| `math.seed(n)` | fix the sequence (`uint`); otherwise seeded from the clock |
+| `math.rand()` | `uint`: 64 random bits (xorshift64, not for secrets) |
+| `math.random()` | `float` in `[0, 1)` |
+| `math.rand_range(lo, hi)` / `math.uniform(lo, hi)` | `int` / `float` in `[lo, hi)` |
+
+```c
+import "math"
+
+let d = math.sqrt(dx * dx + dy * dy)
+let a = math.atan2(1.0, 1.0) * 180.0 / math.PI   // 45.0
+math.seed(42u)                                   // the same rolls every run
+let die = math.rand_range(1, 7)                  // 1..6
+```
+
+### math.bigint: arbitrary precision integers
+
+Frees its memory when it goes out of scope; `let b = a` moves `a` (use
+`a.clone()` for a second copy). Temporaries are fine: `a + b * c`.
+
+| function | what |
+|---|---|
+| `math.big(42)` / `math.big("-123456789012345678901234567890")` | from an `int` / decimal text (panics on bad text) |
+| `a + b`, `a - b`, `a * b`, `a / b`, `a % b`, `-a` | `/` `%` truncate like `int` (`-7 / 2` is -3); either side may be an `int` |
+| `==` `!=` `<` `<=` `>` `>=`, `a += b` ... | with a bigint or an `int` |
+| `math.pow(a, n)` | `n >= 0`, by squaring |
+| `math.divmod(a, b, q, r)` | both at once, into `q` and `r` |
+| `math.abs(a)`, `a.clone()` | new values |
+| `a.to_int()` | the low 64 bits |
+| `a.is_zero()`, `a.sign()` (-1 / 0 / 1), `a.digits()` | |
+| `print(a)`, `f"{a}"`, `to_str(a)` | decimal |
+
+```c
+let f = math.big(1)
+for (let i in 1..31) f *= i
+print(f, f.digits())                         // 265252859812191058636308480000000 33
+let p = math.pow(math.big(2), 200)
+print(p / f, p % 1000007, -f < 0)
 ```
 
 ---

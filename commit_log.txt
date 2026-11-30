@@ -1,3 +1,25 @@
+lib/math.cp: float math, random numbers and bigint move out of std
+
+- std keeps the generic helpers (min / max builtins, clamp, swap, abs); sqrt, pow,
+  floor..fmod, exp / log, trig, PI, is_nan / is_inf and rand / rand_range move to
+  `import "math"`. std keeps __powi (parse_float).
+- math adds: TAU E SQRT2 LN2 LN10, inf() nan(), cbrt hypot sinh cosh tanh, gcd lcm,
+  seed(n) random() uniform(lo, hi) (xorshift64, clock-seeded unless seeded).
+- math.bigint: sign + base 10^9 limbs, _on_destroy; big(int) / big(text), + - * / %
+  (truncating) unary -, comparisons, int on either side, pow, abs, divmod, clone,
+  to_int, is_zero, sign, digits, decimal print. checked against python.
+- compiler, for bigint ergonomics:
+  - an _on_destroy temporary passed to a T& / const T& parameter is lent: kept in a
+    slot and destroyed right after the call (lend_temporary), so a + b * c and
+    make().f() work (ufcs passes such a temporary as itself, not &obj).
+  - unary - ~ ! results count as temporaries.
+  - a `return` moves locals only on its own path (moved_line restored after it).
+- tests/programs/math.cp renamed float_math.cp (`from "math"` found the test file
+  itself); it, runtime, const_fold, mods/geometry, examples/structs import math.
+  new tests/programs/bigint.cp.
+- manual (std table, math table + example, _on_destroy temporaries, module list),
+  README (std list, math section, layout), cheatsheet (generic helpers, import "math").
+
 ds.data_view<T>: borrowed slices and string views
 
 - lib/ds.cp: data_view<T> {items, count}: view(p, n) / view(vector) / view(char *),

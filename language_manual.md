@@ -123,7 +123,7 @@ int made = 0                                   // module state: geometry.made
 define UNIT 1.0                                // geometry.UNIT
 
 point_t point(float x, float y) { made++; return point_t{x, y} }
-float dist(point_t a, point_t b) => sqrt(_sq(b.x - a.x) + _sq(b.y - a.y))
+float dist(point_t a, point_t b) => math.sqrt(_sq(b.x - a.x) + _sq(b.y - a.y))
 float norm(point_t p) => dist(point_t{0.0, 0.0}, p)
 point_t operator+(point_t a, point_t b) => point(a.x + b.x, a.y + b.y)
 char * __str__(point_t p) => f"({p.x:.1}, {p.y:.1})"
@@ -178,7 +178,7 @@ int main()
 - **`match`** arms name union members bare or qualified:
   `circle(r) =>` and `geometry.circle(r) =>` both work.
 - **std** is always loaded and unprefixed (`print`, `len`, `alloc`, ...).
-  `lib/ds.cp`, `lib/thread.cp`, `lib/net.cp`, `lib/time.cp` are ordinary modules:
+  `lib/ds.cp`, `lib/math.cp`, `lib/thread.cp`, `lib/net.cp`, `lib/time.cp` are ordinary modules:
   `import "thread"` then `thread.spawn(f, 1)`, `m.lock()`.
 - **Locals** can't take the name of a module imported in their file: pick
   another name or import it `as` something else.
@@ -1421,13 +1421,35 @@ These are available in every program without an import. Most are plain
 | `process_id()` | this process's pid |
 | `process_exit(code)` | flush output and exit (all threads) |
 | `read_line()` | the next line of stdin without its `\n` / `\r\n`, a fresh string; `null` at the end of input |
-| `floor ceil trunc round fmod` | `round` rounds halves away from zero |
-| `exp log log2 log10 pow(x, y)` | `pow(float, int)` multiplies by squaring; `pow(float, float)` is `exp(y log x)` |
-| `sin cos tan atan atan2 asin acos` · `PI` | about 1 ulp; `sin` / `cos` lose precision past \|x\| ~ 1e6 |
-| `is_nan(x)` / `is_inf(x)` | |
 | `parse_float(s)` | `"1.5e3"`, `"-0.25"`; leading spaces skipped, stops at the first bad character |
 | `trim to_upper to_lower replace(s, from, to)` | fresh strings |
 | `ends_with contains index_of(s, sub, from = 0)` | |
+
+`min`, `max`, `abs`, `clamp` and `swap` are generic and stay in std. The
+rest of the math is a module: `import "math"` (lib/math.cp) for
+
+| function | notes |
+|---|---|
+| `math.sqrt cbrt hypot(x, y)` | `sqrt` is one `sqrtsd`, correctly rounded (0 for x <= 0) |
+| `math.floor ceil trunc round fmod` | `round` rounds halves away from zero |
+| `math.exp log log2 log10 pow(x, y)` | `pow(float, int)` multiplies by squaring; `pow(float, float)` is `exp(y log x)` |
+| `math.sin cos tan atan atan2 asin acos sinh cosh tanh` | about 1 ulp; `sin` / `cos` lose precision past \|x\| ~ 1e6 |
+| `math.PI TAU E SQRT2 LN2 LN10` · `math.inf() nan() is_nan(x) is_inf(x)` | |
+| `math.gcd(a, b)` / `math.lcm(a, b)` | integers |
+| `math.seed(n)` · `math.rand()` · `math.random()` · `math.rand_range(lo, hi)` · `math.uniform(lo, hi)` | xorshift64, seeded from the clock unless `seed` is called: 64 random bits / a `float` in `[0, 1)` / an `int` in `[lo, hi)` / a `float` in `[lo, hi)`. Not for cryptography |
+| `math.bigint` | arbitrary precision integer: `math.big(42)`, `math.big("123...")`; `+ - * / %` (truncating, like `int`), unary `-`, all six comparisons, either side may be an `int`; `math.pow(a, n)`, `math.abs(a)`, `math.divmod(a, b, q, r)`; `a.clone() to_int() is_zero() sign() digits()`; prints in decimal. Frees its limbs at scope exit; `let b = a` moves it |
+
+```c
+import "math"
+
+print(math.sin(math.PI / 6.0), math.pow(2.0, 10), math.hypot(3.0, 4.0))  // 0.500000 1024.000000 5.000000
+math.seed(42u)                               // repeatable runs
+let die = math.rand_range(1, 7)              // 1..6
+let f = math.big(1)
+for (let i in 1..31) f = f * i               // f *= i works too
+print(f, f.digits())                         // 265252859812191058636308480000000 33
+print(math.pow(math.big(2), 100) % 1000007)  // temporaries are fine: a + b * c
+```
 
 `import "ds"` (lib/ds.cp, not part of std) adds the containers:
 
@@ -1861,8 +1883,12 @@ one) are untouched: no flags, no calls, no cost.
   error (it would be gone the next time round).
 - **Assignment** destroys the old value first.
 - **Temporaries**: a call result discarded as a statement is destroyed at
-  once. Taking a temporary's address (`make().x`, passing it to a `T&`) is an
+  once. One passed to a `T&` / `const T&` parameter (`a + b * c` with
+  operators taking `const T&`, `make().f()`) is lent for the call and
+  destroyed right after it. Taking its address otherwise (`make().x`) is an
   error: store it in a variable first.
+- **A `return` moves only on its own path**: `if (n == 0) return r` leaves
+  `r` usable below.
 - **Fields, elements, references and globals can't give their value away**:
   moving out of them is an error; pass them by reference (`T&`).
 - Globals are never destroyed. A tagged union can't hold such a value yet.

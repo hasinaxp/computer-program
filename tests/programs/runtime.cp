@@ -2,6 +2,8 @@
 // big memcpy / memset, deep expressions, and stdout / stderr ordering with
 // buffered output (the harness captures both into one file)
 
+import "math"
+
 int calls
 bool t(int id) { calls = calls * 10 + id; return true }
 bool f(int id) { calls = calls * 10 + id; return false }
@@ -41,12 +43,12 @@ int main()
     print(t(7) && !f(8) ? "yes" : "no")
 
     // sqrt is exact over the whole range; pow by squaring
-    print(sqrt(2.0))
-    print(sqrt(1e300) / 1e150)
-    print(sqrt(1e-300) * 1e150)
-    print(sqrt(-4.0))
-    print(pow(2.0, 62) == 4611686018427387904.0)
-    print(pow(2.0, -2))
+    print(math.sqrt(2.0))
+    print(math.sqrt(1e300) / 1e150)
+    print(math.sqrt(1e-300) * 1e150)
+    print(math.sqrt(-4.0))
+    print(math.pow(2.0, 62) == 4611686018427387904.0)
+    print(math.pow(2.0, -2))
 
     // realloc keeps the contents; the new tail reads as zero
     let p = alloc(10)

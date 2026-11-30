@@ -58,7 +58,7 @@ Beyond the kernels above:
 
 - **Output** is buffered like C's stdio when stdout is a file or a pipe:
   a million `print`s take 0.03s (the same as `printf`), not 0.24s.
-- **`sqrt`** is one `sqrtsd` instruction: exact over the whole double range
+- **`math.sqrt`** is one `sqrtsd` instruction: exact over the whole double range
   and about as fast as C's.
 - **The compiler** runs in time linear in the program: deeply nested
   expressions (`a + b + c + ...`, `f(g(h(...)))`) and programs with
@@ -240,7 +240,7 @@ vec2_t a = {.x = 3.0, .y = 4.0}    // designated
 vec2_t b = {1.0, 2.0}              // positional
 vec2_t z = {0}                     // all zero
 
-float length(vec2_t & v) => sqrt(v.x * v.x + v.y * v.y)
+float length(vec2_t & v) => math.sqrt(v.x * v.x + v.y * v.y)
 
 a.length()      // any func(vec2_t&, ...) is callable as a method
 p->length()     // and through pointers with ->
@@ -403,7 +403,7 @@ name; names starting with `_` stay private to it.
 ```c
 // geometry.cp
 struct point_t { float x; float y }
-float dist(point_t a, point_t b) => sqrt(_sq(b.x - a.x) + _sq(b.y - a.y))
+float dist(point_t a, point_t b) => math.sqrt(_sq(b.x - a.x) + _sq(b.y - a.y))
 float norm(point_t p) => dist(point_t{0.0, 0.0}, p)
 point_t operator+(point_t a, point_t b) => point_t{a.x + b.x, a.y + b.y}
 float _sq(float v) => v * v                  // private
@@ -441,15 +441,33 @@ define MAX_SIZE 4096   // object-like macros, one line (a module's: mod.MAX_SIZE
 Always available, written in the language itself, readable code over raw
 syscalls: `print(a, b, ...) print<fd>(...) putstr eprint` · `len concat substr
 str_eq starts_with index_of parse_int to_str hex` · `max min` (built in, any count,
-numbers only) `clamp swap abs sqrt pow` · `allocate alloc realloc free alloc_pages
+numbers only) `clamp swap abs` · `allocate alloc realloc free alloc_pages
 memcpy memset mem_eq` · `open(path, "w") read write write<fd> flush close read_file
 write_file` · `now sleep_ms time_ms` · `process_spawn process_wait
-process_terminate process_id process_exit` · `rand rand_range` · `argc arg exit
+process_terminate process_id process_exit` · `argc arg exit
 assert` · `syscall(n, ...)` for anything else · `load_dynamic_lib load_dynamic_func`
-· `read_line` · `floor ceil round trunc fmod exp log log2 log10 pow sin cos tan
-atan atan2 asin acos is_nan is_inf PI` · `parse_float trim to_upper to_lower
+· `read_line` · `parse_float trim to_upper to_lower
 replace ends_with contains index_of(s, sub)`. Every function is listed in
 [cheatsheet.md](cheatsheet.md).
+
+### Math (lib/math.cp)
+
+`import "math"`: `math.sqrt cbrt hypot pow exp log log2 log10 floor ceil trunc
+round fmod sin cos tan asin acos atan atan2 sinh cosh tanh gcd lcm`, the
+constants `math.PI TAU E SQRT2 LN2 LN10`, random numbers (`math.seed rand
+random rand_range uniform`), and `math.bigint`, arbitrary precision integers
+with the usual operators:
+
+```c
+import "math"
+
+let f = math.big(1)
+for (let i in 1..31) f *= i
+print(f, f % 1000007, math.pow(math.big(2), 200) / f)   // exact, any size
+print(math.atan2(1.0, 1.0) * 180.0 / math.PI)            // 45.000000
+math.seed(7u)
+print(math.rand_range(1, 7), math.random())              // a die, a float in [0, 1)
+```
 
 ### Data structures and algorithms (lib/ds.cp)
 
@@ -657,6 +675,7 @@ tests/run_tests.sh       golden-output test suite (both builds)
 tests/programs/          programs pinning down semantics the optimizer must keep
 bench/                   benchmarks with equivalent C, and bench/run.sh
 language_manual.md       the precise semantics, abi and ir contract
+lib/math.cp              floats, random numbers, bigint (import "math")
 lib/ds.cp                vector, map, set, deque, data_view, algorithms (import "ds")
 cheatsheet.md            every library function, one table per area, with examples
 ```
