@@ -328,26 +328,91 @@ print(counts["a"], counts.get("z", 0)) // 3 0
 for (let k in counts) print(k, counts[k])
 ```
 
-### ds.list<T>: doubly linked list
+### ds.data_view<T>: a borrowed slice
 
-O(1) at both ends. Nodes are freed with the list.
+`{items, count}` over memory something else owns. Copying it copies the
+pointer, nothing is freed with it. Valid while its owner is alive and not
+resized (a growing vector moves its items). Writes through it change the owner.
 
 | function | what |
 |---|---|
-| `ds.list<T>{}` | empty |
-| `l.push_back(x)` / `l.push_front(x)` | |
-| `l.pop_back()` / `l.pop_front()` | remove and return (panics when empty) |
-| `l.front()` / `l.back()` | a `T*` to the first / last value |
-| `l.remove(x)` | the first `x`; `true` when found |
-| `l.reverse()` / `l.clear()` | |
-| `l.count` / `len(l)`, `x in l`, `for (let& x in l)`, `print(l)` | |
+| `ds.view(p, n)` / `ds.view(v)` / `ds.view("text")` | `n` elements at `p` / a whole vector / a string (`data_view<char>`) |
+| `d.slice(lo, hi)` / `v.slice(lo, hi)` | elements `[lo, hi)`, as a view (panics out of range) |
+| `d[i]` | element `i` (a reference; bounds checked) |
+| `d.count` / `len(d)`, `x in d`, `if (d)`, `for (let& x in d)`, `print(d)` | |
+| `d == e` / `d != e` | same elements |
+| `d.find(x)` / `d.binary_search(x)` | an index, or -1 |
+| `d.starts_with(e)` / `d.ends_with(e)` | `e` a view |
+| `d.sort()` / `d.sort(less)` / `d.reverse()` | in place, in the owner |
+| `d.to_vector()` | an owning copy |
+| `to_str(d)` | `data_view<char>`: a fresh string; `print(d)` prints the text |
+| `ds.split_view(s, sep)` | `ds.vector<data_view<char>>` of views into `s` (a string or a view): nothing to free per part |
 
 ```c
-let l = ds.list<char *>{}
-l.push_back("b"); l.push_back("c"); l.push_front("a")
-print(l, *l.front(), *l.back())       // ["a", "b", "c"] a c
-l.reverse()
-print(l.pop_front(), l)               // c ["b", "a"]
+let v = ds.vector<int>{}
+for (let i in 0..6) v.push(6 - i)          // [6, 5, 4, 3, 2, 1]
+let mid = v.slice(1, 5)
+mid.sort()                                 // sorts v's middle in place
+print(v, mid, mid[0])                      // [6, 2, 3, 4, 5, 1] [2, 3, 4, 5] 2
+
+int arr[4] = {1, 2, 3, 4}
+print(ds.view(arr, 4).ends_with(ds.view(arr + 2, 2)))   // true
+
+for (let f in ds.split_view("name=ada;age=36", ";")) {
+    let kv = ds.split_view(f, "=")         // a view splits too
+    print(kv[0], kv[1])                    // name ada, then age 36
+}
+```
+
+### ds.set<T>: hash set
+
+Same key rules as `ds.map`: strings are copied in and freed with the set.
+
+| function | what |
+|---|---|
+| `ds.set<T>{}` | empty |
+| `s.add(x)` | `true` when `x` was not there yet |
+| `s.has(x)` / `x in s` | |
+| `s.remove(x)` | `true` when it was there |
+| `a.union_with(b)` / `a.intersect_with(b)` / `a.subtract(b)` | change `a` in place |
+| `a.is_subset(b)` | every element of `a` is in `b` |
+| `s.clear()` | |
+| `s.count` / `len(s)`, `if (s)`, `for (let x in s)`, `print(s)` | `{1, 2, 3}` when printed, table order |
+
+```c
+let seen = ds.set<char *>{}
+for (const let& w in ds.split("a b a c", " "))
+    if (!seen.add(w)) print("repeat:", w)   // repeat: a
+let other = ds.set<char *>{}
+other.add("a"); other.add("z")
+seen.intersect_with(other)
+print(seen)                                 // {"a"}
+```
+
+### ds.deque<T>: double-ended queue
+
+A ring buffer: O(1) at both ends and by index, one block freed with it.
+Elements are plain bytes, as in `ds.vector`.
+
+| function | what |
+|---|---|
+| `ds.deque<T>{}` | empty |
+| `d.push_back(x)` / `d.push_front(x)` | |
+| `d.pop_back()` / `d.pop_front()` | remove and return (panics when empty) |
+| `d.front()` / `d.back()` | a `T*` to the first / last value |
+| `d[i]` | element `i` from the front (a reference; bounds checked) |
+| `d.clear()` | |
+| `d.count` / `len(d)`, `x in d`, `for (let& x in d)`, `print(d)` | |
+
+```c
+let q = ds.deque<int>{}               // a bfs queue
+q.push_back(1)
+while (q) {
+    let n = q.pop_front()
+    if (n < 8) { q.push_back(n * 2); q.push_back(n * 2 + 1) }
+}
+q.push_back(2); q.push_front(1)
+print(q, q[1], *q.back())             // [1, 2] 2 2
 ```
 
 ---

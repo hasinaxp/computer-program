@@ -454,7 +454,8 @@ replace ends_with contains index_of(s, sub)`. Every function is listed in
 ### Data structures and algorithms (lib/ds.cp)
 
 Not part of std: `import "ds"` for `ds.vector<T>`, `ds.map<K, V>`,
-`ds.list<T>` (doubly linked), `sort reverse find binary_search`, and the
+`ds.set<T>`, `ds.deque<T>` (both ends), `ds.data_view<T>` (a borrowed slice,
+and a string view for `char`), `sort reverse find binary_search`, and the
 string helpers that make vectors, `ds.split ds.join ds.free_all`:
 
 ```c
@@ -468,9 +469,15 @@ for (const let& w in words) counts[w] += 1
 words.free_all()                         // split's strings; the vector frees itself
 print(counts.get("the", 0))
 
-let l = ds.list<int>{}
-l.push_back(2); l.push_front(1)
-print(l, l.pop_back(), *l.front())       // [1, 2] 2 1
+let seen = ds.set<char *>{}
+if (!seen.add("x")) print("again")        // add: true when new
+
+let parts = ds.split_view("k=v", "=")    // data_view<char>s into the string: no allocation
+print(parts[0], parts[1] == ds.view("v"))  // k true
+
+let q = ds.deque<int>{}
+q.push_back(2); q.push_front(1)
+print(q, q.pop_back(), *q.front(), q[0]) // [1, 2] 2 1 1
 
 let v = ds.vector<float>{}
 v.push(2.5); v.push(-1.0)
@@ -650,7 +657,7 @@ tests/run_tests.sh       golden-output test suite (both builds)
 tests/programs/          programs pinning down semantics the optimizer must keep
 bench/                   benchmarks with equivalent C, and bench/run.sh
 language_manual.md       the precise semantics, abi and ir contract
-lib/ds.cp                vector, map, list, algorithms (import "ds")
+lib/ds.cp                vector, map, set, deque, data_view, algorithms (import "ds")
 cheatsheet.md            every library function, one table per area, with examples
 ```
 
@@ -708,7 +715,7 @@ ABI) under `if (__windows())`: argv, open, processes, threads.
   error (`main` returns 0). Integer division by a literal 0 and a literal index
   outside a fixed array are compile errors; other indexes are checked at run
   time for `ds.vector` always, for arrays under `--safe`.
-- `ds.vector` / `ds.map` / `ds.list` copy elements as plain bytes: elements with
+- `ds.vector` / `ds.map` / `ds.set` / `ds.deque` copy elements as plain bytes: elements with
   `_on_destroy` are not destroyed with the container.
 - Directly called functions take up to 6 arguments in registers; calls through
   function values (and `-O0` builds) push them. There is no auto-vectorization.

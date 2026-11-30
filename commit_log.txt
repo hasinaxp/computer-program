@@ -1,3 +1,27 @@
+ds.data_view<T>: borrowed slices and string views
+
+- lib/ds.cp: data_view<T> {items, count}: view(p, n) / view(vector) / view(char *),
+  slice(lo, hi) on views and vectors (bounds checked), d[i], == / !=, starts_with,
+  ends_with, to_vector, sort / reverse / find / binary_search (the vector versions
+  of reverse / find / binary_search now go through a view), the protocol (for-in,
+  len, in, if, print). data_view<char>: prints as text, to_str copies it, 'c' in d,
+  quoted inside containers; split_view(s, sep) cuts a string or a view without
+  allocating.
+- sema fit_params: a UFCS object (a T*) unifies with a by-value template struct
+  parameter (`data_view<T> d`), so d.find(x) works; a bare T param is unchanged.
+- tests/programs/datastructs.cp: views over a vector, an array and strings.
+- manual 8.3 (UFCS), ds table, limits; README; cheatsheet section.
+
+ds: list<T> removed; set<T> and deque<T> added
+
+- ds.set<T>: open-addressing hash set (same key rules as map: char * copied in, freed
+  with it): add (true when new) has remove clear union_with intersect_with subtract
+  is_subset, and the protocol (for-in in table order, len, in, if, print as {..}).
+- ds.deque<T>: power-of-2 ring buffer: push/pop at both ends, front/back pointers,
+  bounds-checked d[i], clear, and the protocol.
+- tests/programs/datastructs.cp: list part replaced by deque (wraps, grows) and set
+  (strings, ints, set operations); manual 8.7 table, README, cheatsheet updated.
+
 memory checks: flow-sensitive free tracking, return &local, scoped values in struct literals
 
 - src/analysis.hpp (new): per function, before codegen, each local pointer is live /

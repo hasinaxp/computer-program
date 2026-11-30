@@ -1252,7 +1252,13 @@ static bool fit_params(sema_t & sema, ast_node_t * fn, int n, int * slot, list_t
         if (arg->kind == TYPE_REF) arg = arg->inner;
         // ufcs object: `s.push(x)` hands a stack_t<int>* to a `stack_t<T> &`
         // parameter - unify against the pointee.
-        if (ufcs && arg->kind == TYPE_PTR && pt->kind == AST_TYPE_REF) arg = arg->inner;
+        // a by-value struct parameter (`view<T> d`) takes a copy of the pointee too.
+        bool param_is_t = false;
+        for (int t = 0; t < fn->template_params.count; t++)
+            if (pt->kind == AST_TYPE_NAME && str_eq(pt->name, fn->template_params[t])) param_is_t = true;
+        if (ufcs && arg->kind == TYPE_PTR && arg->inner->kind == TYPE_STRUCT
+            && (pt->kind == AST_TYPE_REF || (pt->kind == AST_TYPE_NAME && !param_is_t))) arg = arg->inner;
+        else if (ufcs && arg->kind == TYPE_PTR && pt->kind == AST_TYPE_REF) arg = arg->inner;
         // a by-value T copies: a const argument still makes a plain T.
         // through T& / T* the constness stays part of T.
         if (pt->kind != AST_TYPE_REF) arg = unconst(arg);

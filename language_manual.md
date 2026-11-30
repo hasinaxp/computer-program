@@ -1228,6 +1228,9 @@ show("hi")       // str hi
   a pointer.
 - `p->f(a)` becomes `f(p, a)`.
 - The object argument can bind to a `T&`, `T*` or `T` (copied) parameter.
+  That includes a template's struct parameter: `d.find(x)` calls
+  `template<T> int find(data_view<T> d, T x)` with a copy of `d`. (A bare
+  `T` parameter stays the address.)
 - If the struct has a **field** `f` of function type, `v.f(a)` calls the field
   instead.
 
@@ -1431,10 +1434,12 @@ These are available in every program without an import. Most are plain
 | function | notes |
 |---|---|
 | `ds.split(s, sep)` → `ds.vector<char *>` · `ds.join(parts, sep)` · `ds.free_all(parts)` | `split` allocates each part: `free_all` frees them |
-| `ds.list<T>` | doubly linked: `push_back push_front pop_back pop_front front back` (pointers) `remove(x) reverse clear`; frees its nodes at scope exit |
 | `sort(v)` / `sort(v, less)` · `reverse` · `find(v, x)` · `binary_search(v, x)` | on a `ds.vector`; `find` / `binary_search` give an index or -1 |
 | `ds.vector<T>` | growable array: `push pop last insert remove_at clear reserve sort(v)` / `sort(v, less)`; `v[i]` is bounds checked (a panic with a trace); `v.count`; frees its buffer at scope exit |
 | `ds.map<K, V>` | hash map: `set get(k)` (a `V*`, `null` when missing) `get(k, fallback) has remove`; `m[k]` inserts a zero value when missing (`m[w] += 1`); `char *` keys are copied in; other key types need `uint hash(K)` and `==` (or `key_eq`); frees everything at scope exit |
+| `ds.set<T>` | hash set: `add(x)` (`true` when new) `has remove clear union_with intersect_with subtract is_subset`; keys as in `ds.map`; frees everything at scope exit |
+| `ds.data_view<T>` | a borrowed slice `{items, count}`: `ds.view(p, n)`, `ds.view(v)` (a vector), `ds.view("text")`, `slice(lo, hi)` (on a view or a vector) `find starts_with ends_with sort reverse binary_search to_vector`, `==`; `d[i]` is bounds checked. Owns nothing: valid while its owner lives and isn't resized. `data_view<char>` is a string view: prints as its text, `to_str(d)` copies it, `ds.split_view(s, sep)` cuts `s` (a string or a view) into views without allocating |
+| `ds.deque<T>` | ring buffer, O(1) at both ends and by index: `push_back push_front pop_back pop_front front back` (pointers) `clear`; `d[i]` is bounds checked; frees its buffer at scope exit |
 
 ```c
 print("x =", x, "pt =", p, 2.5)          // x = 3 pt = (1, 2) 2.500000
@@ -1511,8 +1516,8 @@ on a struct is `operator()`, `==` / `<` / `+` ... are `operator==` ... (6.8),
 and the destructor is `_on_destroy` (9.7).
 
 std gives strings (`for (let c in s)` walks the chars, `"ab" in s`, `'a' in s`),
-and lib/ds gives `ds.vector` / `ds.list` (iterate, `in`, `len`, truth, print as
-`[1, 2]`) and `ds.map` (iterates its keys, `in`, `len`, truth, prints as
+and lib/ds gives `ds.vector` / `ds.deque` (iterate, `in`, `len`, truth, print as
+`[1, 2]`), `ds.set` (the same, printed as `{1, 2}`) and `ds.map` (iterates its keys, `in`, `len`, truth, prints as
 `{"a": 1}`) these.
 
 ```c
@@ -1723,7 +1728,9 @@ through raw pointers the compiler can't follow: a pointer cast to an
 integer and back, a pointer kept in a block that outlives it, a field
 of a struct (`free(h.p)` is not tracked, only plain locals), or a stack
 address returned through a variable (`let q = &x; return q`), or a `free`
-inside a lambda (its body runs at another time, so it isn't followed). A double `free` through two
+inside a lambda (its body runs at another time, so it isn't followed). A `ds.data_view` borrows: nothing
+stops it from outliving its owner (`return ds.view(s)` of a scoped string)
+or from seeing a vector move when it grows. A double `free` through two
 different manual pointers (`let q = p; free(p); free(q)` on an `alloc`
 block) is not caught, and corrupts the heap as in C. The runtime check
 `free` makes ("not a block from alloc") remains as a backstop.
