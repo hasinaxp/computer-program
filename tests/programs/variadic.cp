@@ -69,7 +69,7 @@ int main()
     write<fd>("line 2\n")
     close(fd)
     print(read_file("build/variadic_tmp.txt"))
-    print(open("build/no/such/file", "r"), open("x", "q"))   // -2 -22
+    print(open("build/no/such/file", "r"), open("x", "q"))   // error: not found, error: invalid
 
     char * mem = allocate(16)
     mem[0] = 'x'
@@ -87,8 +87,8 @@ int main()
     print(process_wait(child))                // 0
     child = process_spawn("sleep", "5")
     print(process_terminate(child), process_wait(child))   // 0 143
-    print(process_wait(child) < 0)            // true: already reaped
-    print(process_spawn("/no/such/program"))  // -2: ENOENT, it never started
+    print(!process_wait(child))               // true: already reaped
+    print(process_spawn("/no/such/program"))  // error: not found - it never started
     process_exit(0)
     print("not reached")
     return 1

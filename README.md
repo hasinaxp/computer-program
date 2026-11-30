@@ -436,6 +436,22 @@ found by type, so they work across modules with no import.
 define MAX_SIZE 4096   // object-like macros, one line (a module's: mod.MAX_SIZE)
 ```
 
+### Errors without ceremony
+
+Functions that can fail return a `RESULT` (`OK(value)` / `ERR(ERROR)`), but
+you never have to touch it: used as a plain value it *is* the value, and an
+error stops the program with a message naming the line. Handle it where you
+care to:
+
+```c
+let text = read_file("config.txt")          // a string; a missing file stops the program
+let port = parse_int(arg(1)) + 1            // so does "12x"
+let n = parse_int(s).or_else(0)             // ...or give a fallback
+RESULT<int> fd = open("data.bin", "r")      // ...or keep the error
+if (!fd) print(f"can't open: {fd.error()}") // can't open: not found
+RESULT<int> sum(char * a, char * b) => OK(parse_int(a)? + parse_int(b)?)   // ...or pass it up
+```
+
 ### The standard library (lib/std.cp)
 
 Always available, written in the language itself, readable code over raw
@@ -447,7 +463,8 @@ write_file` · `now sleep_ms time_ms` · `process_spawn process_wait
 process_terminate process_id process_exit` · `argc arg exit
 assert` · `syscall(n, ...)` for anything else · `load_dynamic_lib load_dynamic_func`
 · `read_line` · `parse_float trim to_upper to_lower
-replace ends_with contains index_of(s, sub)`. Every function is listed in
+replace ends_with contains index_of(s, sub)` · `RESULT OPTION ERROR or_else unwrap
+message os_error`. Every function is listed in
 [cheatsheet.md](cheatsheet.md).
 
 ### Math (lib/math.cp)

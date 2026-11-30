@@ -1143,8 +1143,32 @@ static type_t * init_list_type()
     return &t;
 }
 
+// std's RESULT<T> / OPTION<T> (any T)
+static bool is_wrapper(type_t * t)
+{
+    if (t->kind == TYPE_REF) t = t->inner;
+    if (t->kind != TYPE_STRUCT || !t->strct->is_union || !t->strct->templ_name) return false;
+    return str_eq(t->strct->templ_name, "RESULT") || str_eq(t->strct->templ_name, "OPTION");
+}
+
+// the T of a RESULT<T> / OPTION<T> that is used as a plain T where one is
+// wanted (an ERR / NONE stops the program), or 0. only scalars and pointers
+static type_t * wrapped_value(type_t * t)
+{
+    if (!is_wrapper(t)) return 0;
+    if (t->kind == TYPE_REF) t = t->inner;
+    type_t * v = t->strct->variants[0].fields[0].type;
+    return v->kind == TYPE_STRUCT || v->kind == TYPE_ARRAY ? 0 : v;
+}
+
 static int conv_cost(type_t * from, type_t * to, bool lvalue, bool ufcs_obj)
 {
+    if (type_t * v = wrapped_value(from)) // RESULT<int> -> int: unwrapped (an exact match wins)
+        if (to->kind != TYPE_REF && !type_equal(from, to) && !is_wrapper(to))
+        {
+            int c = conv_cost(v, to, false, false);
+            return c < 0 ? -1 : c + 20; // after any `...` overload: print(r) shows the error
+        }
     if (from == init_list_type()) return to->kind == TYPE_STRUCT ? 1 : -1;
     if (to->kind == TYPE_REF)
     {
@@ -1835,9 +1859,29 @@ static void emit_conversion(genfn_t & g, type_t * from, type_t * to)
     // are representation-identical: nothing to emit.
 }
 
+static bool emit_helper_call(genfn_t & g, const char * name, type_t ** ts, int n, src_pos_t pos, bool required);
+static type_t * load_value(genfn_t & g, type_t * t);
+
+// the address of std's RESULT / OPTION is on the stack: check it (an ERR or a
+// NONE stops the program: "unhandled error: not found (at f.cp:12)") and
+// load its value - what using one as a plain value means
+static type_t * emit_unwrap(genfn_t & g, type_t * u, src_pos_t pos)
+{
+    if (u->kind == TYPE_REF) u = u->inner;
+    const char * where = str_format("%s:%d", pos.file ? pos.file->path : "?", pos.line);
+    type_t * ts[2] = { type_ptr(type_prim(TYPE_CHAR)), type_ptr(type_prim(TYPE_CHAR)) };
+    emit(g, IR_PUSH_STR, intern_string(*g.sema, where, (int)strlen(where)));
+    emit_helper_call(g, str_eq(u->strct->templ_name, "OPTION") ? "__unwrap_option" : "__unwrap_result", ts, 2, pos, true);
+    field_info_t & f = u->strct->variants[0].fields[0];
+    emit(g, IR_PUSH_INT, f.offset);
+    emit(g, IR_ADD);
+    return load_value(g, f.type);
+}
+
 // convert with legality check (used by assignments, returns, initializers)
 static void convert_or_error(genfn_t & g, type_t * from, type_t * to, src_pos_t pos)
 {
+    if (wrapped_value(from) && !type_equal(from, to) && !is_wrapper(to)) from = emit_unwrap(g, from, pos);
     if (conv_cost(from, to, true, false) < 0)
         error_at(pos, "cannot convert '%s' to '%s'", type_to_string(from), type_to_string(to));
     emit_conversion(g, from, to);
@@ -1896,6 +1940,7 @@ static void emit_call_arg(genfn_t & g, type_t * pt, ast_node_t * arg, bool ufcs_
     else
     {
         type_t * at = gen_expr(g, arg);
+        if (wrapped_value(at) && !is_wrapper(pt)) at = emit_unwrap(g, at, arg->pos);
         emit_conversion(g, at, pt);
     }
 }

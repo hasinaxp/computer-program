@@ -1,2 +1,5 @@
 written by a .cp program
+error: not found
+(none)
+could not read: not found
 argc = 1

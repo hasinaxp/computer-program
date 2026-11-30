@@ -8,6 +8,124 @@
 //  (see compile_windows.hpp for the ones that do).
 // ============================================================================
 
+// ---- errors -------------------------------------------------------------------
+// a function that can fail returns RESULT<T>: OK(value) or ERR(error). use
+// it like a plain value (`let n = parse_int(s)`, `int fd = open(p, "r")`,
+// passed on, or ignored) and an ERR stops the program with its message.
+// handle it instead with `?` (pass it up), or_else(r, fallback), `if (r)`
+// or a match. raw calls (syscall, open(path, flags, perm), read, write,
+// close) stay c style: a negative errno, which os_error() turns into an ERROR.
+
+enum ERROR { NOT_FOUND, EXISTS, DENIED, INVALID, EOF, TIMEOUT, CLOSED, NO_MEMORY, OS(int code) }
+template<T> enum RESULT { OK(T value), ERR(ERROR e) }
+template<T> enum OPTION { SOME(T value), NONE }
+
+// a raw call's result: OK(r), or ERR when it is a negative errno
+RESULT<int> os_result(int r)
+{
+    if (r < 0) return ERR(os_error(r))
+    return OK(r)
+}
+
+// a negative errno (or a positive one) as an ERROR
+ERROR os_error(int r)
+{
+    let c = r < 0 ? -r : r
+    if (c == 2 || c == 20)               return NOT_FOUND   // ENOENT, ENOTDIR
+    if (c == 17)                         return EXISTS      // EEXIST
+    if (c == 1 || c == 13)               return DENIED      // EPERM, EACCES
+    if (c == 22)                         return INVALID     // EINVAL
+    if (c == 110)                        return TIMEOUT     // ETIMEDOUT
+    if (c == 9 || c == 32 || c == 104)   return CLOSED      // EBADF, EPIPE, ECONNRESET
+    if (c == 12)                         return NO_MEMORY   // ENOMEM
+    return OS(c)
+}
+
+// what an errno means (null when this table doesn't know it)
+const char * __errno_text(int c)
+{
+    if (c == 0)   return "no error"
+    if (c == 4)   return "interrupted"
+    if (c == 5)   return "i/o error"
+    if (c == 10)  return "no child process"
+    if (c == 11)  return "try again"
+    if (c == 16)  return "busy"
+    if (c == 18)  return "cross-device link"
+    if (c == 21)  return "is a directory"
+    if (c == 24)  return "too many open files"
+    if (c == 28)  return "no space left on device"
+    if (c == 30)  return "read-only file system"
+    if (c == 36)  return "name too long"
+    if (c == 39)  return "directory not empty"
+    if (c == 98)  return "address in use"
+    if (c == 99)  return "address not available"
+    if (c == 101) return "network unreachable"
+    if (c == 103) return "connection aborted"
+    if (c == 111) return "connection refused"
+    if (c == 113) return "no route to host"
+    return null
+}
+
+// the error in words ("not found"). a static string: don't free it
+const char * message(ERROR e) => match (e)
+{
+    NOT_FOUND => "not found"
+    EXISTS    => "already exists"
+    DENIED    => "permission denied"
+    INVALID   => "invalid"
+    EOF       => "end of file"
+    TIMEOUT   => "timed out"
+    CLOSED    => "closed"
+    NO_MEMORY => "out of memory"
+    OS(c)     => __errno_text(c) ? __errno_text(c) : "os error"
+}
+char * __str__(ERROR e)
+{
+    match (e) { OS(c) => { if (!__errno_text(c)) return f"os error {c}" } else => {} }
+    return to_str(message(e))
+}
+
+// e == NOT_FOUND
+bool operator==(ERROR a, ERROR b) => __mem_eq((char *)&a, (char *)&b, sizeof(ERROR))
+
+// the error of an ERR (OS(0), "no error", for an OK)
+template<T> ERROR error(RESULT<T> r) => match (r) { ERR(e) => e, else => OS(0) }
+
+// the value, or stop the program with the error
+template<T> T unwrap(RESULT<T> r)
+{
+    match (r) { ERR(e) => __panic(f"unwrap: {e}") else => {} }
+    return r?
+}
+template<T> T unwrap(OPTION<T> o)
+{
+    match (o) { NONE => __panic("unwrap: NONE") else => {} }
+    return o?
+}
+// the value, or `fallback` on an ERR / NONE
+template<T> T or_else(RESULT<T> r, T fallback) => match (r) { OK(v) => v, else => fallback }
+template<T> T or_else(OPTION<T> o, T fallback) => match (o) { SOME(v) => v, else => fallback }
+
+// if (r) / if (!r): did it work
+template<T> bool __bool__(RESULT<T> r) => match (r) { OK(_) => true, else => false }
+template<T> bool __bool__(OPTION<T> o) => match (o) { SOME(_) => true, else => false }
+
+// printing: the value itself, "error: <message>", "none"
+template<T> char * __str__(RESULT<T> r) => match (r) { OK(v) => to_str(v), ERR(e) => f"error: {e}" }
+template<T> char * __str__(OPTION<T> o) => match (o) { SOME(v) => to_str(v), NONE => to_str("none") }
+
+// the compiler's checks: a RESULT / OPTION used as its value, or ignored
+char * __unwrap_result(char * r, char * where)
+{
+    if (*(int *)r != 0) __panic(f"unhandled error: {*(ERROR *)(r + 8)} (at {where})")
+    return r
+}
+char * __unwrap_option(char * r, char * where)
+{
+    if (*(int *)r != 0) __panic(f"NONE used as a value (at {where})")
+    return r
+}
+
 // ---- process ----------------------------------------------------------------
 
 int __argc      // filled in by the runtime before main runs
@@ -133,25 +251,25 @@ int process_id()
 }
 void process_exit(int code) { exit(code) }         // flushes output first
 
-// process_spawn("ls", "-l", dir): run a program as a child, returns its pid,
-// or a negative error when it can't be started (-2: no such program). a
+// process_spawn("ls", "-l", dir): run a program as a child, OK(its pid), or
+// the error when it can't be started (NOT_FOUND: no such program). a
 // name without '/' is searched in $PATH (windows: the system's search
 // order). the arguments are strings; the child inherits the environment
 // and stdin / stdout / stderr (linux: every open fd).
-int process_spawn(const char * path, ...args)
+RESULT<int> process_spawn(const char * path, ...args)
 {
     char ** argv = (char **)alloc(8 * (args.len + 2))
     argv[0] = (char *)path
     int i = 1
     for (const let& v in args) { const char * s = v; argv[i] = (char *)s; i++ }
     __out_sync()                                    // output so far comes before the child's
-    if (__windows()) { let child = __win_spawn(argv); free((char *)argv); return child }
+    if (__windows()) { let child = __win_spawn(argv); free((char *)argv); return os_result(child) }
 
     // a failed exec reports its error through a close-on-exec pipe; a
     // successful one closes the pipe unwritten
     int fds = 0                                     // pipe2 writes two 32 bit fds
     let r = syscall(293, &fds, 0x80000)             // pipe2(O_CLOEXEC)
-    if (r < 0) { free((char *)argv); return r }
+    if (r < 0) { free((char *)argv); return os_result(r) }
     let rd = fds & 0xffffffff
     let wr = fds >> 32
     char ** envp = __argv + __argc + 1
@@ -164,16 +282,16 @@ int process_spawn(const char * path, ...args)
         while (n == -4) n = syscall(0, rd, &err, 8) // EINTR
         close(rd)
         free((char *)argv)
-        if (pid < 0) return pid
-        if (n != 8) return pid                      // the program runs
+        if (pid < 0) return os_result(pid)
+        if (n != 8) return OK(pid)                     // the program runs
         int status = 0                              // it never started: reap the child
         while (syscall(61, pid, &status, 0, 0) == -4) {}
-        return err
+        return os_result(err)
     }
     int failed = __exec_search(path, argv, envp)    // only returns on failure
     syscall(1, wr, &failed, 8)
     syscall(231, 127)
-    return -1
+    return OK(-1)
 }
 
 // execve `path`, or for a name without '/' each $PATH entry in turn. only
@@ -205,26 +323,26 @@ int __exec_search(const char * path, char ** argv, char ** envp)
     return err
 }
 
-// wait for a child: its exit code, 128 + n when signal n ended it, or
-// a negative error (not our child, or already waited for)
-int process_wait(int pid)
+// wait for a child: OK(its exit code), 128 + n when signal n ended it. an
+// error when it is not our child, or was already waited for
+RESULT<int> process_wait(int pid)
 {
-    if (__windows()) return __win_wait(pid)
+    if (__windows()) return os_result(__win_wait(pid))
     int status = 0
     int r = syscall(61, pid, &status, 0, 0)         // wait4
     while (r == -4) r = syscall(61, pid, &status, 0, 0)  // EINTR
-    if (r < 0) return r
-    if ((status & 127) == 0) return (status >> 8) & 255
-    return 128 + (status & 127)
+    if (r < 0) return os_result(r)
+    if ((status & 127) == 0) return OK((status >> 8) & 255)
+    return OK(128 + (status & 127))
 }
 
-// ask a child to stop (SIGTERM); 0 when the signal was sent. windows has no
-// signals: the child ends at once, and wait reports 143 (128 + SIGTERM) as
-// it would on linux
-int process_terminate(int pid)
+// ask a child to stop (SIGTERM); OK(0) when the signal was sent. windows has
+// no signals: the child ends at once, and wait reports 143 (128 + SIGTERM)
+// as it would on linux
+RESULT<int> process_terminate(int pid)
 {
-    if (__windows()) return __win_terminate(pid)
-    return syscall(62, pid, 15)
+    if (__windows()) return os_result(__win_terminate(pid))
+    return os_result(syscall(62, pid, 15))
 }
 
 // ---- processes on windows -------------------------------------------------------
@@ -439,8 +557,8 @@ int close(int fd)
 fn(int, int, char *, int, int *) -> bool __win_socket_hook
 
 // fopen style: open("log.txt", "a"). modes "r" "w" "a" "r+" "w+" "a+"; files
-// are created rw-r--r--. returns the fd, or a negative error (-2: not found).
-int open(const char * path, const char * mode)
+// are created rw-r--r--. OK(the fd)
+RESULT<int> open(const char * path, const char * mode)
 {
     int flags = -1
     if (str_eq(mode, "r"))       flags = 0
@@ -449,8 +567,10 @@ int open(const char * path, const char * mode)
     else if (str_eq(mode, "r+")) flags = 2
     else if (str_eq(mode, "w+")) flags = 578
     else if (str_eq(mode, "a+")) flags = 1090
-    if (flags < 0) return -22                    // EINVAL: unknown mode
-    return open(path, flags, 420)                // 0644
+    if (flags < 0) return ERR(INVALID)           // unknown mode
+    let fd = open(path, flags, 420)              // 0644
+    if (fd < 0) return ERR(os_error(fd))
+    return OK(fd)
 }
 
 // handy open() flag values (o_creat | o_wronly | o_trunc = 577)
@@ -772,16 +892,25 @@ int index_of(const char * s, char c)
     return -1
 }
 
-int parse_int(const char * s)
+// "42", " -7 ", "+3": INVALID unless it is a whole number that fits an int
+RESULT<int> parse_int(const char * s)
 {
-    let i = 0, sign = 1, v = 0
-    if (s[0] == '-') { sign = -1; i = 1 }
+    let i = 0
+    while (__is_space(s[i])) i++
+    let neg = s[i] == '-'
+    if (s[i] == '-' || s[i] == '+') i++
+    if (s[i] < '0' || s[i] > '9') return ERR(INVALID)
+    let v = 0u
     while (s[i] >= '0' && s[i] <= '9')
     {
-        v = v * 10 + (s[i] - '0')
+        let d = (uint)(s[i] - '0')
+        if (v > (9223372036854775808u - d) / 10u) return ERR(INVALID)   // past int's range
+        v = v * 10u + d
         i++
     }
-    return v * sign
+    while (__is_space(s[i])) i++
+    if (s[i] != '\0' || (!neg && v > 9223372036854775807u)) return ERR(INVALID)
+    return OK(neg ? -(int)v : (int)v)
 }
 
 // ---- string builder: what f-strings compile to ------------------------------------
@@ -1263,41 +1392,43 @@ int time_ms()
 
 // ---- files -----------------------------------------------------------------------
 
-// whole file as a string (null when it cannot be opened)
-char * read_file(const char * path)
+// the whole file as a string (a fresh block)
+RESULT<char *> read_file(const char * path)
 {
     let fd = open(path)
-    if (fd < 0) return null
-
+    if (fd < 0) return ERR(os_error(fd))
     let cap = 1 << 16
     let buf = alloc(cap + 1)
     let total = 0
     for (;;)
     {
         let n = read(fd, buf + total, cap - total)
-        if (n <= 0) break
-        total = total + n
-        if (total == cap)
-        {
-            let bigger = alloc(cap * 2 + 1)
-            memcpy(bigger, buf, total)
-            free(buf)
-            buf = bigger
-            cap = cap * 2
-        }
+        if (n == -4) continue                       // EINTR
+        if (n < 0) { free(buf); close(fd); return ERR(os_error(n)) }
+        if (n == 0) break
+        total += n
+        if (total == cap) { cap *= 2; buf = realloc(buf, cap + 1) }
     }
     close(fd)
     buf[total] = '\0'
-    return buf
+    return OK(buf)
 }
 
-bool write_file(const char * path, const char * content)
+// create or replace the file; OK(bytes written)
+RESULT<int> write_file(const char * path, const char * content)
 {
     let fd = open(path, 577, 420)   // creat|wronly|trunc, 0644
-    if (fd < 0) return false
-    write(fd, content, len(content))
+    if (fd < 0) return ERR(os_error(fd))
+    let n = len(content), done = 0
+    while (done < n)
+    {
+        let k = write(fd, content + done, n - done)
+        if (k == -4) continue                       // EINTR
+        if (k <= 0) { close(fd); return ERR(k < 0 ? os_error(k) : OS(5)) }
+        done += k
+    }
     close(fd)
-    return true
+    return OK(n)
 }
 
 // ---- input -----------------------------------------------------------------------
@@ -1392,8 +1523,8 @@ char * replace(const char * s, const char * from, const char * to)   // every oc
     return __sb_finish(b)
 }
 
-// "1.5e3", "-0.25", "  42": leading spaces skipped, stops at the first bad character
-float parse_float(const char * s)
+// "1.5e3", "-0.25", " 42 ": INVALID unless the whole string (but spaces) is a number
+RESULT<float> parse_float(const char * s)
 {
     let i = 0
     while (__is_space(s[i])) i++
@@ -1401,11 +1532,13 @@ float parse_float(const char * s)
     if (s[i] == '-' || s[i] == '+') i++
     let mant = 0u
     let digits = 0, exp10 = 0
+    let seen = false                    // any digit at all
     while (s[i] >= '0' && s[i] <= '9')
     {
         if (digits < 19) { mant = mant * 10u + (uint)(s[i] - '0'); if (mant != 0u) digits++ }
         else exp10++
         i++
+        seen = true
     }
     if (s[i] == '.')
     {
@@ -1414,14 +1547,17 @@ float parse_float(const char * s)
         {
             if (digits < 19) { mant = mant * 10u + (uint)(s[i] - '0'); if (mant != 0u) digits++; exp10-- }
             i++
+            seen = true
         }
     }
+    if (!seen) return ERR(INVALID)
     if (s[i] == 'e' || s[i] == 'E')
     {
         i++
         let eneg = s[i] == '-'
         if (s[i] == '-' || s[i] == '+') i++
         let e = 0
+        if (s[i] < '0' || s[i] > '9') return ERR(INVALID)
         while (s[i] >= '0' && s[i] <= '9') { if (e < 100000) e = e * 10 + (s[i] - '0'); i++ }
         exp10 += eneg ? -e : e
     }
@@ -1432,7 +1568,9 @@ float parse_float(const char * s)
         if (exp10 < -300) { r = r / 1e300; exp10 += 300 }
         r = r / __powi(10.0, -exp10)
     }
-    return neg ? -r : r
+    while (__is_space(s[i])) i++
+    if (s[i] != '\0') return ERR(INVALID)
+    return OK(neg ? -r : r)
 }
 
 // ---- hashing and key equality (ds.map, `x in ds.vector`) ----------------------------
@@ -1523,7 +1661,7 @@ dynlib load_dynamic_lib(const char * path)
 {
     if (__windows()) return __win_load_lib(path)
     dynlib lib = {0}
-    let file = read_file(path)
+    char * file = or_else(read_file(path), (char *)null)
     if (file == null) return lib
 
     let phoff = (int)__ru(file + 0x20, 8)

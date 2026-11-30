@@ -735,7 +735,21 @@ static ast_node_t * parse_postfix(parser_t & p)
                      if (n.newline_before || n.kind == TOK_EOF) return true;
                      static const char * ends[] = { ")", ",", ";", "}", "]", ".", "->", "?" };
                      for (const char * e : ends) if (tok_is_punct(n, e)) return true;
-                     return false; }())
+                     // `a? + b?`: a ternary only if its ':' comes before the expression ends
+                     int depth = 0, open = 0;
+                     for (int k = 1; ; k++)
+                     {
+                         token_t & t = peek(p, k);
+                         if (depth == 0 && open == 0 && tok_is_punct(t, ":")) return false;
+                         if (t.kind == TOK_EOF || (k > 1 && t.newline_before && depth == 0)) return true;
+                         if (t.kind != TOK_PUNCT) continue;
+                         if (tok_is_punct(t, "(") || tok_is_punct(t, "[") || tok_is_punct(t, "{")) depth++;
+                         else if (tok_is_punct(t, ")") || tok_is_punct(t, "]") || tok_is_punct(t, "}"))
+                         { if (--depth < 0) return true; }
+                         else if (depth == 0 && (tok_is_punct(t, ",") || tok_is_punct(t, ";"))) return true;
+                         else if (depth == 0 && tok_is_punct(t, "?")) open++;
+                         else if (depth == 0 && tok_is_punct(t, ":") && open-- == 0) return false;
+                     } }())
         {
             ast_node_t * t = make_node(AST_POSTOP, tok.pos);
             t->op = "?";

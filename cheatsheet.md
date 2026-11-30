@@ -73,8 +73,8 @@ if (name) print(f"hi {name}")
 | `to_str(x)` | `int`, `uint`, `float`, `bool`, `char`, `byte`, a string (copy), or your type's `__str__` |
 | `format(x, spec)` | `x` formatted like `{x:spec}` |
 | `hex(v)` | `uint` as lowercase hex with `0x` |
-| `parse_int(s)` | leading `-` and digits, stops at the first non-digit |
-| `parse_float(s)` | `"1.5e3"`, `"-0.25"`, `"  42"`: skips leading spaces |
+| `parse_int(s)` | `" -42 "`: a `RESULT<int>`, `INVALID` unless all of it is a number that fits |
+| `parse_float(s)` | `"1.5e3"`, `"-0.25"`, `" 42 "`: a `RESULT<float>`, same rule |
 
 Format specs (f-string `{x:spec}` and `format`):
 
@@ -89,8 +89,9 @@ Format specs (f-string `{x:spec}` and `format`):
 ```c
 let s = format(42, "05")         // "00042"
 let h = hex(255u)                // "0xff"
-let n = parse_int("-17")         // -17
+let n = parse_int("-17")         // -17 (a bad number would stop the program)
 let f = parse_float("2.5e2")     // 250.0
+let k = parse_int("abc").or_else(0)   // 0
 ```
 
 ---
@@ -183,13 +184,48 @@ print(f"took {time_ms() - t0} ms")
 
 ---
 
+## Errors
+
+Functions that can fail return `RESULT<T>`: `OK(value)` or `ERR(ERROR)`.
+**Ignore it and write C**: used as a plain value, it is the value, and an
+error stops the program (`panic: unhandled error: not found (at a.cp:3)`).
+Handle it only where you want to.
+
+```c
+let text = read_file("a.txt")             // char *: a missing file stops the program
+int n = parse_int(s) + 1                  // arithmetic, passing, returning: the value
+write_file("b.txt", text)                 // ignored: an error still stops the program
+
+print(parse_int("x"))                     // error: invalid
+let v = parse_int("x").or_else(0)         // fallback
+RESULT<int> fd = open("c.txt", "r")       // a declared RESULT keeps the error
+if (!fd) print(f"failed: {fd.error()}")   // failed: not found
+if (fd.error() == NOT_FOUND) ...
+match (fd) { OK(f) => print(f"fd {f}"), ERR(e) => print(message(e)) }
+
+RESULT<int> add(char * a, char * b) => OK(parse_int(a)? + parse_int(b)?)  // ?: pass it up
+```
+
+| | |
+|---|---|
+| `ERROR` | `NOT_FOUND EXISTS DENIED INVALID EOF TIMEOUT CLOSED NO_MEMORY OS(code)` |
+| `OPTION<T>` | `SOME(value)` / `NONE`: the same rules |
+| `if (r)` / `r.error()` / `e == X` | test, get, compare |
+| `or_else(r, x)` / `unwrap(r)` | value or fallback / value or stop |
+| `message(e)` | `"not found"` (static) |
+| `os_error(-2)` / `os_result(n)` | errno to `ERROR` / raw result to `RESULT<int>` |
+
+Raw calls stay C style (negative errno): `syscall`, `open(path, flags, perm)`, `read`, `write`, `close`.
+
+---
+
 ## Files and raw io
 
 | function | what |
 |---|---|
-| `read_file(path)` | whole file as a fresh string, `null` when it can't be opened |
-| `write_file(path, content)` | create / truncate and write; `false` on failure |
-| `open(path, mode)` | fopen style modes `"r" "w" "a" "r+" "w+" "a+"`; returns an fd or a negative error (-2: not found) |
+| `read_file(path)` | `RESULT<char *>`: the whole file as a fresh string |
+| `write_file(path, content)` | create / truncate and write all of it; `RESULT<int>` (bytes) |
+| `open(path, mode)` | fopen style modes `"r" "w" "a" "r+" "w+" "a+"`; `RESULT<int>` (the fd) |
 | `open(path)` | read only |
 | `open(path, flags, mode)` | raw flags: `O_RDONLY O_WRONLY O_RDWR O_CREAT O_EXCL O_TRUNC O_APPEND` |
 | `read(fd, buf, n)` / `write(fd, buf, n)` / `close(fd)` | raw; bytes moved or a negative error |
@@ -201,7 +237,6 @@ let fd = open("notes.txt", "a")
 write(fd, "two\n", 4)
 close(fd)
 let text = read_file("notes.txt")      // "one\ntwo\n"
-if (!text) { eprint("missing"); return 1 }
 ```
 
 ---
@@ -213,14 +248,14 @@ if (!text) { eprint("missing"); return 1 }
 | `argc()` / `arg(i)` | command line arguments (`arg(0)` is the program) |
 | `exit(code)` / `process_exit(code)` | end the process (output flushed, every thread ends) |
 | `process_id()` | |
-| `process_spawn(path, args...)` | run a child (searched in `$PATH` without a `/`); its pid, or a negative error (-2: no such program) |
-| `process_wait(pid)` | its exit code, `128 + n` when signal n ended it, or a negative error |
-| `process_terminate(pid)` | SIGTERM (windows: ends it; wait reports 143) |
+| `process_spawn(path, args...)` | run a child (searched in `$PATH` without a `/`); `RESULT<int>`: its pid (`NOT_FOUND`: no such program) |
+| `process_wait(pid)` | `RESULT<int>`: its exit code, `128 + n` when signal n ended it |
+| `process_terminate(pid)` | SIGTERM (windows: ends it; wait reports 143); `RESULT<int>` |
 
 ```c
 for (let i in 1..argc()) print(arg(i))
 let pid = process_spawn("ls", "-l", "/tmp")
-if (pid > 0) print("exit code", process_wait(pid))
+print("exit code", process_wait(pid))
 ```
 
 ---
@@ -496,13 +531,15 @@ IPv4 TCP; addresses are dotted quads (no DNS).
 
 | function | what |
 |---|---|
-| `net.tcp_listen(port, backlog = 16)` | listening fd (port 0: the kernel picks) or a negative error |
+| `net.tcp_listen(port, backlog = 16)` | listening fd (port 0: the kernel picks) |
 | `net.sock_port(fd)` | the local port (after `tcp_listen(0)`) |
 | `net.tcp_accept(fd)` | block for a client: the connection fd |
-| `net.tcp_connect(ip, port)` | connected fd or a negative error |
+| `net.tcp_connect(ip, port)` | connected fd |
 | `net.send_str(fd, s)` | write a whole string |
-| `net.recv_str(fd, max = 4096)` | one read as a fresh string, `null` on error / close |
+| `net.recv_str(fd, max = 4096)` | one read as a fresh string; `CLOSED` once the peer has closed |
 | `net.recv_all(fd)` | read until the peer closes |
+
+All of these return a `RESULT` (see Errors): `let fd = net.tcp_listen(0)` is the fd, or stops the program.
 
 Sockets are fds: `read`, `write` and `close` work on them (windows too).
 

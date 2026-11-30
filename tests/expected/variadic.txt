@@ -21,7 +21,7 @@ abcd
 line 1
 line 2
 
--2 -22
+error: not found error: invalid
 x
 true
 true
@@ -30,4 +30,4 @@ hello from echo
 0
 0 143
 true
--2
+error: not found

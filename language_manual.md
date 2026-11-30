@@ -30,7 +30,7 @@ Contents
 5. Conversions
 6. Expressions
 7. Statements
-8. Functions
+8. Functions (8.10: errors)
 9. Initialization and storage
 10. Program startup and exit
 11. Runtime ABI (the backend contract)
@@ -417,7 +417,7 @@ area(shape s) => match (s)
 result<int> parse(char * s)
 {
     if (!s[0]) return err("empty")    // result<int> comes from the function's type
-    return ok(parse_int(s))
+    return ok(s[0] - '0')
 }
 result<int> sum2(char * a, char * b)
 {
@@ -426,6 +426,8 @@ result<int> sum2(char * a, char * b)
 }
 ```
 
+- std's own `RESULT<T>`, `OPTION<T>` and `ERROR` are tagged unions like
+  these, with error handling built around them (8.10).
 - Member names are global: one can't be reused by another union, a function
   or an enum constant.
 - A template union's arguments come from the member's values, or from where
@@ -1407,7 +1409,7 @@ These are available in every program without an import. Most are plain
 | `write(s)` / `write(buf, n)` | raw output to stdout: no newline, no formatting. `bytes<N>` works too |
 | `write<fd>(s)` / `write<fd>(buf, n)` | raw output to `fd`. `write(fd, buf, n)` is the bare syscall form |
 | `flush()` | push buffered stdout out now (also automatic at exit, before stderr, on a crash) |
-| `open(path, mode)` | fopen style: `"r" "w" "a" "r+" "w+" "a+"`, new files `rw-r--r--`. Returns an fd, or a negative errno (-2 not found, -22 bad mode). `open(path)` / `open(path, flags, perm)` stay |
+| `open(path, mode)` | fopen style: `"r" "w" "a" "r+" "w+" "a+"`, new files `rw-r--r--`. `RESULT<int>`: the fd (8.10; `INVALID` for a bad mode). The raw `open(path)` / `open(path, flags, perm)` return an fd or a negative errno |
 | `close(fd)` | close an fd |
 | `temp_dir()` | the directory for temporary files, a fresh string without a trailing separator: `$TMPDIR` or `/tmp` on Linux, the user's temp folder on Windows |
 | `sizeof(T)` | size in bytes (compile time) |
@@ -1415,13 +1417,14 @@ These are available in every program without an import. Most are plain
 | `free(p)` | release `allocate` / `alloc` / f-string memory |
 | `now()` | `uint` nanoseconds since the unix epoch |
 | `min(a, b, ...)` / `max(a, b, ...)` | any count of numbers, mixing `int` / `uint` / `float` / `char`; the result has their common type. **Only primitives**: other types declare their own `min` / `max` overloads, which are then used |
-| `process_spawn(prog, args...)` | run a child: string arguments, `$PATH` searched when `prog` has no `/`, environment and stdin / stdout / stderr inherited (Linux: every open fd). Returns the pid, or a negative errno when the program can't be started (-2: not found) |
-| `process_wait(pid)` | wait for a child: its exit code, `128 + n` if signal `n` ended it, negative if not a child |
-| `process_terminate(pid)` | send SIGTERM; 0 when sent. Windows has no signals: the child ends at once, and `process_wait` reports 143 as on Linux |
+| `process_spawn(prog, args...)` | run a child: string arguments, `$PATH` searched when `prog` has no `/`, environment and stdin / stdout / stderr inherited (Linux: every open fd). `RESULT<int>`: the pid, or why it couldn't start (`NOT_FOUND`) |
+| `process_wait(pid)` | wait for a child: `RESULT<int>`, its exit code, `128 + n` if signal `n` ended it; an error if not a child |
+| `process_terminate(pid)` | send SIGTERM; `OK(0)` when sent. Windows has no signals: the child ends at once, and `process_wait` reports 143 as on Linux |
 | `process_id()` | this process's pid |
 | `process_exit(code)` | flush output and exit (all threads) |
 | `read_line()` | the next line of stdin without its `\n` / `\r\n`, a fresh string; `null` at the end of input |
-| `parse_float(s)` | `"1.5e3"`, `"-0.25"`; leading spaces skipped, stops at the first bad character |
+| `parse_int(s)` / `parse_float(s)` | `" -42 "`, `"1.5e3"`: `RESULT`, `INVALID` unless the whole string (spaces aside) is a number that fits |
+| `read_file(path)` / `write_file(path, s)` | `RESULT<char *>` (a fresh string) / `RESULT<int>` (bytes written) |
 | `trim to_upper to_lower replace(s, from, to)` | fresh strings |
 | `ends_with contains index_of(s, sub, from = 0)` | |
 
@@ -1564,6 +1567,90 @@ for (let& x in v) x += 1           // [2, 5]
 print(v, 5 in v, len(v))      // [2, 5] true 2
 for (let ch in "hello") if (ch == 'l') print("l")
 ```
+
+### 8.10 Errors: `RESULT`, `OPTION`, `ERROR`
+
+Functions that can fail return a `RESULT`. **You don't have to handle it**:
+code written like C gets the plain value, and an error stops the program
+with a message saying what failed and where. Handling an error is your
+choice, not something the compiler forces on you.
+
+```c
+enum ERROR { NOT_FOUND, EXISTS, DENIED, INVALID, EOF, TIMEOUT, CLOSED, NO_MEMORY, OS(int code) }
+template<T> enum RESULT { OK(T value), ERR(ERROR e) }
+template<T> enum OPTION { SOME(T value), NONE }
+```
+
+**Used as a plain value**, a `RESULT<T>` or `OPTION<T>` is its value. This
+applies when the value is a number or pointer, not a struct, and when it is:
+
+- declared with `let` or a type (`let n = parse_int(s)`, `int fd = open(p, "r")`),
+- assigned or returned,
+- passed to a parameter of type `T`,
+- an operand of arithmetic or a comparison (`parse_int(s) + 1`),
+- used with `?` in a function that doesn't return a `RESULT` (such as `main`),
+- ignored, written as a statement on its own.
+
+An `ERR` (or `NONE`) at any of these points stops the program with
+`panic: unhandled error: not found (at main.cp:7)` and exit code 134.
+
+**Handling it** is up to you:
+
+| form | meaning |
+|---|---|
+| `RESULT<int> r = f()` | keep the whole result: a declared `RESULT` type is not unwrapped |
+| `if (r)` / `if (!r)` / `r ? a : b` | did it work |
+| `r.error()` | its `ERROR` (`OS(0)`, "no error", for an `OK`) |
+| `e == NOT_FOUND` | compare errors |
+| `x?` | in a function returning a `RESULT` (or any tagged union with a matching member), an `ERR` returns from it at once, running its defers |
+| `or_else(r, fallback)` | the value, or `fallback` on an `ERR` / `NONE` |
+| `unwrap(r)` | the value, or stop the program |
+| `match (r) { OK(v) => ..., ERR(e) => ... }` | both cases |
+| `print(r)` / `f"{r}"` | the value, `error: not found`, or `none` |
+| `message(e)` | the error in words, a static string: `"not found"` |
+| `os_error(n)` | a negative errno as an `ERROR`: -2 is `NOT_FOUND`, an unlisted one is `OS(n)` |
+| `os_result(n)` | a raw call's result: `OK(n)`, or `ERR(os_error(n))` when it is negative |
+
+std returns a `RESULT` from:
+
+- parsing: `parse_int`, `parse_float` (`INVALID` unless the whole string is a number, overflow included);
+- files: `read_file`, `write_file` (`OK(bytes written)`), the fopen-style `open(path, mode)`;
+- processes: `process_spawn`, `process_wait`, `process_terminate`;
+- net: `tcp_listen`, `tcp_accept`, `tcp_connect`, `sock_port`, `send_str`, and `recv_str` / `recv_all` (`CLOSED` when the peer has closed).
+
+The raw calls stay as in C, returning a negative errno: `syscall`,
+`open(path, flags, perm)`, `read`, `write` and `close`.
+
+```c
+let text = read_file("config.txt")         // the string; a missing file stops the program
+let port = parse_int(arg(1)) + 1           // so does a bad number
+write_file("out.txt", text)                // ignored: an error still stops the program
+
+print(parse_int("12x"))                    // error: invalid
+let n = parse_int("12x").or_else(0)        // 0
+RESULT<int> fd = open("data.bin", "r")
+if (!fd) print(f"can't open: {fd.error()}")
+else if (fd.error() == NOT_FOUND) ...
+
+RESULT<int> total(char * a, char * b)      // ?: pass the error up
+{
+    return OK(parse_int(a)? + parse_int(b)?)
+}
+
+OPTION<int> find(int * a, int n, int x)
+{
+    for (let i in 0..n) if (a[i] == x) return SOME(i)
+    return NONE
+}
+int at = find(xs, 4, 13)                   // NONE would stop the program
+```
+
+Your own functions can return `RESULT` the same way: `return OK(v)` or
+`return ERR(INVALID)`. The function's result type supplies the `T`.
+`?`, `match` and the members work on any tagged union (4); the plain-value
+rule applies only to std's `RESULT` and `OPTION`. When an overload takes
+the `RESULT` itself or `...` (as `print` does), it is chosen over the
+unwrapped value.
 
 ## 9. Initialization and storage
 

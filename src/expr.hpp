@@ -786,8 +786,22 @@ static void check_int_div_zero(genfn_t & g, const char * op, ast_node_t * lhs, a
     error_at(rhs->pos, "integer division by zero");
 }
 
+// a RESULT<T> / OPTION<T> operand of arithmetic or a comparison is its value
+// (`parse_int(s) + 1`, `open(p, "r") < 0`): wrapped in an "unwrap" node
+static void unwrap_operand(genfn_t & g, ast_node_t * node, int i)
+{
+    ast_node_t * c = node->children[i];
+    if ((c->kind == AST_POSTOP && str_eq(c->op, "unwrap")) || !wrapped_value(infer_type(g, c))) return;
+    ast_node_t * u = make_node(AST_POSTOP, c->pos);
+    u->op = "unwrap";
+    add_child(u, c);
+    node->children[i] = u;
+}
+
 static type_t * gen_binop(genfn_t & g, ast_node_t * node)
 {
+    if (!str_eq(node->op, "&&") && !str_eq(node->op, "||") && !str_eq(node->op, "in"))
+        for (int i = 0; i < 2; i++) unwrap_operand(g, node, i);
     const char * op = node->op;
     ast_node_t * lhs = node->children[0];
     ast_node_t * rhs = node->children[1];
@@ -967,6 +981,7 @@ static bool is_local_storage(genfn_t & g, ast_node_t * lhs)
 
 static type_t * gen_assign(genfn_t & g, ast_node_t * node)
 {
+    if (!str_eq(node->op, "=")) unwrap_operand(g, node, 1); // x += parse_int(s)
     ast_node_t * lhs = node->children[0];
     ast_node_t * rhs = node->children[1];
 
@@ -1522,6 +1537,7 @@ static type_t * gen_variant(genfn_t & g, int vi, list_t<ast_node_t*> & args, ast
     if (args.count != params->children.count)
         error_at(node->pos, "'%s' takes %d value(s), got %d", src->children[k]->name, params->children.count, args.count);
     list_t<type_t*> targs = {};
+    type_t * want = node == g.expect_node ? g.expect_type : 0; // (before the values: they set their own)
     if (src->template_params.count)
     {
         list_t<binding_t> b = {};
@@ -1531,7 +1547,6 @@ static type_t * gen_variant(genfn_t & g, int vi, list_t<ast_node_t*> & args, ast
             if (at->kind == TYPE_REF) at = at->inner;
             unify_type(*g.sema, params->children[i]->children[0], unconst(at), src->template_params, b);
         }
-        type_t * want = node == g.expect_node ? g.expect_type : 0;
         if (b.count < src->template_params.count && want && want->kind == TYPE_STRUCT
             && want->strct->templ_name && str_eq(want->strct->templ_name, src->name))
             targs = want->strct->templ_args;
@@ -1700,6 +1715,11 @@ static type_t * gen_try(genfn_t & g, ast_node_t * node)
     int subj = union_subject(g, node->children[0], "'?'", &ut);
     struct_info_t * u = ut->strct;
     type_t * rt = g.ret;
+    if ((!rt || !is_union(rt)) && is_wrapper(ut)) // in main, say: an ERR / NONE stops the program
+    {
+        emit_get_local(g, subj);
+        return emit_unwrap(g, ut, node->pos);
+    }
     if (!rt || !is_union(rt))
         error_at(node->pos, "'?' returns the failure from this function, so it must return a tagged union%s",
                  rt ? str_format(" (it returns '%s')", type_to_string(rt)) : "");
@@ -1905,12 +1925,20 @@ static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
         case AST_BINOP:   return gen_binop(g, node);
         case AST_ASSIGN:  return gen_assign(g, node);
         case AST_LAMBDA:  return gen_lambda(g, node);
-        case AST_POSTOP:  return str_eq(node->op, "?") ? gen_try(g, node) : gen_incdec(g, node, true);
+        case AST_POSTOP:
+            if (str_eq(node->op, "?")) return gen_try(g, node);
+            if (str_eq(node->op, "unwrap"))
+            {
+                type_t * t = gen_expr(g, node->children[0]);
+                return wrapped_value(t) ? emit_unwrap(g, t, node->pos) : t;
+            }
+            return gen_incdec(g, node, true);
         case AST_MATCH:   return gen_match(g, node);
 
         case AST_UNOP:
         {
             const char * op = node->op;
+            if (str_eq(op, "-") || str_eq(op, "~")) unwrap_operand(g, node, 0);
             if (str_eq(op, "&"))
             {
                 type_t * t = gen_addr(g, node->children[0]);

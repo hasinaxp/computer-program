@@ -15,14 +15,14 @@ void server(int listen_fd)
 
 int main()
 {
-    let fd = net.tcp_listen(0)          // port 0: the kernel picks a free one
-    if (fd < 0) { print("could not listen"); return 1 }
+    let fd = net.tcp_listen(0)          // port 0: the kernel picks a free one (an error stops the program)
     let port = net.sock_port(fd)
 
     let t = thread.spawn(server, fd)
 
-    let c = net.tcp_connect("127.0.0.1", port)
-    if (c < 0) { print("could not connect"); return 1 }
+    RESULT<int> conn = net.tcp_connect("127.0.0.1", port)
+    if (!conn) { print(f"could not connect: {conn.error()}"); return 1 }
+    int c = conn
     net.send_str(c, "ping")
     print(f"client got: {net.recv_str(c)}")
     close(c)

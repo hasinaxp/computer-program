@@ -41,11 +41,12 @@ void __sockaddr_in(char * sa, char * ip, int port)
 
 // ---- tcp ------------------------------------------------------------------------
 
-// listen on a port (0 lets the kernel pick one - read it back with sock_port)
-int tcp_listen(int port, int backlog = 16)
+// listen on a port (0 lets the kernel pick one - read it back with sock_port).
+// OK(the listening socket)
+RESULT<int> tcp_listen(int port, int backlog = 16)
 {
     let fd = __socket()                    // socket(AF_INET, SOCK_STREAM, 0)
-    if (fd < 0) return -1
+    if (fd < 0) return os_result(fd)
     int opt[1]
     opt[0] = 1
     if (__windows())                       // SO_EXCLUSIVEADDRUSE: no other socket may take the port. (windows'
@@ -54,67 +55,97 @@ int tcp_listen(int port, int backlog = 16)
         syscall(54, fd, 1, 2, opt, 4)      // SO_REUSEADDR
     char sa[16]
     __sockaddr_in(sa, "0.0.0.0", port)
-    if (__sock_call(49, fd, sa, 16) < 0) { close(fd); return -1 }   // bind
-    if (__sock_call(50, fd, backlog) < 0) { close(fd); return -1 }  // listen
-    return fd
+    let r = __sock_call(49, fd, sa, 16)                             // bind
+    if (r >= 0) r = __sock_call(50, fd, backlog)                    // listen
+    if (r < 0) { close(fd); return os_result(r) }
+    return OK(fd)
 }
 
-// block until a client connects; returns the connection fd
-int tcp_accept(int server_fd)
+// block until a client connects; OK(the connection's socket)
+RESULT<int> tcp_accept(int server_fd)
 {
-    if (!__windows()) return syscall(43, server_fd, 0, 0)
+    if (!__windows())
+    {
+        let r = syscall(43, server_fd, 0, 0)
+        while (r == -4) r = syscall(43, server_fd, 0, 0)            // EINTR
+        return os_result(r)
+    }
     let s = __wincall("ws2_32!accept", server_fd, 0, 0)
-    if (s == -1) return __wsa_error()      // INVALID_SOCKET
+    if (s == -1) return os_result(__wsa_error())                    // INVALID_SOCKET
     __sockets_add(s)
-    return s
+    return OK(s)
 }
 
-// connect to ip:port ("127.0.0.1" style addresses)
-int tcp_connect(char * ip, int port)
+// connect to ip:port ("127.0.0.1" style addresses); OK(the socket)
+RESULT<int> tcp_connect(char * ip, int port)
 {
     let fd = __socket()
-    if (fd < 0) return -1
+    if (fd < 0) return os_result(fd)
     char sa[16]
     __sockaddr_in(sa, ip, port)
-    if (__sock_call(42, fd, sa, 16) < 0) { close(fd); return -1 }   // connect
-    return fd
+    let r = __sock_call(42, fd, sa, 16)                             // connect
+    if (r < 0) { close(fd); return os_result(r) }
+    return OK(fd)
 }
 
 // the local port of a socket (after tcp_listen(0))
-int sock_port(int fd)
+RESULT<int> sock_port(int fd)
 {
     char sa[16]
     int salen[1]
     salen[0] = 16
-    if (__sock_call(51, fd, sa, salen) < 0) return -1               // getsockname
-    return ((int)sa[2] << 8) | (int)sa[3]
+    let r = __sock_call(51, fd, sa, salen)                          // getsockname
+    if (r < 0) return os_result(r)
+    return OK(((int)sa[2] << 8) | (int)sa[3])
 }
 
 // ---- send / receive helpers -------------------------------------------------------
 
-int send_str(int fd, char * s) => write(fd, s, len(s))
+// send all of s; OK(its length)
+RESULT<int> send_str(int fd, char * s)
+{
+    let n = len(s), done = 0
+    while (done < n)
+    {
+        let k = write(fd, s + done, n - done)
+        if (k == -4) continue                                       // EINTR
+        if (k < 0) return ERR(os_error(k))
+        done += k
+    }
+    return OK(n)
+}
 
-// one read(), returned as a string (null on error / closed connection)
-char * recv_str(int fd, int max = 4096)
+// one read() as a fresh string. CLOSED when the peer has closed the connection
+RESULT<char *> recv_str(int fd, int max = 4096)
 {
     let buf = alloc(max + 1)
     let n = read(fd, buf, max)
-    if (n <= 0) return null
+    while (n == -4) n = read(fd, buf, max)                          // EINTR
+    if (n <= 0) { free(buf); return ERR(n == 0 ? CLOSED : os_error(n)) }
     buf[n] = '\0'
-    return buf
+    return OK(buf)
 }
 
-// read until the peer closes the connection
-char * recv_all(int fd)
+// read until the peer closes the connection (a fresh string)
+RESULT<char *> recv_all(int fd)
 {
-    let out = ""
+    let out = to_str("")
     for (;;)
     {
-        let part = recv_str(fd)
-        if (part == null) break
-        out = concat(out, part)
+        RESULT<char *> part = recv_str(fd)
+        if (!part)
+        {
+            if (part.error() == CLOSED) return OK(out)
+            free(out)
+            return ERR(part.error())
+        }
+        char * p = part
+        let more = concat(out, p)
+        free(out)
+        free(p)
+        out = more
     }
-    return out
+    return OK(out)
 }
 
 // ---- the system calls ---------------------------------------------------------------

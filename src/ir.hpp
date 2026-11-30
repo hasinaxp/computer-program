@@ -255,6 +255,13 @@ static void gen_pack_for(genfn_t & g, ast_node_t * node)
 static void gen_discarded(genfn_t & g, ast_node_t * expr)
 {
     type_t * t = expr->kind == AST_POSTOP && !str_eq(expr->op, "?") ? gen_incdec(g, expr, false) : gen_expr(g, expr);
+    if (is_wrapper(t) && str_eq((t->kind == TYPE_REF ? t->inner : t)->strct->templ_name, "RESULT")) // an ignored RESULT: an ERR stops the program
+    {
+        type_t * ts[2] = { type_ptr(type_prim(TYPE_CHAR)), type_ptr(type_prim(TYPE_CHAR)) };
+        const char * where = str_format("%s:%d", expr->pos.file ? expr->pos.file->path : "?", expr->pos.line);
+        emit(g, IR_PUSH_STR, intern_string(*g.sema, where, (int)strlen(where)));
+        emit_helper_call(g, "__unwrap_result", ts, 2, expr->pos, true);
+    }
     if (needs_drop(*g.sema, t) && is_temporary(expr)) // a temporary nobody keeps: destroyed now
     {
         int tmp = alloc_temp(g, 8);
@@ -277,6 +284,7 @@ static void gen_var_stmt(genfn_t & g, ast_node_t * node)
             error_at(node->pos, "'let %s' cannot infer a type from an initializer list "
                      "(name the type instead)", node->name);
         type = infer_type(g, init);
+        if (type_t * v = wrapped_value(type)) type = v; // let n = parse_int(s): the int (an ERR stops the program)
         if (type->kind == TYPE_VOID) error_at(node->pos, "cannot infer 'void' for '%s'", node->name);
         if (type->kind == TYPE_REF)  type = type->inner;
         type = unconst(type); // let copies the value: the copy is writable
