@@ -36,6 +36,7 @@ static void stack_effect(ir_ins_t & ins, int * pops, int * pushes)
         case IR_SYSCALL:  *pops = (int)ins.a; *pushes = 1; break;
         case IR_CALL_C:   *pops = (int)ins.a + (call_c_import(ins) < 0 ? 1 : 0); *pushes = 1; break;
         case IR_CLONE:    *pops = 5; *pushes = 1; break;
+        case IR_ATOMIC:   *pops = ins.a == ATOMIC_LOAD ? 1 : ins.a == ATOMIC_ADD ? 2 : 3; *pushes = 1; break;
         case IR_RET:      *pops = 1; *pushes = -1; break;
         case IR_RET_VOID: *pushes = -1; break;
         default:          *pops = 2; *pushes = 1; break; // binary ops, compares, store, copy, xchg
@@ -138,7 +139,7 @@ static bool spills_stack(ir_op_t op) // ops after which nothing stays in registe
     switch (op)
     {
         case IR_JMP: case IR_JZ: case IR_JNZ: case IR_CALL: case IR_CALL_PTR:
-        case IR_SYSCALL: case IR_CLONE: case IR_XCHG: case IR_CALL_C: case IR_PUSH_RT:
+        case IR_SYSCALL: case IR_CLONE: case IR_XCHG: case IR_ATOMIC: case IR_CALL_C: case IR_PUSH_RT:
         case IR_U2F: case IR_RET: case IR_RET_VOID: case IR_MEMCOPY: case IR_MEMFILL: case IR_JTABLE:
             return true;
         default:

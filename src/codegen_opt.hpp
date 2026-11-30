@@ -1893,6 +1893,7 @@ static void gen_ins_opt(opt_t & o, int i)
         case IR_SYSCALL:  gen_fallback(o, ins, (int)ins.a, 1); break;
         case IR_CLONE:    gen_fallback(o, ins, 5, 1); break;
         case IR_XCHG:     gen_fallback(o, ins, 2, 1); break;
+        case IR_ATOMIC:   gen_fallback(o, ins, ins.a == ATOMIC_LOAD ? 1 : ins.a == ATOMIC_ADD ? 2 : 3, 1); break;
         case IR_CALL_C:
         {
             int pops, pushes;

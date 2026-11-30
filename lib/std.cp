@@ -257,6 +257,20 @@ int process_id()
 }
 void process_exit(int code) { exit(code) }         // flushes output first
 
+// the pid of the process that started this one (0 when windows can't tell)
+int process_parent_id()
+{
+    if (__windows())
+    {
+        // PROCESS_BASIC_INFORMATION: the parent's pid is its sixth field
+        int info[6] = {0}
+        let me = __wincall("GetCurrentProcess")
+        if (__i32(__wincall("ntdll!NtQueryInformationProcess", me, 0, info, 48, 0)) != 0) return 0
+        return info[5]
+    }
+    return syscall(110)                             // getppid
+}
+
 // process_spawn("ls", "-l", dir): run a program as a child, OK(its pid), or
 // the error when it can't be started (NOT_FOUND: no such program). a
 // name without '/' is searched in $PATH (windows: the system's search
@@ -347,8 +361,55 @@ RESULT<int> process_wait(int pid)
 // as it would on linux
 RESULT<int> process_terminate(int pid)
 {
-    if (__windows()) return os_result(__win_terminate(pid))
+    if (__windows()) return os_result(__win_terminate(pid, 143))
     return os_result(syscall(62, pid, 15))
+}
+
+// end a child at once (SIGKILL: it can't catch or refuse it); OK(0) when it
+// was sent. wait then reports 137 (128 + SIGKILL), on windows too
+RESULT<int> process_kill(int pid)
+{
+    if (__windows()) return os_result(__win_terminate(pid, 137))
+    return os_result(syscall(62, pid, 9))
+}
+
+// has a child ended? OK(its exit code, as process_wait gives it) when it
+// has: it is reaped then, as by process_wait. while it still runs the error
+// is OS(11), "try again"; it never blocks
+RESULT<int> process_exit_code(int pid)
+{
+    if (__windows()) return os_result(__win_poll(pid))
+    int status = 0
+    int r = syscall(61, pid, &status, 1, 0)         // wait4(WNOHANG)
+    while (r == -4) r = syscall(61, pid, &status, 1, 0)
+    if (r < 0) return os_result(r)
+    if (r == 0) return os_result(-11)               // still running: EAGAIN
+    if ((status & 127) == 0) return OK((status >> 8) & 255)
+    return OK(128 + (status & 127))
+}
+
+// process_exec("ls", "-l"): replace this program with another (POSIX exec).
+// it only returns on failure, with the error; output so far is flushed
+// first. a name without '/' is searched in $PATH. windows has no exec: the
+// program runs as a child, and this process exits with its exit code when
+// it ends (what msvc's _execv does)
+RESULT<int> process_exec(const char * path, ...args)
+{
+    char ** argv = (char **)alloc(8 * (args.len + 2))
+    argv[0] = (char *)path
+    int i = 1
+    for (const let& v in args) { const char * s = v; argv[i] = (char *)s; i++ }
+    __out_sync()
+    if (__windows())
+    {
+        let child = __win_spawn(argv)
+        free((char *)argv)
+        if (child < 0) return os_result(child)
+        exit(__win_wait(child))
+    }
+    let err = __exec_search(path, argv, __argv + __argc + 1)
+    free((char *)argv)
+    return os_result(err)
 }
 
 // ---- processes on windows -------------------------------------------------------
@@ -472,11 +533,19 @@ int __win_wait(int pid)
     return __u32(code)
 }
 
-int __win_terminate(int pid)
+int __win_poll(int pid)    // its exit code when it ended (reaped then), -11 while it runs
+{
+    let h = __win_child_handle(pid)
+    if (h == 0) return -10                          // ECHILD
+    if (__u32(__wincall("WaitForSingleObject", h, 0)) != 0) return -11 // not signaled: still running
+    return __win_wait(pid)
+}
+
+int __win_terminate(int pid, int code)   // code: what wait reports (128 + the linux signal)
 {
     let h = __win_child_handle(pid)
     if (h == 0) return -3                           // ESRCH
-    if (__u32(__wincall("TerminateProcess", h, 143)) != 0) return 0
+    if (__u32(__wincall("TerminateProcess", h, code)) != 0) return 0
     let err = __win_last_error()
     if (__u32(__wincall("WaitForSingleObject", h, 0)) == 0) return 0 // it had ended already (kill succeeds then too)
     return err
@@ -826,6 +895,23 @@ void memset(char * p, int value, int n)
 {
     if (n >= 64) { __memset(p, value, n); return }
     for (let i = 0; i < n; i++) p[i] = (char)value
+}
+
+// memcpy for regions that may overlap. copying forward is safe unless dst
+// starts inside src: then from the end, so nothing is overwritten before it is read
+void memmove(char * dst, const char * src, int n)
+{
+    if (dst <= src || dst >= src + n) { memcpy(dst, src, n); return }
+    let i = n
+    while (i >= 8) { i -= 8; *(int *)(dst + i) = *(int *)(src + i) }
+    while (i > 0) { i--; dst[i] = src[i] }
+}
+
+// compare n bytes as unsigned: < 0, 0 or > 0 as a sorts before, equal to or after b
+int memcmp(const char * a, const char * b, int n)
+{
+    for (let i = 0; i < n; i++) if (a[i] != b[i]) return (int)a[i] - (int)b[i]
+    return 0
 }
 
 // do n bytes at a and b match? (backs == / != on bytes<N>)

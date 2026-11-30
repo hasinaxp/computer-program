@@ -1544,7 +1544,11 @@ These are available in every program without an import. Most are plain
 | `process_spawn(prog, args...)` | run a child: string arguments, `$PATH` searched when `prog` has no `/`, environment and stdin / stdout / stderr inherited (Linux: every open fd). `RESULT<int>`: the pid, or why it couldn't start (`NOT_FOUND`) |
 | `process_wait(pid)` | wait for a child: `RESULT<int>`, its exit code, `128 + n` if signal `n` ended it; an error if not a child |
 | `process_terminate(pid)` | send SIGTERM; `OK(0)` when sent. Windows has no signals: the child ends at once, and `process_wait` reports 143 as on Linux |
+| `process_kill(pid)` | send SIGKILL, which can't be caught; `OK(0)` when sent. Windows: the child ends at once, and `process_wait` reports 137 |
+| `process_exit_code(pid)` | never blocks: `OK(code)` (as `process_wait` gives it, and the child is reaped) once it ended; `OS(11)`, "try again", while it runs; an error if not a child |
+| `process_exec(prog, args...)` | replace this program with `prog` (POSIX exec, `$PATH` searched as for spawn), output flushed first. Only returns on failure, with the error. Windows has no exec: `prog` runs as a child and this process exits with its exit code (as MSVC's `_execv` does) |
 | `process_id()` | this process's pid |
+| `process_parent_id()` | the parent's pid (Windows: 0 if it can't be told) |
 | `process_exit(code)` | flush output and exit (all threads) |
 | `read_line()` | the next line of stdin without its `\n` / `\r\n`, a fresh string; `null` at the end of input |
 | `parse_int(s)` / `parse_float(s)` | `" -42 "`, `"1.5e3"`: `RESULT`, `INVALID` unless the whole string (spaces aside) is a number that fits |
@@ -1666,6 +1670,9 @@ comes after ours.
 | `__wincall("Name", args...)` | call a Win32 function (Microsoft x64 ABI, up to 12 integer / pointer arguments); `"dll!Name"` for a dll other than kernel32. Returns `rax` as an `int`. On Linux it compiles to 0. (std's own Windows code uses it; programs declare Win32 functions with `extern "user32" { ... }`, 8.11) |
 | `__libc("name")`, `__libc("name", "lib")` | the address of a C runtime function when the program links the C runtime anyway (it declares an extern library), else `null`. A *weak* import: it never makes a program depend on C. std uses it to cooperate with C (8.11) |
 | `__atomic_xchg(ptr, v)` | atomically sets `*ptr = v` (64-bit) and returns the old value. |
+| `__atomic_load(ptr)` | reads `*ptr` (64-bit), ordered like the others. Never hoisted or cached by the optimizer, unlike a plain `*ptr`: what a spin loop needs. |
+| `__atomic_add(ptr, v)` | atomically `*ptr += v` (`lock xadd`) and returns the old value. |
+| `__atomic_cas(ptr, expected, desired)` | atomically: if `*ptr == expected` it becomes `desired` (`lock cmpxchg`). Returns the old value, which is `expected` exactly when it swapped. |
 | `__sqrt(x)` | square root (`sqrtsd`): correctly rounded, NaN below zero. An integer argument converts to float. |
 | `__memcpy(dst, src, n)` | copy `n` bytes front to back (`rep movsb`); `void`. `n` must not be negative. |
 | `__memset(dst, byte, n)` | set `n` bytes to the low byte of `byte` (`rep stosb`); `void`. |
@@ -1776,7 +1783,7 @@ std returns a `RESULT` from:
 
 - parsing: `parse_int`, `parse_float` (`INVALID` unless the whole string is a number, overflow included);
 - files: `read_file`, `write_file` (`OK(bytes written)`), the fopen-style `open(path, mode)`;
-- processes: `process_spawn`, `process_wait`, `process_terminate`;
+- processes: `process_spawn`, `process_wait`, `process_terminate`, `process_kill`, `process_exit_code`, `process_exec`;
 - net: `tcp_listen`, `tcp_accept`, `tcp_connect`, `sock_port`, `send_str`, and `recv_str` / `recv_all` (`CLOSED` when the peer has closed).
 
 The raw calls stay as in C, returning a negative errno: `syscall`,

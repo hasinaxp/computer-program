@@ -150,6 +150,8 @@ print(to_upper("hey"))                   // HEY
 | `realloc(p, n)` | resize keeping the contents; new bytes read as zero; `null` p: a fresh block |
 | `memcpy(dst, src, n)` | copy `n` bytes |
 | `memset(p, value, n)` | fill `n` bytes |
+| `memmove(dst, src, n)` | copy `n` bytes; the regions may overlap |
+| `memcmp(a, b, n)` | compare `n` bytes as unsigned: `< 0`, `0`, `> 0` |
 | `mem_eq(a, b, n)` | do `n` bytes match |
 | `alloc_pages(n)` / `free_pages(p, n)` | whole pages straight from the OS (mmap / VirtualAlloc) |
 
@@ -261,9 +263,13 @@ let text = read_file("notes.txt")      // "one\ntwo\n"
 | `argc()` / `arg(i)` | command line arguments (`arg(0)` is the program) |
 | `exit(code)` / `process_exit(code)` | end the process (output flushed, every thread ends) |
 | `process_id()` | |
+| `process_parent_id()` | the parent's pid |
 | `process_spawn(path, args...)` | run a child (searched in `$PATH` without a `/`); `RESULT<int>`: its pid (`NOT_FOUND`: no such program) |
 | `process_wait(pid)` | `RESULT<int>`: its exit code, `128 + n` when signal n ended it |
 | `process_terminate(pid)` | SIGTERM (windows: ends it; wait reports 143); `RESULT<int>` |
+| `process_kill(pid)` | SIGKILL, which it can't refuse (wait reports 137, windows too); `RESULT<int>` |
+| `process_exit_code(pid)` | without blocking: `OK(exit code)` once it ended (reaped then), `OS(11)` "try again" while it runs |
+| `process_exec(path, args...)` | replace this program (POSIX exec); only returns on failure. windows: runs it and exits with its code |
 
 ```c
 for (let i in 1..argc()) print(arg(i))
@@ -573,8 +579,16 @@ print(regex.compile("[,;]\\s*").split("a, b;c"))     // ["a", "b", "c"]
 |---|---|
 | `thread.spawn(f, arg)` | run `f(arg)` (`fn(int) -> void`) on a new kernel thread: `thread.thread` |
 | `thread.join(t)` | wait for it to finish |
+| `thread.detach(t)` | let it run on its own: its stack goes back when it ends; can't be joined after |
+| `thread.yield()` | give the rest of the time slice to another ready thread |
+| `thread.id()` | the calling thread's id (gettid / GetCurrentThreadId) |
+| `sleep_ms(ms)` | (std) sleep the calling thread |
 | `thread.mutex` | `{0}` is unlocked |
 | `m.lock()` / `m.unlock()` | no system call unless contended |
+| `m.try_lock()` | take it if free, without waiting: `bool` |
+| `thread.condition` | `{0}`: a condition variable |
+| `c.wait(m)` | give up `m` (held), sleep until notified, take `m` again. may wake without a notify: wait in a loop |
+| `c.notify_one()` / `c.notify_all()` | wake one / every waiter |
 
 ```c
 import "thread"

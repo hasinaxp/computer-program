@@ -1354,7 +1354,7 @@ static void dump_ir(ir_t * ir)
         "i2f", "f2i", "sext", "f32", "u2f",
         "label", "jmp", "jz", "jnz",
         "call", "call_ptr", "ret", "ret_void",
-        "syscall", "clone", "xchg", "call_c", "push_rt",
+        "syscall", "clone", "xchg", "atomic", "call_c", "push_rt",
         "inline_begin", "inline_end",
         "fsqrt", "memcopy", "memfill", "jtable", "case",
     };

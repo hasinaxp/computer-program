@@ -1,0 +1,13 @@
+ababcdefghijklmnopqrstwxyz
+abcdefghijklmnopqrststwxyz
+true true true 0
+true true
+error: try again
+0
+true
+5
+0 137
+true
+exec replaced the child
+9
+error: not found

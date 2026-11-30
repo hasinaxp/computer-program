@@ -27,14 +27,19 @@ struct thread
     __thread_start * start   // windows / with C: what the thread runs
 }
 
-// what __thread_entry runs: run(self), which sets the thread up and calls f(arg)
-struct __thread_start { fn(int) -> void run; int self; fn(int) -> void f; int arg }
+// what __thread_entry runs: run(self), which sets the thread up and calls f(arg).
+// state: 0 running, 1 finished, 2 detached - whichever of the thread's end
+// and detach comes second frees it
+struct __thread_start { fn(int) -> void run; int self; fn(int) -> void f; int arg; int state }
+
+void __thread_finish(__thread_start * s) { if (__atomic_xchg(&s->state, 1) == 2) free((char *)s) }
 
 void __win_thread_main(int self)
 {
     let s = (__thread_start *)self
     __win_stack_guarantee()        // room for a stack overflow's crash trace, as on the main thread
     s->f(s->arg)
+    __thread_finish(s)
 }
 
 // a thread started through C's pthread_create runs this
@@ -42,6 +47,7 @@ void * __pthread_main(void * s)
 {
     let st = (__thread_start *)s
     st->f(st->arg)
+    __thread_finish(st)
     return null
 }
 
@@ -63,6 +69,7 @@ thread spawn(fn(int) -> void f, int arg)
         t.start = start
         return t
     }
+    __detached_reap()              // stacks of detached threads that have ended
     let stack_size = 1 << 20
     let stack = alloc_pages(stack_size)
     let done = (int *) alloc(8)
@@ -99,6 +106,74 @@ void join(thread & t)
     free((char *)t.done)
     t.done  = null
     t.stack = null
+}
+
+// let t run on its own: what it holds is given back when it ends, and it
+// can't be joined any more
+void detach(thread & t)
+{
+    if (__windows() || t.start != null)    // a windows thread, or one started through C
+    {
+        if (__windows() && t.handle != 0) __wincall("CloseHandle", t.handle)
+        if (!__windows()) ((extern fn(int) -> int32)__libc("pthread_detach", "pthread"))(t.handle)
+        if (t.start != null && __atomic_xchg(&t.start->state, 2) == 1) free((char *)t.start) // it ended already
+    }
+    else if (t.done != null)               // a clone: its stack is in use until it ends
+    {
+        let d = (__detached *)alloc(sizeof(__detached))
+        d->stack = t.stack
+        d->done  = t.done
+        __detached_acquire()
+        d->next = __detached_list
+        __detached_list = d
+        __detached_release()
+        __detached_reap()
+    }
+    t.handle = 0
+    t.start  = null
+    t.done   = null
+    t.stack  = null
+}
+
+// detached clone threads: a thread can't free the stack it runs on, so the
+// stack waits here until the kernel clears `done` (the thread is gone), and
+// the next spawn or detach gives it back
+struct __detached { char * stack; int * done; __detached * next }
+__detached * __detached_list
+int __detached_lock
+void __detached_acquire() { while (__atomic_xchg(&__detached_lock, 1) != 0) {} }
+void __detached_release() { __atomic_xchg(&__detached_lock, 0) }
+
+void __detached_reap()
+{
+    if (__detached_list == null) return
+    __detached_acquire()
+    let at = &__detached_list
+    while (*at)
+    {
+        let d = *at
+        if (__atomic_load(d->done) != 0) { at = &d->next; continue }
+        *at = d->next
+        free_pages(d->stack, 1 << 20)
+        free((char *)d->done)
+        free((char *)d)
+    }
+    __detached_release()
+}
+
+// give the rest of this time slice to another thread that is ready to run
+void yield()
+{
+    if (__windows()) __wincall("SwitchToThread")
+    else syscall(24)                               // sched_yield
+}
+
+// the calling thread's id, the system's (gettid / GetCurrentThreadId): the
+// main thread's is the process id on linux
+int id()
+{
+    if (__windows()) return __u32(__wincall("GetCurrentThreadId"))
+    return syscall(186)                            // gettid
 }
 
 // windows threads run on the stack CreateThread makes (the system tracks its
@@ -147,6 +222,11 @@ void __addr_wake_one(int * p)
     if (__windows()) __wincall("api-ms-win-core-synch-l1-2-0!WakeByAddressSingle", p)
     else syscall(202, p, 129, 1, 0, 0, 0)          // FUTEX_WAKE_PRIVATE one
 }
+void __addr_wake_all(int * p)
+{
+    if (__windows()) __wincall("api-ms-win-core-synch-l1-2-0!WakeByAddressAll", p)
+    else syscall(202, p, 129, 0x7fffffff, 0, 0, 0) // FUTEX_WAKE_PRIVATE all
+}
 
 // ---- mutex ------------------------------------------------------------------
 
@@ -170,3 +250,31 @@ void unlock(mutex & m)
     if (__atomic_xchg(&m.locked, 0) == 2)           // someone may be asleep
         __addr_wake_one(&m.locked)
 }
+
+// take m if it is free, without waiting: true when it is ours now. (a
+// compare-and-swap: an exchange would lose the "someone is waiting" mark)
+bool try_lock(mutex & m) => __atomic_cas(&m.locked, 0, 1) == 0
+
+// ---- condition ----------------------------------------------------------------
+
+// a condition variable. wait(c, m) gives up m (held by the caller) and sleeps
+// until notified, then takes m again. a wakeup can come without a notify, so
+// wait in a loop on what you're waiting for:
+//     lock(m); while (!ready) wait(c, m); ...; unlock(m)
+// seq counts notifies: a notify between unlock and sleep changes it, and the
+// sleep then returns at once instead of missing it
+struct condition
+{
+    int seq
+}
+
+void wait(condition & c, mutex & m)
+{
+    let seen = __atomic_load(&c.seq)
+    unlock(m)
+    __addr_wait(&c.seq, seen)
+    lock(m)
+}
+
+void notify_one(condition & c) { __atomic_add(&c.seq, 1); __addr_wake_one(&c.seq) }
+void notify_all(condition & c) { __atomic_add(&c.seq, 1); __addr_wake_all(&c.seq) }

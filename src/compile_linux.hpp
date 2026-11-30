@@ -632,6 +632,30 @@ static void gen_ins(codegen_t & cg, ir_func_t * fn, ir_ins_t & ins,
             x_push_rcx(cg);                                   // the old value
             break;
 
+        case IR_ATOMIC:
+            if (ins.a == ATOMIC_LOAD)                         // a plain load: x86 orders it (its
+            {                                                 // stores are xchg); being an op of its own
+                x_pop_rax(cg);                                //   keeps the optimizer from hoisting it
+                B(REX_W, OP_MOV_LOAD, MODRM(MOD_IND, RAX, RAX)); // mov rax, [rax]
+                x_push_rax(cg);
+            }
+            else if (ins.a == ATOMIC_ADD)
+            {
+                x_pop_rcx(cg);                                // value
+                x_pop_rax(cg);                                // address
+                B(0xF0, REX_W, OP_ESC, 0xC1, MODRM(MOD_IND, RCX, RAX)); // lock xadd [rax], rcx
+                x_push_rcx(cg);                               // the old value
+            }
+            else
+            {
+                x_pop_rcx(cg);                                // desired
+                x_pop_rax(cg);                                // expected (cmpxchg compares with rax)
+                x_pop_rdx(cg);                                // address
+                B(0xF0, REX_W, OP_ESC, 0xB1, MODRM(MOD_IND, RCX, RDX)); // lock cmpxchg [rdx], rcx
+                x_push_rax(cg);                               // the old value
+            }
+            break;
+
         case IR_FSQRT:
             x_pop_rax(cg);
             x_movq_xmm0_rax(cg);

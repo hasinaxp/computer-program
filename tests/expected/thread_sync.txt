@@ -1,0 +1,5 @@
+consumed 500500 in 1000 items
+try_lock while held: false
+try_lock when free: true
+ids distinct: true
+detached threads ran: 13

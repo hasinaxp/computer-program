@@ -573,7 +573,7 @@ Always available, written in the language itself, readable code over raw
 syscalls: `print(a, b, ...) print<fd>(...) putstr eprint` · `len concat substr
 str_eq starts_with index_of parse_int to_str hex` · `max min` (built in, any count,
 numbers only) `clamp swap abs` · `allocate alloc realloc free alloc_pages
-memcpy memset mem_eq` · `open(path, "w") read write write<fd> flush close read_file
+memcpy memmove memset memcmp mem_eq` · `open(path, "w") read write write<fd> flush close read_file
 write_file` · `now sleep_ms time_ms` · `process_spawn process_wait
 process_terminate process_id process_exit` · `argc arg exit
 assert` · `syscall(n, ...)` for anything else · `load_dynamic_lib load_dynamic_func`
@@ -739,8 +739,9 @@ int main()
 ```
 
 Real kernel threads: `spawn` is built on the compiler's `__clone` builtin
-(clone(2) with a fresh stack), `join` and `mutex` on futex(2), and the atomic
-`__atomic_xchg` builtin. Read lib/thread.cp — it is 60 lines.
+(clone(2) with a fresh stack), `join`, `mutex` and `condition` on futex(2),
+and the compiler's atomic builtins. `detach`, `try_lock`, `yield` and `id`
+are there too. Read lib/thread.cp; it is short.
 
 ### Calling C
 

@@ -309,6 +309,22 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
         emit(g, IR_XCHG);
         return type_prim(TYPE_INT);
     }
+    // __atomic_load(p), __atomic_add(p, v) (returns the old value),
+    // __atomic_cas(p, expected, desired) (returns the old value: == expected
+    // when it swapped). 8 bytes at p; lib/atomic.cp wraps them
+    int atomic_kind = str_eq(name, "__atomic_load") ? ATOMIC_LOAD : str_eq(name, "__atomic_add") ? ATOMIC_ADD
+                    : str_eq(name, "__atomic_cas") ? ATOMIC_CAS : -1;
+    if (atomic_kind >= 0)
+    {
+        int want = atomic_kind == ATOMIC_LOAD ? 1 : atomic_kind == ATOMIC_ADD ? 2 : 3;
+        if (args.count != want)
+            error_at(pos, "%s takes %d argument%s", name, want, want == 1 ? "" : "s");
+        type_t * pt = gen_expr(g, args[0]);
+        if (pt->kind != TYPE_PTR) error_at(args[0]->pos, "%s needs a pointer", name);
+        for (int i = 1; i < want; i++) gen_expr(g, args[i]);
+        emit(g, IR_ATOMIC, atomic_kind);
+        return type_prim(TYPE_INT);
+    }
     if (str_eq(name, "__sqrt")) // sqrtsd: correctly rounded square root
     {
         if (args.count != 1) error_at(pos, "__sqrt takes 1 argument");

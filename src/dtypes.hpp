@@ -316,6 +316,9 @@ enum ir_op_t
                      //   child calls fn(arg) then exits. see compile_linux.hpp.
     IR_XCHG,         // atomic: pop value, pop addr, xchg [addr] <-> value,
                      //   push the old value. backs mutexes in lib/thread.cp.
+    IR_ATOMIC,       // the other atomics on 8 bytes, a = which (ATOMIC_*), each
+                     //   pushes a value and orders memory like xchg (never
+                     //   moved or cached by the optimizer). backs lib/atomic.cp.
     IR_CALL_C,       // call C code with the platform's C ABI (System V on linux,
                      //   Microsoft x64 on windows). a = words popped. b packs the
                      //   signature (ir->c_sigs[b & 0xffffffff]) and the target:
@@ -382,6 +385,15 @@ struct c_import_t
     const char * lib;   // the loader's name for it: "libc.so.6", "ucrtbase.dll"
     const char * name;  // the symbol
     bool         weak;  // wanted only if the program is dynamic anyway (0 otherwise)
+};
+
+// IR_ATOMIC kinds (ins.a)
+enum
+{
+    ATOMIC_LOAD,     // pop addr; push [addr]
+    ATOMIC_ADD,      // pop value, pop addr; lock xadd: [addr] += value, push the old [addr]
+    ATOMIC_CAS,      // pop desired, pop expected, pop addr; lock cmpxchg: if [addr] ==
+                     //   expected it becomes desired. push the old [addr] (== expected: it worked)
 };
 
 // IR_LOAD / IR_STORE flags (ins.b)
