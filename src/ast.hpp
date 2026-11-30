@@ -765,6 +765,18 @@ static bool is_cast_start(parser_t & p)
     bool named = (t1.kind == TOK_KEYWORD && is_type_keyword(t1.text));
     if (!named && t1.kind != TOK_IDENT) return false;
     int i = p.at + 2;
+    if (!named && tok_is_punct(p.tokens[i], "<")) // (node_t<T> *): template arguments
+        for (int depth = 0;; i++)
+        {
+            token_t & k = p.tokens[i];
+            if (tok_is_punct(k, "<")) depth++;
+            else if (tok_is_punct(k, ">")) depth--;
+            else if (tok_is_punct(k, ">>")) depth -= 2;
+            else if (k.kind != TOK_IDENT && !tok_is_punct(k, ",") && !tok_is_punct(k, "*")
+                     && !(k.kind == TOK_KEYWORD && is_type_keyword(k.text)))
+                return false;
+            if (depth <= 0) { i++; break; }
+        }
     int stars = 0;
     while (tok_is_punct(p.tokens[i], "*")) { stars++; i++; }
     if (!tok_is_punct(p.tokens[i], ")")) return false;

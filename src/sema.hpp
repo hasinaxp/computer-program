@@ -241,6 +241,7 @@ static const char * g_main_path = ""; // the file named on the command line
 
 struct sema_t
 {
+    int                    behind_ptr;   // resolving a pointer's target: an incomplete struct is fine
     ptrmap_t               escape_state; // AST_PARAM -> 1 analyzing, 2 reads, 3 maybe keeps, 4 keeps
     list_t<ast_node_t*>    inferring;    // functions whose result type is being inferred
     list_t<ast_node_t*>    func_srcs;    // AST_FUNC decls (incl. templates & operators)
@@ -732,7 +733,7 @@ static struct_info_t * instantiate_struct(sema_t & sema, ast_node_t * node,
     struct_info_t * info = find_struct_info(sema, mangled);
     if (info)
     {
-        if (!info->complete)
+        if (!info->complete && !sema.behind_ptr)
             error_at(pos, "struct '%s' contains itself by value (use a pointer)", mangled);
         return info;
     }
@@ -742,6 +743,8 @@ static struct_info_t * instantiate_struct(sema_t & sema, ast_node_t * node,
     info->templ_name = node->name;
     info->templ_args = args;
     add_struct_info(sema, info); // register before fields: self pointers are fine
+    int behind = sema.behind_ptr; // its own fields are checked from scratch
+    sema.behind_ptr = 0;
 
     list_t<binding_t> bindings = {};
     for (int i = 0; i < node->template_params.count; i++)
@@ -774,6 +777,7 @@ static struct_info_t * instantiate_struct(sema_t & sema, ast_node_t * node,
         info->size     = (size + align - 1) & ~(align - 1);
         info->align    = align;
         info->complete = true;
+        sema.behind_ptr = behind;
         return info;
     }
 
@@ -787,6 +791,7 @@ static struct_info_t * instantiate_struct(sema_t & sema, ast_node_t * node,
         push(info->fields, f);
     }
     layout_fields(info);
+    sema.behind_ptr = behind;
     return info;
 }
 
@@ -850,7 +855,13 @@ static type_t * resolve_type(sema_t & sema, ast_node_t * node, list_t<binding_t>
             }
             return type_bytes(sema, n, node->pos);
         }
-        case AST_TYPE_PTR:   return type_ptr(resolve_type(sema, node->children[0], bindings));
+        case AST_TYPE_PTR:
+        {
+            sema.behind_ptr++;
+            type_t * t = resolve_type(sema, node->children[0], bindings);
+            sema.behind_ptr--;
+            return type_ptr(t);
+        }
         case AST_TYPE_REF:   return type_ref(resolve_type(sema, node->children[0], bindings));
         case AST_TYPE_ARRAY:
         {
@@ -946,6 +957,7 @@ static ast_node_t * func_body_node(ast_node_t * fn)
     return fn->children[fn->kind == AST_LAMBDA || fn->is_lambda ? 1 : 2];
 }
 
+static bool needs_drop(sema_t & sema, type_t * t);
 static func_inst_t * get_instance(sema_t & sema, ast_node_t * node, list_t<binding_t> bindings, src_pos_t pos)
 {
     int * head = ptrmap_find(sema.inst_by_node, node);
@@ -987,7 +999,9 @@ static func_inst_t * get_instance(sema_t & sema, ast_node_t * node, list_t<bindi
             for (int b = 0; b < bindings.count; b++)
                 if (str_eq(bindings[b].name, "..."))
                 {
-                    push(inst->param_types, bindings[b].type);
+                    // a value with _on_destroy is lent, not given: print(v) leaves v alone
+                    type_t * pt = bindings[b].type;
+                    push(inst->param_types, pt->kind == TYPE_STRUCT && needs_drop(sema, pt) ? type_ref(pt) : pt);
                     push(inst->param_names, (const char*)str_format("%s#%d", param->name, inst->pack_count++));
                 }
             continue;
@@ -1088,7 +1102,9 @@ static bool unify_type(sema_t & sema, ast_node_t * param_ast, type_t * arg,
             if (param_ast->children.count) // e.g. vec_t<T> against vec_t<int>
             {
                 if (arg->kind != TYPE_STRUCT || !arg->strct->templ_name) return false;
-                if (!str_eq(arg->strct->templ_name, param_ast->name)) return false;
+                ctx_scope_t ctx(param_ast->pos.file); // `box<T>` in module m is m.box
+                ast_node_t * src = find_struct_src(sema, param_ast->name);
+                if (!str_eq(arg->strct->templ_name, src ? src->name : param_ast->name)) return false;
                 if (arg->strct->templ_args.count != param_ast->children.count) return false;
                 for (int i = 0; i < param_ast->children.count; i++)
                 {

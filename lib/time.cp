@@ -1,7 +1,7 @@
 // ============================================================================
 //  time.cp - dates, clocks and timers
 //
-//      include "time"
+//      import "time"
 //
 //  wall clock time is UTC (there is no timezone database here). the calendar
 //  math is howard hinnant's classic days<->civil algorithm, in plain .cp.
@@ -35,7 +35,7 @@ int time_ns()        // monotonic nanoseconds (for measuring, not for dates)
 
 // ---- calendar -----------------------------------------------------------------
 
-struct datetime_t
+struct datetime
 {
     int year
     int month    // 1..12
@@ -71,25 +71,25 @@ int __days_from_civil(int y, int m, int d)
     return era * 146097 + doe - 719468
 }
 
-datetime_t datetime_from_unix(int secs)
+datetime datetime_from_unix(int secs)
 {
     let days = secs / 86400
     let rem  = secs % 86400
     let y, m, d = __civil_from_days(days)
-    datetime_t dt = {y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60}
+    datetime dt = {y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60}
     return dt
 }
 
-int unix_from_datetime(datetime_t & dt)
+int unix_from_datetime(datetime & dt)
 {
     // (parens keep the expression going across lines - newlines end statements)
     return (__days_from_civil(dt.year, dt.month, dt.day) * 86400
             + dt.hour * 3600 + dt.minute * 60 + dt.second)
 }
 
-datetime_t now_utc() => datetime_from_unix(time_unix())
+datetime now_utc() => datetime_from_unix(time_unix())
 
-char * __str__(datetime_t & dt)  // "2026-09-18 12:30:00" - print and f-strings use this
+char * __str__(datetime & dt)  // "2026-09-18 12:30:00" - print and f-strings use this
 {
     return f"{dt.year}-{dt.month:02}-{dt.day:02} {dt.hour:02}:{dt.minute:02}:{dt.second:02}"
 }
@@ -116,18 +116,18 @@ char * weekday_name(int dow)
 
 // ---- timers ---------------------------------------------------------------------
 
-struct timer_t
+struct timer
 {
     int start_ns
 }
 
-timer_t timer_start()
+timer timer_start()
 {
-    timer_t t = {time_ns()}
+    timer t = {time_ns()}
     return t
 }
 
-int   elapsed_ns(timer_t & t) => time_ns() - t.start_ns
-float elapsed_ms(timer_t & t) => (float)(time_ns() - t.start_ns) / 1000000.0
-float elapsed_s(timer_t & t)  => (float)(time_ns() - t.start_ns) / 1000000000.0
-void  restart(timer_t & t)    { t.start_ns = time_ns() }
+int   elapsed_ns(timer & t) => time_ns() - t.start_ns
+float elapsed_ms(timer & t) => (float)(time_ns() - t.start_ns) / 1000000.0
+float elapsed_s(timer & t)  => (float)(time_ns() - t.start_ns) / 1000000000.0
+void  restart(timer & t)    { t.start_ns = time_ns() }

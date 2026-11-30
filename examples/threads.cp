@@ -2,7 +2,7 @@
 
 import "thread"
 
-thread.mutex_t m = {0}
+thread.mutex m = {0}
 int counter
 
 void worker(int id)
@@ -17,7 +17,7 @@ void worker(int id)
 
 int main()
 {
-    thread.thread_t threads[4]
+    thread.thread threads[4]
     for (let i = 0; i < 4; i++) threads[i] = thread.spawn(worker, i)
     for (let i = 0; i < 4; i++) thread.join(threads[i])
     print(f"counter = {counter}")   // 40000, every run

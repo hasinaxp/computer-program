@@ -235,7 +235,8 @@ static void gen_pack_for(genfn_t & g, ast_node_t * node)
         int l_next = new_label(g);
         enter_loop(g, l_end, l_next);
         ast_node_t * b = body;
-        local_t * var = for_in_var(g, node, g.inst->param_types[g.inst->pack_first + k], &b);
+        type_t * t = g.inst->param_types[g.inst->pack_first + k];
+        local_t * var = for_in_var(g, node, t->kind == TYPE_REF ? t->inner : t, &b);
         gen_addr(g, pack_elem(g, k, node->pos));
         emit_set_local(g, var->offset);
         gen_stmt(g, b);

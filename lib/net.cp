@@ -1,7 +1,7 @@
 // ============================================================================
 //  net.cp - tcp/ip networking over raw linux syscalls, or winsock on windows
 //
-//      include "net"
+//      import "net"
 //
 //  ipv4 tcp sockets: listen, accept, connect, plus small send/recv helpers.
 //  builds sockaddr_in structures by hand - there is no libc resolver here,
@@ -13,6 +13,8 @@
 //  through which std's read / write / close reach those calls - a socket is
 //  used exactly as on linux.
 // ============================================================================
+
+import "ds"     // the windows socket set
 
 
 // ---- sockaddr_in construction ---------------------------------------------------
@@ -147,7 +149,7 @@ int __sock_call(int nr, int fd, char * a, int * b) => __sock_call(nr, fd, a, (in
 // ---- windows: winsock -----------------------------------------------------------------
 
 bool __winsock_ready
-map_t<int, int> __sockets        // the live sockets (a set: the values are unused)
+ds.map<int, int> __sockets        // the live sockets (a set: the values are unused)
 int __sockets_lock
 
 void __sockets_acquire() { while (__atomic_xchg(&__sockets_lock, 1) != 0) {} }
@@ -156,7 +158,7 @@ void __sockets_release() { __sockets_lock = 0 }
 void __sockets_add(int s)
 {
     __sockets_acquire()
-    set(__sockets, s, 1)
+    __sockets.set(s, 1)
     __sockets_release()
 }
 
@@ -176,8 +178,8 @@ void __winsock_init()
 bool __socket_io(int op, int fd, char * buf, int n, int * result)
 {
     __sockets_acquire()
-    let mine = has(__sockets, fd)
-    if (mine && op == 2) remove(__sockets, fd)      // before closing: the handle value may come back
+    let mine = __sockets.has(fd)
+    if (mine && op == 2) __sockets.remove(fd)     // before closing: the handle value may come back
     __sockets_release()
     if (!mine) return false
     if (n > 1 << 30) n = 1 << 30                    // recv / send take an int length

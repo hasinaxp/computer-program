@@ -10,4 +10,4 @@ apple fig pear
 5 the=3 and=2 dog=-1 true false
 4 false 1
 5000 true
-panic: vec index 500 out of range (count 99)
+panic: vector index 500 out of range (count 99)

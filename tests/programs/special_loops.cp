@@ -1,8 +1,9 @@
-int total(vec_t<int> & v) { let t = 0; for (let x in v) t += x; return t }
-int first_big(vec_t<int> & v) { for (let x in v) if (x > 2) return x; return -1 }
+import "ds"
+int total(ds.vector<int> & v) { let t = 0; for (let x in v) t += x; return t }
+int first_big(ds.vector<int> & v) { for (let x in v) if (x > 2) return x; return -1 }
 int main()
 {
-    let v = vec_t<int>{}
+    let v = ds.vector<int>{}
     for (let i in 0..6) v.push(i)
     let s = 0
     for (let x in v)
@@ -18,6 +19,6 @@ int main()
     n = in
     in = 7
     print(n, in)
-    for (let p in split("a b c", " ")) print(p)
+    for (let p in ds.split("a b c", " ")) print(p)
     return 0
 }

@@ -171,7 +171,7 @@ leave it. (Not allowed to `return` from inside a defer.)
 ```c
 for (let i in 0..n)  print(i)      // half open range
 for (let& x in arr)  x *= 2        // fixed arrays; x is a REFERENCE to the element
-for (let& x in v)    x *= 2        // anything with __iter__ / __next__ (vec_t, map_t keys, strings)
+for (let& x in v)    x *= 2        // anything with __iter__ / __next__ (ds.vector, ds.map keys, strings)
 ```
 
 ### Special functions (python style)
@@ -195,7 +195,7 @@ char * __str__(bag_t & b) => f"bag of {b.n}"
 for (let e in range_t{0, 7, 0}) print(e)        // 0 2 4 6
 bag_t b = {{4, 8}, 2}
 print(8 in b, len(b), b, b ? "full" : "empty")   // true 2 bag of 2 full
-let names = vec_t<char *>{}
+let names = ds.vector<char *>{}          // import "ds"
 names.push("ada")
 print(names, "ada" in names)                 // ["ada"] true
 ```
@@ -448,22 +448,34 @@ process_terminate process_id process_exit` · `rand rand_range` · `argc arg exi
 assert` · `syscall(n, ...)` for anything else · `load_dynamic_lib load_dynamic_func`
 · `read_line` · `floor ceil round trunc fmod exp log log2 log10 pow sin cos tan
 atan atan2 asin acos is_nan is_inf PI` · `parse_float trim to_upper to_lower
-replace ends_with contains index_of(s, sub) split join` · `vec_t<T>` and
-`map_t<K, V>`:
+replace ends_with contains index_of(s, sub)`. Every function is listed in
+[cheatsheet.md](cheatsheet.md).
+
+### Data structures and algorithms (lib/ds.cp)
+
+Not part of std: `import "ds"` for `ds.vector<T>`, `ds.map<K, V>`,
+`ds.list<T>` (doubly linked), `sort reverse find binary_search`, and the
+string helpers that make vectors, `ds.split ds.join ds.free_all`:
 
 ```c
-let counts = map_t<char *, int>{}
+import "ds"
+
+let counts = ds.map<char *, int>{}
 let line = read_line()                   // null at the end of input
 defer free(line)
-let words = split(line, " ")             // a vec_t<char *>
-for (let i in 0..words.count) counts[words[i]] += 1
-words.free_all()                         // split's strings; the vec frees itself
+let words = ds.split(line, " ")          // a ds.vector<char *>
+for (const let& w in words) counts[w] += 1
+words.free_all()                         // split's strings; the vector frees itself
 print(counts.get("the", 0))
 
-let v = vec_t<float>{}
+let l = ds.list<int>{}
+l.push_back(2); l.push_front(1)
+print(l, l.pop_back(), *l.front())       // [1, 2] 2 1
+
+let v = ds.vector<float>{}
 v.push(2.5); v.push(-1.0)
 v.sort()                                 // or v.sort((float a, float b) => a > b)
-print(v[0], v.count, sqrt(abs(v[0])) * PI)
+print(v[0], v.count, v.binary_search(2.5))
 ```
 
 ### Variadic functions
@@ -500,7 +512,7 @@ free(s)
 ```c
 import "time"
 
-let d = time.now_utc()                   // time.datetime_t {year, month, day, ...}
+let d = time.now_utc()                   // time.datetime {year, month, day, ...}
 print(f"today is {d}")                   // "2026-09-18 12:30:00" via __str__
 print(time.weekday_name(time.day_of_week(time.time_unix())))
 time.unix_from_datetime(d)  time.datetime_from_unix(u)   // exact civil calendar math
@@ -536,7 +548,7 @@ runs a server thread and a client in one process.
 ```c
 import "thread"
 
-thread.mutex_t m = {0}
+thread.mutex m = {0}
 int counter
 
 void worker(int id)
@@ -546,7 +558,7 @@ void worker(int id)
 
 int main()
 {
-    thread.thread_t t[4]
+    thread.thread t[4]
     for (let i = 0; i < 4; i++) t[i] = thread.spawn(worker, i)
     for (let i = 0; i < 4; i++) thread.join(t[i])
     print(f"counter = {counter}")   // 40000
@@ -554,7 +566,7 @@ int main()
 ```
 
 Real kernel threads: `spawn` is built on the compiler's `__clone` builtin
-(clone(2) with a fresh stack), `join` and `mutex_t` on futex(2), and the atomic
+(clone(2) with a fresh stack), `join` and `mutex` on futex(2), and the atomic
 `__atomic_xchg` builtin. Read lib/thread.cp — it is 60 lines.
 
 ### Dynamic library loading
@@ -638,6 +650,8 @@ tests/run_tests.sh       golden-output test suite (both builds)
 tests/programs/          programs pinning down semantics the optimizer must keep
 bench/                   benchmarks with equivalent C, and bench/run.sh
 language_manual.md       the precise semantics, abi and ir contract
+lib/ds.cp                vector, map, list, algorithms (import "ds")
+cheatsheet.md            every library function, one table per area, with examples
 ```
 
 Each stage is one readable header with one job; `--emit-tokens/-ast/-ir` let you
@@ -693,8 +707,8 @@ ABI) under `if (__windows())`: argv, open, processes, threads.
 - A non-`void` function that can reach its end without `return` is a compile
   error (`main` returns 0). Integer division by a literal 0 and a literal index
   outside a fixed array are compile errors; other indexes are checked at run
-  time for `vec_t` always, for arrays under `--safe`.
-- `vec_t` / `map_t` copy elements as plain bytes: elements with
+  time for `ds.vector` always, for arrays under `--safe`.
+- `ds.vector` / `ds.map` / `ds.list` copy elements as plain bytes: elements with
   `_on_destroy` are not destroyed with the container.
 - Directly called functions take up to 6 arguments in registers; calls through
   function values (and `-O0` builds) push them. There is no auto-vectorization.

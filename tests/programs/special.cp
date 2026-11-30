@@ -1,4 +1,5 @@
 // a user type with the whole protocol
+import "ds"
 struct deck_t { int cards[8]; int n }
 int __len__(deck_t & d) => d.n
 int * operator[](deck_t & d, int i) => &d.cards[i]
@@ -31,23 +32,23 @@ int main()
     print(f && !g, f || g, !f, f ? "on" : "off")
     while (f) f.on = false
 
-    let v = vec_t<int>{}
+    let v = ds.vector<int>{}
     for (let i in 0..5) v.push(i * i)
     for (let& x in v) x += 1
     print(v, len(v), 9 in v, 10 in v, v ? "full" : "empty")
-    let w = vec_t<char *>{}
+    let w = ds.vector<char *>{}
     w.push("a"); w.push("b")
     print(w, "b" in w)
-    let e = vec_t<float>{}
+    let e = ds.vector<float>{}
     if (!e) print("e is empty", e)
 
-    let m = map_t<char *, int>{}
+    let m = ds.map<char *, int>{}
     m["one"] = 1
     m["two"] = 2
     let keys = 0
     for (let k in m) keys += m[k]
     print(keys, len(m), "one" in m, "six" in m, m.count == 2)
-    let pm = map_t<pt_t, char *>{}
+    let pm = ds.map<pt_t, char *>{}
     pm.set(pt_t{1, 2}, "a")
     print(pt_t{1, 2} in pm, pt_t{2, 1} in pm, hash(pt_t{0, 7}), hash(42) == hash(42))
 

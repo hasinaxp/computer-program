@@ -1168,6 +1168,9 @@ static type_t * gen_pack_array(genfn_t & g, src_pos_t pos)
             error_at(pos, "'%s.values' as an array needs arguments of one type (got '%s' and '%s'): "
                      "index it with a constant, or use for (let v in %s)", in->pack_name, type_to_string(et),
                      type_to_string(in->param_types[in->pack_first + k]), in->pack_name);
+    if (et->kind == TYPE_REF)
+        error_at(pos, "'%s.values' as an array would copy '%s' (it has _on_destroy): use for (let& v in %s)",
+                 in->pack_name, type_to_string(et->inner), in->pack_name);
     type_t * at = type_array(et, n);
     int tmp = alloc_temp_of(g, at);
     int es = type_size(et);

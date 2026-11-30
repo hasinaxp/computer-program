@@ -177,8 +177,8 @@ int main()
   `p`'s struct; a plain call `norm(p)` does not.
 - **`match`** arms name union members bare or qualified:
   `circle(r) =>` and `geometry.circle(r) =>` both work.
-- **std** is always loaded and unprefixed (`print`, `len`, `vec_t`, ...).
-  `lib/thread.cp`, `lib/net.cp`, `lib/time.cp` are ordinary modules:
+- **std** is always loaded and unprefixed (`print`, `len`, `alloc`, ...).
+  `lib/ds.cp`, `lib/thread.cp`, `lib/net.cp`, `lib/time.cp` are ordinary modules:
   `import "thread"` then `thread.spawn(f, 1)`, `m.lock()`.
 - **Locals** can't take the name of a module imported in their file: pick
   another name or import it `as` something else.
@@ -948,7 +948,7 @@ for (i in xs) ...                  // error: for-in needs the variable's type
   `arr[k]` for k = 0..n-1, n is the compile-time length;
 - on anything else, the iteration protocol of 8.9 (`__iter__` / `__next__`,
   or `__len__` + `operator[]`), each element taken as `decl` says.
-- A temporary (`for (const let& p in split(s, " "))`) is kept alive until the loop ends.
+- A temporary (`for (const let& p in ds.split(s, " "))`) is kept alive until the loop ends.
 
 **`switch (e)`:**
 - `e` must be an integer kind or a pointer. A `char*` scrutinee compares with
@@ -1340,7 +1340,9 @@ lost, and there are no `va_start` / `va_arg` / format strings to get wrong.
   cost, and `for (let v in args)` resolves overloads per element.
 - **Passing:** extra arguments pass **by value**. Arrays decay to pointers and
   `const` drops (they are copies). Writing to `v` changes the copy, not the
-  caller's variable.
+  caller's variable. A struct with `_on_destroy` is the exception: it is lent
+  by reference, so `print(v)` leaves `v` usable (and `args.values` can't be
+  made into an array of them).
 - **Overloads:** a variadic overload is the last resort. Any non-variadic
   overload that fits wins, so `print(x)` still uses the fast single-value
   `print`.
@@ -1423,9 +1425,16 @@ These are available in every program without an import. Most are plain
 | `parse_float(s)` | `"1.5e3"`, `"-0.25"`; leading spaces skipped, stops at the first bad character |
 | `trim to_upper to_lower replace(s, from, to)` | fresh strings |
 | `ends_with contains index_of(s, sub, from = 0)` | |
-| `split(s, sep)` → `vec_t<char *>` · `join(parts, sep)` · `free_all(parts)` | `split` allocates each part: `free_all` frees them |
-| `vec_t<T>` | growable array: `push pop last insert remove_at clear reserve sort(v)` / `sort(v, less)`; `v[i]` is bounds checked (a panic with a trace); `v.count`; frees its buffer at scope exit |
-| `map_t<K, V>` | hash map: `set get(k)` (a `V*`, `null` when missing) `get(k, fallback) has remove`; `m[k]` inserts a zero value when missing (`m[w] += 1`); `char *` keys are copied in; other key types need `uint hash(K)` and `==` (or `key_eq`); frees everything at scope exit |
+
+`import "ds"` (lib/ds.cp, not part of std) adds the containers:
+
+| function | notes |
+|---|---|
+| `ds.split(s, sep)` → `ds.vector<char *>` · `ds.join(parts, sep)` · `ds.free_all(parts)` | `split` allocates each part: `free_all` frees them |
+| `ds.list<T>` | doubly linked: `push_back push_front pop_back pop_front front back` (pointers) `remove(x) reverse clear`; frees its nodes at scope exit |
+| `sort(v)` / `sort(v, less)` · `reverse` · `find(v, x)` · `binary_search(v, x)` | on a `ds.vector`; `find` / `binary_search` give an index or -1 |
+| `ds.vector<T>` | growable array: `push pop last insert remove_at clear reserve sort(v)` / `sort(v, less)`; `v[i]` is bounds checked (a panic with a trace); `v.count`; frees its buffer at scope exit |
+| `ds.map<K, V>` | hash map: `set get(k)` (a `V*`, `null` when missing) `get(k, fallback) has remove`; `m[k]` inserts a zero value when missing (`m[w] += 1`); `char *` keys are copied in; other key types need `uint hash(K)` and `==` (or `key_eq`); frees everything at scope exit |
 
 ```c
 print("x =", x, "pt =", p, 2.5)          // x = 3 pt = (1, 2) 2.500000
@@ -1494,7 +1503,7 @@ virtual and a call that the optimizer inlines costs what the body costs.
 | `if (c)`, `while (c)`, `!c`, `c && d`, `c ? a : b` | `__bool__(c)`, else `__len__(c) != 0` | `&&` / `\|\|` short circuit. A declared `operator&&` / `operator!` wins. A struct with neither is an error. |
 | `len(c)` | `__len__(c)` | |
 | `print(c)`, `f"{c}"`, `to_str(c)` | `__str__(c)` | returns a fresh string. Before `__str__`, a `to_str` overload of your own does the same. |
-| `hash(k)` | `__hash__(k)` | `map_t` keys use it (with `==` or `key_eq`) |
+| `hash(k)` | `__hash__(k)` | `ds.map` keys use it (with `==` or `key_eq`) |
 | `iter(c)`, `next(it)` | `__iter__(c)`, `__next__(it)` | manual iteration |
 
 The rest of python's list already has a form: `a[i]` is `operator[]`, `f(x)`
@@ -1502,8 +1511,9 @@ on a struct is `operator()`, `==` / `<` / `+` ... are `operator==` ... (6.8),
 and the destructor is `_on_destroy` (9.7).
 
 std gives strings (`for (let c in s)` walks the chars, `"ab" in s`, `'a' in s`),
-`vec_t` (iterate, `in`, `len`, truth, prints as `[1, 2]`) and `map_t`
-(iterates its keys, `in`, `len`, truth, prints as `{"a": 1}`) these.
+and lib/ds gives `ds.vector` / `ds.list` (iterate, `in`, `len`, truth, print as
+`[1, 2]`) and `ds.map` (iterates its keys, `in`, `len`, truth, prints as
+`{"a": 1}`) these.
 
 ```c
 struct deck_t { int cards[52]; int n }
@@ -1521,7 +1531,7 @@ print(30 in d, len(d), d)     // true 3 deck of 3
 if (d) print("not empty")     // __len__(d) != 0
 for (let v in countdown_t{3, 0}) print(v)   // 3 2 1
 
-let v = vec_t<int>{}
+let v = ds.vector<int>{}
 v.push(1); v.push(4)
 for (let& x in v) x += 1           // [2, 5]
 print(v, 5 in v, len(v))      // [2, 5] true 2

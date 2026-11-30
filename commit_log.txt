@@ -26,3 +26,29 @@ for-in declares its variable like C++'s range for (`in` for `:`); the type is re
     to a scratch register before the fields are written.
 - every .cp, README, manual (for-in section rewritten as a table), vscode snippet
   and go-to-definition updated; tests/errors/for_in_untyped, for_in_range_ref.
+
+cheatsheet.md: every public lib function (std, thread, net, time) and the compiler
+builtins, a table per area with short examples; listed in the README structure.
+
+lib/ds.cp: data structures and algorithms, a module outside std (import "ds")
+- vec_t -> ds.vector, map_t -> ds.map (moved out of std with their protocol
+  functions), new ds.list<T> (doubly linked: push/pop front/back, front, back,
+  remove, reverse, clear, for-in, in, len, print), algorithms reverse / find /
+  binary_search next to sort. split / join / free_all moved to ds (they make vectors).
+- std no longer depends on any container: its windows child-process table is a
+  small linked list; __hash__ / key_eq / __repr_add stay in std for user types.
+- library types lose _t: thread.thread, thread.mutex, time.datetime, time.timer,
+  dynlib (internal __str_iter, __thread_start). net imports ds for its windows
+  socket set; module headers say import, not include.
+bugs fixed on the way
+- self referential structs (struct node { node * next }) were rejected as
+  "contains itself by value": a struct behind a pointer may be incomplete
+  (sema.behind_ptr); by-value containment is still caught.
+- (name<T> *) casts parsed as expressions: is_cast_start skips template args.
+- a module's template called UFCS style inside the module (b.put(3)) didn't
+  resolve: unify_type compared the written name (box) with the qualified one
+  (m.box); it now resolves the name in the parameter's own file.
+- print(v) (any variadic call) moved an _on_destroy value away: pack elements of
+  such types are lent by reference now; args.values as an array of them errors.
+- tests: programs/datastructs.cp (ds + the fixes above); std_more expects the
+  "vector index" panic text. README, manual, cheatsheet updated.

@@ -1,7 +1,7 @@
 // ============================================================================
 //  thread.cp - built in threading for the computer program language
 //
-//      include "thread"
+//      import "thread"
 //
 //  real kernel threads via clone(2), joined and synchronized with futex(2).
 //  no runtime, no pthread - the compiler's __clone builtin does the delicate
@@ -14,27 +14,27 @@
 // ============================================================================
 
 
-struct thread_t
+struct thread
 {
     int    tid
     int *  done    // futex cell: 1 while running, cleared by the kernel on exit
     char * stack
     int    handle  // windows: the thread's handle
-    __thread_start_t * start   // windows: what __thread_entry runs
+    __thread_start * start   // windows: what __thread_entry runs
 }
 
 // what __thread_entry runs: run(self), which sets the thread up and calls f(arg)
-struct __thread_start_t { fn(int) -> void run; int self; fn(int) -> void f; int arg }
+struct __thread_start { fn(int) -> void run; int self; fn(int) -> void f; int arg }
 
 void __win_thread_main(int self)
 {
-    let s = (__thread_start_t *)self
+    let s = (__thread_start *)self
     __win_stack_guarantee()        // room for a stack overflow's crash trace, as on the main thread
     s->f(s->arg)
 }
 
 // run f(arg) on a new kernel thread:   let t = spawn(worker, 3)
-thread_t spawn(fn(int) -> void f, int arg)
+thread spawn(fn(int) -> void f, int arg)
 {
     __threaded = true              // from now on the heap takes its lock
     if (__windows()) return __win_spawn_thread(f, arg)
@@ -47,7 +47,7 @@ thread_t spawn(fn(int) -> void f, int arg)
     // | CLONE_THREAD | CLONE_CHILD_CLEARTID
     let flags = 0x210F00
 
-    thread_t t = {0}
+    thread t = {0}
     t.done  = done
     t.stack = stack
     t.tid   = __clone(flags, (int)(stack + stack_size), done, f, arg)
@@ -55,7 +55,7 @@ thread_t spawn(fn(int) -> void f, int arg)
 }
 
 // block until the thread finishes, then give back its stack
-void join(thread_t & t)
+void join(thread & t)
 {
     if (__windows()) { __win_join(t); return }
     if (t.done == null) return     // already joined
@@ -71,10 +71,10 @@ void join(thread_t & t)
 // windows threads run on the stack CreateThread makes (the system tracks its
 // limits and grows it through a guard page): reserve 1 MiB, as on linux,
 // and let it be committed as it is used
-thread_t __win_spawn_thread(fn(int) -> void f, int arg)
+thread __win_spawn_thread(fn(int) -> void f, int arg)
 {
-    thread_t t = {0}
-    let start = (__thread_start_t *)alloc(sizeof(__thread_start_t))
+    thread t = {0}
+    let start = (__thread_start *)alloc(sizeof(__thread_start))
     start->run  = __win_thread_main
     start->self = (int)start
     start->f    = f
@@ -92,7 +92,7 @@ thread_t __win_spawn_thread(fn(int) -> void f, int arg)
     return t
 }
 
-void __win_join(thread_t & t)
+void __win_join(thread & t)
 {
     if (t.handle == 0) return      // already joined, or never started
     __wincall("WaitForSingleObject", t.handle, 0xffffffff)   // INFINITE
@@ -120,19 +120,19 @@ void __addr_wake_one(int * p)
 // locked: 0 free, 1 held, 2 held and someone may be waiting. the kernel is
 // only involved under contention: an uncontended lock / unlock is a single
 // atomic exchange each, no system call.
-struct mutex_t
+struct mutex
 {
     int locked
 }
 
-void lock(mutex_t & m)
+void lock(mutex & m)
 {
     if (__atomic_xchg(&m.locked, 1) == 0) return    // it was free: ours
     while (__atomic_xchg(&m.locked, 2) != 0)        // mark it contended ...
         __addr_wait(&m.locked, 2)                   // ... and sleep while it is
 }
 
-void unlock(mutex_t & m)
+void unlock(mutex & m)
 {
     if (__atomic_xchg(&m.locked, 0) == 2)           // someone may be asleep
         __addr_wake_one(&m.locked)

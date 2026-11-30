@@ -20,7 +20,7 @@ void worker(int id)
 
 int main()
 {
-    thread.thread_t t[4]
+    thread.thread t[4]
     for (let i = 0; i < 4; i++) t[i] = thread.spawn(worker, i)
     for (let i = 0; i < 4; i++) thread.join(t[i])
     print(f"{results[0]} {results[1]} {results[2]} {results[3]}")
