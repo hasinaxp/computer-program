@@ -3,7 +3,7 @@
 //
 //      import "ds"
 //
-//  ds.vector<T> (growable array), ds.hashmap<K, V> (hash map), ds.set<T> (hash
+//  ds.vector<T> (growable array), ds.hashmap<K, V> (hash map), ds.hashset<T> (hash
 //  set), ds.deque<T> (ring buffer, both ends), ds.data_view<T> (a borrowed
 //  slice of contiguous elements; data_view<char> is a string view), algorithms (sort, reverse, find, binary_search) and
 //  the string helpers that produce vectors (split, join, free_all). each type
@@ -335,31 +335,31 @@ template<K, V> bool remove(hashmap<K, V> & m, K key)
     return true
 }
 
-// ---- set<T>: a hash set -----------------------------------------------------------------
-//     let s = ds.set<int>{}    s.add(3) (true when new)    s.has(3)    s.remove(3)    s.count
+// ---- hashset<T>: a hash set -----------------------------------------------------------------
+//     let s = ds.hashset<int>{}    s.add(3) (true when new)    s.has(3)    s.remove(3)    s.count
 //     for (let x in s) ...    `3 in s`    len(s)    if (s)    println(s)
 //     a.union_with(b)    a.intersect_with(b)    a.subtract(b)    a.is_subset(b)
 // same rules as hashmap: string keys are copied in (and freed with the set); other
 // types need `uint __hash__(T)` and `==` (or `bool key_eq(T, T)`).
 
 // a hash set: add(s, x), s.has(x), for (let x in s); frees at scope exit
-template<T> struct set { T * keys; byte * used; int count; int cap }
+template<T> struct hashset { T * keys; byte * used; int count; int cap }
 
 // remove every item
-template<T> void clear(set<T> & s)
+template<T> void clear(hashset<T> & s)
 {
     for (let i = 0; i < s.cap; i++) if (s.used[i]) { __key_drop(s.keys[i]); s.used[i] = 0 }
     s.count = 0
 }
-template<T> void _on_destroy(set<T> & s) { clear(s); free((char *)s.keys); free((char *)s.used) }
-template<T> int __slot(set<T> & s, T x)
+template<T> void _on_destroy(hashset<T> & s) { clear(s); free((char *)s.keys); free((char *)s.used) }
+template<T> int __slot(hashset<T> & s, T x)
 {
     let mask = s.cap - 1
     let i = (int)(__hash__(x) & (uint)mask)
     while (s.used[i] && !key_eq(s.keys[i], x)) i = (i + 1) & mask
     return i
 }
-template<T> void __grow(set<T> & s)
+template<T> void __grow(hashset<T> & s)
 {
     let ok = s.keys, ou = s.used, oc = s.cap
     s.cap = oc ? oc * 2 : 16
@@ -369,7 +369,7 @@ template<T> void __grow(set<T> & s)
         if (ou[i]) { let j = __slot(s, ok[i]); s.used[j] = 1; s.keys[j] = ok[i] }
     free((char *)ok); free((char *)ou)
 }
-template<T> bool add(set<T> & s, T x)   // true when x was not there yet
+template<T> bool add(hashset<T> & s, T x)   // true when x was not there yet
 {
     if ((s.count + 1) * 4 > s.cap * 3) __grow(s)
     let i = __slot(s, x)
@@ -379,9 +379,9 @@ template<T> bool add(set<T> & s, T x)   // true when x was not there yet
     s.count++
     return true
 }
-template<T> bool has(set<T> & s, T x) => s.count > 0 && s.used[__slot(s, x)] != 0   // is x in the set?
+template<T> bool has(hashset<T> & s, T x) => s.count > 0 && s.used[__slot(s, x)] != 0   // is x in the set?
 // remove x; false when it wasn't there
-template<T> bool remove(set<T> & s, T x)
+template<T> bool remove(hashset<T> & s, T x)
 {
     if (s.count == 0) return false
     let mask = s.cap - 1
@@ -406,22 +406,22 @@ template<T> bool remove(set<T> & s, T x)
     }
     return true
 }
-template<T> void union_with(set<T> & a, set<T> & b)   // a gets every element of b
+template<T> void union_with(hashset<T> & a, hashset<T> & b)   // a gets every element of b
 {
     for (let i = 0; i < b.cap; i++) if (b.used[i]) add(a, b.keys[i])
 }
-template<T> void subtract(set<T> & a, set<T> & b)     // a loses every element of b
+template<T> void subtract(hashset<T> & a, hashset<T> & b)     // a loses every element of b
 {
     for (let i = 0; i < b.cap; i++) if (b.used[i]) remove(a, b.keys[i])
 }
-template<T> void intersect_with(set<T> & a, set<T> & b)   // a keeps what b has too
+template<T> void intersect_with(hashset<T> & a, hashset<T> & b)   // a keeps what b has too
 {
     let i = 0
     while (i < a.cap)   // a removal can shift a later key back into slot i: look again
         if (a.used[i] && !has(b, a.keys[i])) remove(a, a.keys[i])
         else i++
 }
-template<T> bool is_subset(set<T> & a, set<T> & b)    // every element of a is in b
+template<T> bool is_subset(hashset<T> & a, hashset<T> & b)    // every element of a is in b
 {
     for (let i = 0; i < a.cap; i++) if (a.used[i] && !has(b, a.keys[i])) return false
     return true
@@ -586,11 +586,11 @@ template<K, V> char * __str__(hashmap<K, V> & m)   // {"a": 1, "b": 2}
 }
 
 
-template<T> int __len__(set<T> & s) => s.count   // len(s): the item count
-template<T> bool __contains__(set<T> & s, T x) => has(s, x)   // x in s
-template<T> struct set_iter { set<T> * s; int i }   // for-in over a set: its items
-template<T> set_iter<T> __iter__(set<T> & s) => set_iter<T>{&s, 0}   // for (let x in s)
-template<T> T * __next__(set_iter<T> & it)   // table order
+template<T> int __len__(hashset<T> & s) => s.count   // len(s): the item count
+template<T> bool __contains__(hashset<T> & s, T x) => has(s, x)   // x in s
+template<T> struct hashset_iter { hashset<T> * s; int i }   // for-in over a set: its items
+template<T> hashset_iter<T> __iter__(hashset<T> & s) => hashset_iter<T>{&s, 0}   // for (let x in s)
+template<T> T * __next__(hashset_iter<T> & it)   // table order
 {
     while (it.i < it.s->cap)
     {
@@ -600,7 +600,7 @@ template<T> T * __next__(set_iter<T> & it)   // table order
     }
     return null
 }
-template<T> char * __str__(set<T> & s)   // {1, 2, 3}
+template<T> char * __str__(hashset<T> & s)   // {1, 2, 3}
 {
     __sb_t b = {0}
     __sb_char(b, '{')

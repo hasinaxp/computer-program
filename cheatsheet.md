@@ -538,13 +538,13 @@ for (let f in ds.split_view("name=ada;age=36", ";")) {
 }
 ```
 
-### ds.set<T>: hash set
+### ds.hashset<T>: hash set
 
 Same key rules as `ds.hashmap`: strings are copied in and freed with the set.
 
 | function | what |
 |---|---|
-| `ds.set<T>{}` | empty |
+| `ds.hashset<T>{}` | empty |
 | `s.add(x)` | `true` when `x` was not there yet |
 | `s.has(x)` / `x in s` | |
 | `s.remove(x)` | `true` when it was there |
@@ -554,10 +554,10 @@ Same key rules as `ds.hashmap`: strings are copied in and freed with the set.
 | `s.count` / `len(s)`, `if (s)`, `for (let x in s)`, `println(s)` | `{1, 2, 3}` when printed, table order |
 
 ```c
-let seen = ds.set<char *>{}
+let seen = ds.hashset<char *>{}
 for (const let& w in ds.split("a b a c", " "))
     if (!seen.add(w)) println("repeat:", w)   // repeat: a
-let other = ds.set<char *>{}
+let other = ds.hashset<char *>{}
 other.add("a"); other.add("z")
 seen.intersect_with(other)
 println(seen)                                 // {"a"}

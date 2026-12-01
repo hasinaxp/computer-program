@@ -35,15 +35,15 @@ int main()
     d.push_front(9)
     println(d, d ? "full" : "empty")
 
-    let st = ds.set<char *>{}
+    let st = ds.hashset<char *>{}
     for (const let& w in ds.split("to be or not to be", " ")) st.add(w)
     println(len(st), "be" in st, st.has("xyz"), st.add("or"), st.add("new"), st.remove("not"), st.remove("not"))
-    let t = ds.set<char *>{}
+    let t = ds.hashset<char *>{}
     t.add("to"); t.add("new"); t.add("zzz")
-    let n = ds.set<int>{}
+    let n = ds.hashset<int>{}
     for (let i in 0..100) n.add(i * 3)
     for (let i in 0..100) n.remove(i * 6)
-    let k = ds.set<int>{}
+    let k = ds.hashset<int>{}
     for (let i in 0..20) k.add(i)
     k.intersect_with(n)
     println(n.count, n.has(3), n.has(6), k, k.is_subset(n), n.is_subset(k))

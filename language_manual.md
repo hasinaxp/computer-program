@@ -1923,7 +1923,7 @@ signal would on Linux.
 | `sort(v)` / `sort(v, less)` · `reverse` · `find(v, x)` · `binary_search(v, x)` | on a `ds.vector`; `find` / `binary_search` give an index or -1 |
 | `ds.vector<T>` | growable array: `push pop last insert remove_at clear reserve sort(v)` / `sort(v, less)`; `v[i]` is bounds checked (a panic with a trace); `v.count`; frees its buffer at scope exit |
 | `ds.hashmap<K, V>` | hash map: `set get(k)` (a `V*`, `null` when missing) `get(k, fallback) has remove`; `m[k]` inserts a zero value when missing (`m[w] += 1`); `char *` keys are copied in; other key types need `uint hash(K)` and `==` (or `key_eq`); frees everything at scope exit |
-| `ds.set<T>` | hash set: `add(x)` (`true` when new) `has remove clear union_with intersect_with subtract is_subset`; keys as in `ds.hashmap`; frees everything at scope exit |
+| `ds.hashset<T>` | hash set: `add(x)` (`true` when new) `has remove clear union_with intersect_with subtract is_subset`; keys as in `ds.hashmap`; frees everything at scope exit |
 | `ds.data_view<T>` | a borrowed slice `{items, count}`: `ds.view(p, n)`, `ds.view(v)` (a vector), `ds.view("text")`, `slice(lo, hi)` (on a view or a vector) `find starts_with ends_with sort reverse binary_search to_vector`, `==`; `d[i]` is bounds checked. Owns nothing: valid while its owner lives and isn't resized. `data_view<char>` is a string view: prints as its text, `to_str(d)` copies it, `ds.split_view(s, sep)` cuts `s` (a string or a view) into views without allocating |
 | `ds.deque<T>` | ring buffer, O(1) at both ends and by index: `push_back push_front pop_back pop_front front back` (pointers) `clear`; `d[i]` is bounds checked; frees its buffer at scope exit |
 
@@ -2032,7 +2032,7 @@ and the destructor is `_on_destroy` (9.7).
 
 std gives strings (`for (let c in s)` walks the chars, `"ab" in s`, `'a' in s`),
 and lib/ds gives `ds.vector` / `ds.deque` (iterate, `in`, `len`, truth, print as
-`[1, 2]`), `ds.set` (the same, printed as `{1, 2}`) and `ds.hashmap` (iterates its keys, `in`, `len`, truth, prints as
+`[1, 2]`), `ds.hashset` (the same, printed as `{1, 2}`) and `ds.hashmap` (iterates its keys, `in`, `len`, truth, prints as
 `{"a": 1}`) these.
 
 ```c

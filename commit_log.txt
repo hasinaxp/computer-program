@@ -65,3 +65,9 @@ compile time leak check (analysis.hpp)
   leak_break, tests/programs/leaks_ok.cp (14 patterns that must compile).
 - manual 9.5 (leaks), 15 (inlining, scalar copies, registers), 8.8
   (__sqrt0); README.
+
+ds: set<T> is now hashset<T>
+- lib/ds.cp: struct set -> hashset, set_iter -> hashset_iter (every
+  method unchanged: add, has, remove, union_with, ...). the hashmap method
+  set(m, k, v) keeps its name.
+- tests/programs/datastructs.cp, README, cheatsheet, manual 8.7 / 8.9.

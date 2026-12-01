@@ -612,7 +612,7 @@ println(math.rand_range(1, 7), math.random())              // a die, a float in 
 ### Data structures and algorithms (lib/ds.cp)
 
 Not part of std: `import "ds"` for `ds.vector<T>`, `ds.hashmap<K, V>`,
-`ds.set<T>`, `ds.deque<T>` (both ends), `ds.data_view<T>` (a borrowed slice,
+`ds.hashset<T>`, `ds.deque<T>` (both ends), `ds.data_view<T>` (a borrowed slice,
 and a string view for `char`), `sort reverse find binary_search`, and the
 string helpers that make vectors, `ds.split ds.join ds.free_all`:
 
@@ -627,7 +627,7 @@ for (const let& w in words) counts[w] += 1
 words.free_all()                         // split's strings; the vector frees itself
 println(counts.get("the", 0))
 
-let seen = ds.set<char *>{}
+let seen = ds.hashset<char *>{}
 if (!seen.add("x")) println("again")        // add: true when new
 
 let parts = ds.split_view("k=v", "=")    // data_view<char>s into the string: no allocation
@@ -985,7 +985,7 @@ ABI) under `if (__windows())`: argv, open, processes, threads.
   error (`main` returns 0). Integer division by a literal 0 and a literal index
   outside a fixed array are compile errors; other indexes are checked at run
   time for `ds.vector` always, for arrays under `--safe`.
-- `ds.vector` / `ds.hashmap` / `ds.set` / `ds.deque` copy elements as plain bytes: elements with
+- `ds.vector` / `ds.hashmap` / `ds.hashset` / `ds.deque` copy elements as plain bytes: elements with
   `_on_destroy` are not destroyed with the container.
 - Directly called functions take up to 6 arguments in registers; calls through
   function values (and `-O0` builds) push them. There is no auto-vectorization:
