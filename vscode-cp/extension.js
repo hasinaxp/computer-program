@@ -14,7 +14,7 @@ const os = require('os');
 
 const KEYWORDS = ['if', 'else', 'while', 'for', 'in', 'return', 'break', 'continue', 'struct', 'let',
     'switch', 'case', 'default', 'sizeof', 'match', 'true', 'false', 'null', 'template', 'operator',
-    'fn', 'import', 'from', 'as', 'define', 'defer', 'enum', 'const', 'typedef', 'extern'];
+    'fn', 'import', 'from', 'as', 'submodule', 'define', 'defer', 'enum', 'const', 'typedef', 'extern'];
 const TYPES = ['int', 'uint', 'float', 'char', 'bool', 'void', 'byte', 'bytes',
                'int8', 'int16', 'int32', 'uint16', 'uint32', 'float32',
                'f32x4', 'f64x2', 'i8x16', 'u8x16', 'i16x8', 'u16x8', 'i32x4', 'u32x4', 'i64x2', 'u64x2'];
@@ -30,6 +30,7 @@ const KEYWORD_DOCS = {
     struct: 'Record type: `struct pt_t { int x; int y }`. Built with `pt_t{1, 2}` or `{.x = 1}`.',
     import: 'Loads module `name.cp` once (next to this file, then the lib dir): `import "geometry"` then `geometry.dist(a, b)`; `import "x" as y` renames it. `_names` stay private.',
     from: 'Takes names from a module unqualified: `from "geometry" import point_t, dist`.',
+    submodule: 'A module inside a module: `submodule path { ... }` in files.cp is `files.path`. It sees the enclosing module\'s names.',
     define: 'Object-like macro: every later NAME token is replaced by the rest of the line.',
     operator: 'Operator overload: `pt_t operator+(pt_t a, pt_t b) => {a.x + b.x, a.y + b.y}`.',
     const: 'Read-only: `const char * s` cannot be written through.',
@@ -151,20 +152,35 @@ function parseFile(text) {
         return out.join('\n');
     };
 
-    // brace depth at each line start
-    const depth = []; let d = 0, li = 0;
-    depth.push(0);
+    // brace depth at each line start; a `submodule name {` block doesn't
+    // count, its lines are top level with sub = "name" (nested: "a.b")
+    const depth = [], subOf = []; let d = 0, li = 0;
+    const stack = []; // per open brace: the submodule name or null
+    depth.push(0); subOf.push('');
+    const subPath = () => stack.filter((x) => x).join('.');
     for (let k = 0; k < s.length; k++) {
-        if (s[k] === '{') d++; else if (s[k] === '}') d = Math.max(0, d - 1);
-        else if (s[k] === '\n') { li++; depth[li] = d; }
+        if (s[k] === '{') {
+            const m = d === 0 ? /\bsubmodule\s+([A-Za-z_]\w*)\s*$/.exec(s.slice(Math.max(0, k - 80), k)) : null;
+            stack.push(m ? m[1] : null);
+            if (!m) d++;
+        } else if (s[k] === '}') { if (stack.pop() === null) d = Math.max(0, d - 1); }
+        else if (s[k] === '\n') { li++; depth[li] = d; subOf[li] = subPath(); }
     }
 
     const symbols = [], includes = [];
-    const sym = (o) => { symbols.push(o); return o; };
+    let curSub = '';
+    const sym = (o) => { if (curSub) o.sub = curSub; symbols.push(o); return o; };
     for (let i = 0; i < slines.length; i++) {
         if (depth[i] !== 0) continue;
         const L = slines[i], O = lines[i], base = lineStarts[i];
+        curSub = subOf[i] || '';
         let m;
+        if ((m = /^(\s*submodule\s+)([A-Za-z_]\w*)/.exec(L))) {
+            const at = base + m[1].length, ob = s.indexOf('{', at);
+            sym({ kind: 'module', name: m[2], detail: `submodule ${m[2]}`, doc: docFor(i),
+                sel: [at, at + m[2].length], range: [base, ob < 0 ? at : matchClose(s, ob) + 1] });
+            continue;
+        }
         if ((m = /^\s*(?:import\s+"([^"]*)"(?:\s+as\s+([A-Za-z_]\w*))?|from\s+"([^"]*)"\s+import\b)/.exec(O))) {
             const name = m[1] || m[3];
             includes.push({ name, line: i, alias: m[1] ? (m[2] || name.split('/').pop().replace(/\.cp$/, '')) : null });
@@ -214,7 +230,7 @@ function parseFile(text) {
             sym({ kind: 'typedef', name: m[3], type: m[2], detail: O.trim().replace(/\s*\/\/.*$/, ''), doc: docFor(i), sel: [at, at + m[3].length], range: [base, base + L.length] });
             continue;
         }
-        m = /^(\s*(?:template\s*<[^>]*>\s*)?)((?:[\w<>*&,\s]|\[\])*?)\b(operator\s*(?:\[\]|[-+*\/%<>=!&|^~]+)|[A-Za-z_]\w*)\s*(<[^>(]*>)?\s*\(/.exec(L);
+        m = /^(\s*(?:template\s*<[^>]*>\s*)?)((?:[\w<>*&,.\s]|\[\])*?)\b(operator\s*(?:\[\]|[-+*\/%<>=!&|^~]+)|[A-Za-z_]\w*)\s*(<[^>(]*>)?\s*\(/.exec(L);
         if (m && !NOT_TYPES.has(m[3]) && m[3] !== 'fn' && !m[2].includes('=')) {
             const open = base + m[0].length - 1, close = matchClose(s, open);
             const after = s.slice(close + 1).match(/^\s*(\{|=>)/);
@@ -530,12 +546,12 @@ function symbolMarkdown(s, p) {
 const KIND = {
     function: vscode.SymbolKind.Function, struct: vscode.SymbolKind.Struct, enum: vscode.SymbolKind.Enum,
     field: vscode.SymbolKind.Field, member: vscode.SymbolKind.EnumMember, typedef: vscode.SymbolKind.TypeParameter,
-    define: vscode.SymbolKind.Constant, global: vscode.SymbolKind.Variable,
+    define: vscode.SymbolKind.Constant, global: vscode.SymbolKind.Variable, module: vscode.SymbolKind.Module,
 };
 const CKIND = {
     function: vscode.CompletionItemKind.Function, struct: vscode.CompletionItemKind.Struct, enum: vscode.CompletionItemKind.Enum,
     field: vscode.CompletionItemKind.Field, member: vscode.CompletionItemKind.EnumMember, typedef: vscode.CompletionItemKind.TypeParameter,
-    define: vscode.CompletionItemKind.Constant, global: vscode.CompletionItemKind.Variable,
+    define: vscode.CompletionItemKind.Constant, global: vscode.CompletionItemKind.Variable, module: vscode.CompletionItemKind.Module,
 };
 
 function completionFor(s, p, sort) {
@@ -617,11 +633,22 @@ const providers = {
             const items = [];
             const dot = memberContext(p, offset);
             if (dot >= 0) {
-                // module.name: the module's public top-level names
-                const before = /([A-Za-z_]\w*)\s*$/.exec(p.s.slice(Math.max(0, dot - 64), dot));
-                const mod = before && p.includes.find((x) => x.alias === before[1]);
-                const mf = mod && resolveInclude(mod.name, file), mp = mf && parsePath(mf);
-                if (mp) return dedupe(mp.symbols.filter((x) => x.kind !== 'field' && !/^_(?!_\w*__$)/.test(x.name))
+                // module.name / module.sub.name: the (sub)module's public top-level names
+                const before = /([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*$/.exec(p.s.slice(Math.max(0, dot - 128), dot));
+                const chain = before ? before[1].split('.').map((x) => x.trim()) : [];
+                const mod = chain.length && p.includes.find((x) => x.alias === chain[0]);
+                const mf = mod && resolveInclude(mod.name, file);
+                let mp = mf && parsePath(mf), sub = chain.slice(1).join('.');
+                if (!mp && chain.length && p.symbols.some((x) => x.kind === 'module' && x.name === chain[0])) {
+                    mp = p; // a submodule of this file: path.join inside files.cp
+                    const here = p.symbols.find((x) => x.kind === 'function' && x.range[0] <= offset && offset <= x.range[1]);
+                    const own = here && here.sub ? here.sub.split('.') : [];
+                    for (let n = own.length; n >= 0; n--) {
+                        const cand = [...own.slice(0, n), ...chain].join('.');
+                        if (p.symbols.some((x) => x.kind === 'module' && [x.sub, x.name].filter(Boolean).join('.') === cand)) { sub = cand; break; }
+                    }
+                }
+                if (mp) return dedupe(mp.symbols.filter((x) => (x.sub || '') === sub && x.kind !== 'field' && !/^_(?!_\w*__$)/.test(x.name))
                     .map((x) => completionFor(x, mp, '0')));
                 const t = receiverType(p, dot, file);
                 const st = t && findStruct(t, file);

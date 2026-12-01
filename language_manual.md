@@ -270,6 +270,36 @@ int main()
 - **std libs** can be packages too: drop a folder with `_package.cp` into
   `lib/`.
 
+**Submodules in one file.** A module can hold submodules as blocks, without
+a folder: `submodule name { ... }` at the top level of a module makes
+`<module>.name`. lib/files.cp is built this way (`files.directory.list`,
+`files.path.join`).
+
+```c
+// geo.cp
+define SCALE 10
+int _secret() => 7
+submodule inner
+{
+    int scaled(int v) => v * SCALE + _secret()     // the parent's macros and names, private ones too
+    int via_sibling() => other.twice(3)            // a sibling by its short name
+    submodule deep { int f() => inner.scaled(1) }  // nested: geo.inner.deep.f
+}
+submodule other { int twice(int v) => v * 2 }
+int use() => inner.scaled(2)                       // the module uses it by its short name
+
+// main.cp
+import "geo"
+from "geo" import inner
+println(geo.inner.scaled(1), inner.scaled(0), geo.inner.deep.f())
+```
+
+- Code in a block sees its own names first, then the enclosing module's
+  (macros, imports and `_private` names included), then the global ones.
+- Inside the module, a submodule is used by its short name (`inner.scaled`),
+  from any block, before or after its definition. A local can't take that name.
+- Only modules have them: a block in the main file is an error.
+
 ### 2.3 Macros
 
 Macros work on tokens, before parsing.
@@ -1336,7 +1366,7 @@ bool copy_file(char * from, char * to)
     if (dst < 0) return false              // closes src
     defer close(dst)
 
-    let data = read_file(from)
+    let data = files.read(from)            // import "files"
     defer free(data)
     write(dst, data, len(data))
     return true                            // frees data, closes dst, closes src
@@ -1643,13 +1673,13 @@ void bad(...a) { int i = 1; println(a.values[i]) } // error when called with mix
 ```
 
 **Value template arguments: `f<V>(...)`.** A function can declare leading
-*value* parameters in angle brackets: `void println<int fd>(...args)`. It is
-called as `println<2>("x")`. The value (an integer literal or a named constant /
-variable) is passed as the first argument of a function named `println<>`, so
-it never collides with plain `println(...)` overloads.
+*value* parameters in angle brackets: `void log<int level>(...args)`. It is
+called as `log<2>("x")`. The value (an integer literal or a named constant /
+variable) is passed as the first argument of a function named `log<>`, so
+it never collides with plain `log(...)` overloads.
 
 ```c
-void log<int level>(...args) { if (level >= 2) println<2>("warn:", args.values[0]) }
+void log<int level>(...args) { if (level >= 2) eprintln("warn:", args.values[0]) }
 log<3>("disk almost full")
 ```
 
@@ -1663,15 +1693,13 @@ These are available in every program without an import. Most are plain
 |---|---|
 | `print(a, b, ...)` | python style: each value formatted like an f-string hole (your `to_str` for structs), space separated. No newline |
 | `println(a, b, ...)` | the same, then a newline. `println()` prints an empty line |
-| `print<fd>(...)` / `println<fd>(...)` | the same, to file descriptor `fd` (`println<2>` = stderr) |
-| `eprint(s)` / `eprintln(s)` | a string to stderr (with a newline) |
+| `eprint(a, b, ...)` / `eprintln(a, b, ...)` | the same, to stderr. Other fds take the raw `write(fd, buf, n)` |
 | `write(s)` / `write(buf, n)` | raw output to stdout: no newline, no formatting. `bytes<N>` works too |
-| `write<fd>(s)` / `write<fd>(buf, n)` | raw output to `fd`. `write(fd, buf, n)` is the bare syscall form |
 | `flush()` | push buffered stdout out now (also automatic at exit, before stderr, on a crash) |
 | `system(cmd)` | run a shell command (`sh -c`; windows `cmd /c`) and wait, like C's: its exit code, 128 + n when signal n ended it, -1 when the shell can't start. Output so far is flushed first |
-| `open(path, mode)` | fopen style: `"r" "w" "a" "r+" "w+" "a+"`, new files `rw-r--r--`. `RESULT<int>`: the fd (8.10; `INVALID` for a bad mode). The raw `open(path)` / `open(path, flags, perm)` return an fd or a negative errno |
+| `open(path)` / `open(path, flags, perm)` | raw: an fd or a negative errno. `read(fd, buf, n)` / `write(fd, buf, n)` likewise. `O_RDONLY O_WRONLY O_RDWR O_CREAT O_EXCL O_TRUNC O_APPEND`. The `RESULT` versions are in `import "files"` |
 | `close(fd)` | close an fd |
-| `temp_dir()` | the directory for temporary files, a fresh string without a trailing separator: `$TMPDIR` or `/tmp` on Linux, the user's temp folder on Windows |
+| `seek(fd, offset, whence)` / `tell(fd)` | raw: move the position (`SEEK_SET` from the start, `SEEK_CUR` from here, `SEEK_END` from the end) / read it. The new position or a negative errno; `seek(fd, 0, SEEK_END)` is the file size |
 | `sizeof(T)` | size in bytes (compile time) |
 | `allocate(n)` | `n` zeroed bytes from the heap (same as `alloc`); give them back with `free` |
 | `free(p)` | release `allocate` / `alloc` / f-string memory |
@@ -1680,7 +1708,6 @@ These are available in every program without an import. Most are plain
 | `process_exit(code)` | the same as `exit`: flush output and exit (all threads) |
 | `read_line()` | the next line of stdin without its `\n` / `\r\n`, a fresh string; `null` at the end of input |
 | `parse_int(s)` / `parse_float(s)` | `" -42 "`, `"1.5e3"`: `RESULT`, `INVALID` unless the whole string (spaces aside) is a number that fits |
-| `read_file(path)` / `write_file(path, s)` | `RESULT<char *>` (a fresh string) / `RESULT<int>` (bytes written) |
 | `trim to_upper to_lower replace(s, from, to)` | fresh strings |
 | `ends_with contains index_of(s, sub, from = 0)` | |
 
@@ -1708,6 +1735,64 @@ let f = math.big(1)
 for (let i in 1..31) f = f * i               // f *= i works too
 println(f, f.digits())                         // 265252859812191058636308480000000 33
 println(math.pow(math.big(2), 100) % 1000007)  // temporaries are fine: a + b * c
+```
+
+`import "files"` (lib/files.cp) is the file API over the raw calls, each a
+`RESULT` (8.10):
+
+| function | what |
+|---|---|
+| `files.read(path)` | `RESULT<char *>`: the whole file as a fresh string |
+| `files.write(path, s, size = 0)` | create / truncate and write `size` bytes of `s` (0: up to its terminating 0): `RESULT<int>` (bytes written) |
+| `files.append(path, s, size = 0)` | the same at the end of the file, created when missing |
+| `files.exists(path)` / `files.size(path)` | a file (not a directory) is there: `bool` / its size, `RESULT<int>` |
+| `files.truncate(path, n = 0)` / `files.delete(path)` | cut or zero extend to `n` bytes / delete the file |
+| `files.copy(from, to)` / `files.move(from, to)` | copy bytes and permissions, `OK(bytes)` / rename, replacing `to` (copy + delete across file systems) |
+| `files.replace(path, old, new, all = false)` | edit the file in place like an llm edit tool: `old` must appear exactly once, else `NOT_FOUND` (missing) / `INVALID` (ambiguous, or `old` empty). `all = true` replaces every occurrence. `RESULT<int>`: how many were replaced |
+| `files.open(path, mode)` | fopen style: `"r" "w" "a" "r+" "w+" "a+"`, new files `rw-r--r--`. `RESULT<int>`: the fd (`INVALID` for a bad mode) |
+| `files.temp_dir()` | the directory for temporary files, a fresh string without a trailing separator: `$TMPDIR` or `/tmp` on Linux, the user's temp folder on Windows |
+
+`files.directory` (`RESULT<int>`, `OK(0)`, unless noted):
+
+| function | what |
+|---|---|
+| `create(path, all = false)` | make it; `all` makes missing parents too and accepts an existing one (`mkdir -p`) |
+| `remove(path, all = false)` | remove an empty directory; `all` removes its contents first (symlinks not followed) |
+| `exists(path)` | `bool`: a directory is there |
+| `list(path)` | `ds.vector<char *>`: the names in it, sorted, no `.` / `..`; empty when it can't be read. `ds.free_all(v)` frees them |
+| `walk(path)` | `ds.vector<char *>`: every path below it (`path/a`, `path/a/b`), each directory before its contents |
+| `current()` / `set_current(path)` | the working directory (a fresh string) / change it |
+
+`files.path`: the string functions return fresh strings and never touch
+the disk (`/` separates; on Windows `\` too):
+
+| function | what |
+|---|---|
+| `join(a, b)` | `"out" + "a.txt"` = `out/a.txt`; an absolute `b` is `b` |
+| `normalize(p)` | `a/./b/../c//d/` = `a/c/d`, never empty (`.`) |
+| `absolute(p)` / `relative(p, base = null)` | from the working directory, normalized / the way from `base` (default the working directory): `relative("/a/b/c", "/a/d")` = `../b/c` |
+| `filename(p)` / `basename(p)` / `extension(p)` / `dirname(p)` | for `a/b.tar.gz`: `b.tar.gz` / `b.tar` / `gz` / `a` |
+| `is_absolute(p)` | starts at a root (`/`, `C:/`) |
+| `exists(p)` / `is_file(p)` / `is_directory(p)` / `is_symlink(p)` | `bool`; only `is_symlink` doesn't follow links |
+| `metadata(p)` | `RESULT<files.metadata_t>`: `size mode modified is_file is_directory is_symlink` |
+| `permissions(p)` / `set_permissions(p, mode)` | the mode bits (`420` = `0644`) / chmod. Windows only knows read only (no `0200` bit) |
+| `symlink(target, link)` | make `link` point at `target` |
+| `canonicalize(p)` | `RESULT<char *>`: the real absolute path, links resolved; `p` must exist |
+
+```c
+import "files"
+files.write("notes.txt", "one\n")
+let fd = files.open("notes.txt", "a")      // a plain int: an error stops the program
+write(fd, "two\n", 4)                      // raw write to any fd
+close(fd)
+let text = files.read("notes.txt")         // "one\ntwo\n"
+let cfg = files.read("app.conf").or_else("")
+files.append("log.txt", "started\n")
+files.directory.create("out/logs", true)
+for (let name in files.directory.list(".")) println(name, files.path.extension(name))
+let m = files.path.metadata("log.txt")       // the struct: an error stops the program
+println(m.size, m.modified, files.path.absolute("out/../log.txt"))
+files.replace("app.conf", "port=80", "port=8080")   // exactly one match, or an error
 ```
 
 `import "process"` (lib/process.cp) runs and controls child processes:
@@ -1881,10 +1966,10 @@ regex.compile("a(b")                                       // panic: regex: miss
 
 ```c
 println("x =", x, "pt =", p, 2.5)          // x = 3 pt = (1, 2) 2.500000
-println<2>("error:", code)                 // to stderr
+eprintln("error:", code)                  // to stderr
 
-let fd = open("log.txt", "a")
-write<fd>("one line\n")
+let fd = files.open("log.txt", "a")       // import "files"
+write(fd, "one line\n", 9)
 close(fd)
 
 write("progress: 50%\r")                 // raw, no newline
@@ -1986,9 +2071,11 @@ template<T> enum OPTION { SOME(T value), NONE }
 ```
 
 **Used as a plain value**, a `RESULT<T>` or `OPTION<T>` is its value. This
-applies when the value is a number or pointer, not a struct, and when it is:
+applies when the value is a number, a pointer or a struct (not an array),
+and when it is:
 
-- declared with `let` or a type (`let n = parse_int(s)`, `int fd = open(p, "r")`),
+- declared with `let` or a type (`let n = parse_int(s)`, `int fd = files.open(p, "r")`,
+  `let m = files.path.metadata(p)` gives the struct),
 - assigned or returned,
 - passed to a parameter of type `T`,
 - an operand of arithmetic or a comparison (`parse_int(s) + 1`),
@@ -2018,7 +2105,7 @@ An `ERR` (or `NONE`) at any of these points stops the program with
 std returns a `RESULT` from:
 
 - parsing: `parse_int`, `parse_float` (`INVALID` unless the whole string is a number, overflow included);
-- files: `read_file`, `write_file` (`OK(bytes written)`), the fopen-style `open(path, mode)`;
+- files (`import "files"`): `files.read`, `files.write` (`OK(bytes written)`), the fopen-style `files.open(path, mode)`;
 - processes (`import "process"`): `process.spawn`, `process.spawn_io`, `process.output`, `process.wait`, `process.terminate`, `process.kill`, `process.exit_code`, `process.exec`;
 - pipes and signals: `pipe.try_create`, a pipe's `read` / `write` / `read_all` (`OPTION` from `read_line`), and every `signal.*` but `caught` and `name`;
 - net: `tcp_listen`, `tcp_accept`, `tcp_connect`, `sock_port`, `send_str`, and `recv_str` / `recv_all` (`CLOSED` when the peer has closed).
@@ -2027,13 +2114,13 @@ The raw calls stay as in C, returning a negative errno: `syscall`,
 `open(path, flags, perm)`, `read`, `write` and `close`.
 
 ```c
-let text = read_file("config.txt")         // the string; a missing file stops the program
+let text = files.read("config.txt")        // the string; a missing file stops the program
 let port = parse_int(arg(1)) + 1           // so does a bad number
-write_file("out.txt", text)                // ignored: an error still stops the program
+files.write("out.txt", text)               // ignored: an error still stops the program
 
 println(parse_int("12x"))                    // error: invalid
 let n = parse_int("12x").or_else(0)        // 0
-RESULT<int> fd = open("data.bin", "r")
+RESULT<int> fd = files.open("data.bin", "r")
 if (!fd) println(f"can't open: {fd.error()}")
 else if (fd.error() == NOT_FOUND) ...
 
@@ -2315,7 +2402,7 @@ int n = {5}                                     // a scalar in braces
   bytes up, and with an inline loop below that.
 - **Every std function that returns a string returns a fresh block** the
   caller may free: `to_str`, `format`, `hex`, `concat`, `substr`,
-  `read_file`. That includes `to_str(char *)`, which returns a copy, and
+  `files.read`. That includes `to_str(char *)`, which returns a copy, and
   `to_str(bool)`. An f-string is a fresh block only when you keep it; handed
   straight to a call that only reads it, it is a stack temporary (6.9).
 - **Standard output is buffered when it is not a terminal** (a file or a

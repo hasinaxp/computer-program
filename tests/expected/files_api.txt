@@ -1,0 +1,17 @@
+0 true error: already exists
+true false 6
+6 0 false
+2 he
+0 true true
+["a", "link", "z.txt"]
+["build/files_api_dir/a", "build/files_api_dir/a/b", "build/files_api_dir/a/x.txt", "build/files_api_dir/link", "build/files_api_dir/z.txt"]
+0 384
+6 true false true
+0 error: not found error: not found
+out/a.txt /abs a/c/d .. /a
+b.tar.gz b.tar gz  a . /
+../b/c . ../bc ../..
+build/files_api_dir/a
+true error: not found
+true
+error: directory not empty 0 false

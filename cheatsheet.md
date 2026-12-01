@@ -6,7 +6,7 @@ others are modules: `ds` (data structures), `math`, `regex`, `thread`, `net`, `t
 `v.push(3)` is `push(v, 3)`.
 
 **Strings that come back are fresh**: a returned `char *` from `to_str`,
-`concat`, `format`, `read_file`, `read_line`, `trim`, `replace` ... is yours to
+`concat`, `format`, `files.read`, `read_line`, `trim`, `replace` ... is yours to
 `free` (or `defer free(s)`). A local initialized from one of them is freed
 automatically when it goes out of scope.
 
@@ -79,10 +79,8 @@ for (int i = 0; i + 4 <= n; i += 4)     // four floats per step
 |---|---|
 | `print(a, b, ...)` | each value like an f-string hole, space separated, no newline |
 | `println(a, b, ...)` | the same, then `\n`. `println()`: an empty line |
-| `print<fd>` / `println<fd>(a, ...)` | the same to a file descriptor: `println<2>("oops", code)` |
-| `eprint(s)` / `eprintln(s)` | to stderr (`eprintln`: a line) |
+| `eprint(a, ...)` / `eprintln(a, ...)` | the same, to stderr |
 | `write(s)` / `write(buf, n)` | raw stdout: no newline, no formatting. `bytes<N>` works too |
-| `write<fd>(s)` / `write<fd>(buf, n)` | raw output to `fd` |
 | `putstr(s)` | a string to stdout, no newline |
 | `flush()` | push buffered stdout out now (also done at exit and before stderr output) |
 | `system(cmd)` | run a shell command and wait: its exit code (`system("ls -l")`) |
@@ -91,7 +89,7 @@ for (int i = 0; i + 4 <= n; i += 4)     // four floats per step
 println("x =", 3, 2.5, true)       // x = 3 2.500000 true
 println(f"{name:-10}|{score:6.2}") // left aligned in 10, width 6 with 2 decimals
 print("no newline ")             // stays on the same line
-println<2>("error:", code)         // to stderr
+eprintln("error:", code)          // to stderr
 ```
 
 stdout is buffered when it is a file or a pipe and line by line on a terminal.
@@ -238,9 +236,9 @@ error stops the program (`panic: unhandled error: not found (at a.cp:3)`).
 Handle it only where you want to.
 
 ```c
-let text = read_file("a.txt")             // char *: a missing file stops the program
+let text = files.read("a.txt")            // char *: a missing file stops the program
 int n = parse_int(s) + 1                  // arithmetic, passing, returning: the value
-write_file("b.txt", text)                 // ignored: an error still stops the program
+files.write("b.txt", text)                // ignored: an error still stops the program
 
 println(parse_int("x"))                     // error: invalid
 let v = parse_int("x").or_else(0)         // fallback
@@ -269,20 +267,28 @@ Raw calls stay C style (negative errno): `syscall`, `open(path, flags, perm)`, `
 
 | function | what |
 |---|---|
-| `read_file(path)` | `RESULT<char *>`: the whole file as a fresh string |
-| `write_file(path, content)` | create / truncate and write all of it; `RESULT<int>` (bytes) |
-| `open(path, mode)` | fopen style modes `"r" "w" "a" "r+" "w+" "a+"`; `RESULT<int>` (the fd) |
+| `files.read(path)` | `import "files"`. `RESULT<char *>`: the whole file as a fresh string |
+| `files.write(path, content, size = 0)` | create / truncate and write it: `size` bytes, or up to the terminating 0 when 0; `RESULT<int>` (bytes) |
+| `files.append(path, content, size = 0)` | the same at the end of the file (created when missing) |
+| `files.replace(path, old, new, all = false)` | edit in place, llm style: `old` must appear exactly once (`NOT_FOUND` / `INVALID` otherwise), or every one with `all`; `RESULT<int>` (count) |
+| `files.open(path, mode)` | fopen style modes `"r" "w" "a" "r+" "w+" "a+"`; `RESULT<int>` (the fd) |
 | `open(path)` | read only |
 | `open(path, flags, mode)` | raw flags: `O_RDONLY O_WRONLY O_RDWR O_CREAT O_EXCL O_TRUNC O_APPEND` |
 | `read(fd, buf, n)` / `write(fd, buf, n)` / `close(fd)` | raw; bytes moved or a negative error |
-| `temp_dir()` | fresh string: `$TMPDIR` or `/tmp` (windows: `GetTempPathW`), no trailing separator |
+| `seek(fd, offset, whence)` / `tell(fd)` | `SEEK_SET SEEK_CUR SEEK_END`; the new position or a negative error. `seek(fd, 0, SEEK_END)` is the size |
+| `files.exists(p)` `files.size(p)` `files.truncate(p, n = 0)` `files.delete(p)` `files.copy(a, b)` `files.move(a, b)` | the usual file operations, `RESULT`s but `exists` |
+| `files.directory.create(p, all = false)` `.remove(p, all = false)` `.exists(p)` `.list(p)` `.walk(p)` `.current()` `.set_current(p)` | directories: `list` / `walk` give a sorted `ds.vector<char *>` |
+| `files.path.join normalize absolute relative filename basename extension dirname` | path strings, fresh, no disk access |
+| `files.path.exists metadata permissions set_permissions is_file is_directory is_symlink symlink canonicalize` | what is at a path |
+| `files.temp_dir()` | fresh string: `$TMPDIR` or `/tmp` (windows: `GetTempPathW`), no trailing separator |
 
 ```c
-write_file("notes.txt", "one\n")
-let fd = open("notes.txt", "a")
+import "files"
+files.write("notes.txt", "one\n")
+let fd = files.open("notes.txt", "a")
 write(fd, "two\n", 4)
 close(fd)
-let text = read_file("notes.txt")      // "one\ntwo\n"
+let text = files.read("notes.txt")     // "one\ntwo\n"
 ```
 
 ---

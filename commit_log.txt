@@ -1,25 +1,64 @@
-reference returns: T& / const T& results
+submodule blocks; files module (+ files.directory, files.path); seek / tell; drop print<fd> / println<fd> / write<fd>
 
-- a function can return T& or const T&: `int & at(grid_t & m, int x, int y)
-  => m.data[...]`. the call is the lvalue it returned: assignable
-  (m.at(x, y) = 2, += ...), passable to a T& parameter, a copy when read.
-- return checks: a local or by-value parameter is refused (dangling); read
-  only data returned as plain T& asks for const T&. a const T& result is read
-  only (no writes, no binding to a non-const T&).
-- how: gen_addr of a call asks the call to keep the returned address
-  (genfn_t.ref_addr); as a value the address is loaded through. ast_node_t
-  .ref_call marks such calls as lvalues for overload resolution.
-- tests: tests/programs/ref_return.cp, tests/errors/ref_return_const.cp,
-  tests/errors/ref_return_local.cp.
-- docs: manual functions section (returning a reference) + the T& type row.
+- print / write are stdout only, eprint / eprintln stderr only: the fd
+  templated forms are gone. eprint / eprintln are now variadic like print
+  (eprintln("error:", code)); any other fd takes the raw write(fd, buf, n).
+- new lib/files.cp (import "files"): the higher file api moved out of std
+  and renamed: files.read (was read_file), files.write (was write_file),
+  files.open(path, mode) (fopen style, RESULT<int>), files.temp_dir().
+- std keeps only the raw layer: open(path) / open(path, flags, perm), read,
+  write, seek, tell, close, the O_* flags, os_error / os_result.
+- examples/files.cp renamed to examples/file_io.cp (a file named files.cp
+  hides the module).
+- tests: variadic.cp and errors.cp import "files"; errors.txt line number.
+- docs: README, cheatsheet, manual (new files table + example in 8.7);
+  value template examples use log<level> instead of println<fd>.
+- new raw seek(fd, offset, whence) / tell(fd) with SEEK_SET / SEEK_CUR /
+  SEEK_END: the new position or a negative errno. linux: lseek (syscall 8);
+  windows: SetFilePointerEx through __wincall (fds 0-2 via GetStdHandle).
+  test: a line in variadic.cp. docs: cheatsheet, manual, README.
+- files.write / files.append(path, content, size = 0): size bytes (binary
+  safe), or up to the terminating 0 when 0. both share _put.
+- files.replace(path, old, new, all = false): llm edit tool style. old must
+  appear exactly once (NOT_FOUND missing, INVALID ambiguous or empty), all =
+  true replaces every one; OK(count). test lines in variadic.cp.
 
-print / println, system()
+submodule blocks
+- `submodule name { ... }` at a module's top level is the module
+  "<module>.name" (nested blocks too). preprocess: pp_submodules strips the
+  header and closing brace and gives the block's tokens a source_file_t of
+  their own (module "files.path", parent = the enclosing file), registered
+  in g_modules so files.path.x / from "files" import path resolve; the short
+  name goes into the parent's imports. source_file_t.parent: name lookup
+  (sema in_scope / func_heads), imports (pp_qualify), macros and the
+  local-name-vs-module check walk up through it; a block sees its parent's
+  _private names. test: tests/programs/submodules.cp (+ mods/nested.cp).
+- a RESULT<T> / OPTION<T> with a struct T is now a plain value too:
+  `let m = files.path.metadata(p)` is the struct (wrapped_value no longer
+  excludes structs; struct initializers unwrap). a variant still can't
+  hold a type with _on_destroy.
 
-- print no longer ends with a newline; println does (print / println, the
-  variadic forms, print<fd> / println<fd>, eprint / eprintln). every
-  existing call in tests, examples, bench, lib and docs moved to println.
-- system(cmd) in std, like C's: sh -c (windows cmd /c) via process.spawn,
-  waits, gives the exit code (128 + signal, -1 when the shell can't start).
-  std imports "process" for it.
-- tests: tests/programs/print_system.cp.
-- docs: manual core functions table, cheatsheet output table.
+files: more of it
+- files.exists, size, truncate(p, n = 0), delete, copy (bytes + mode), move
+  (rename; EXDEV: copy + delete).
+- files.directory: create(p, all = false) (mkdir -p), remove(p, all =
+  false) (rm -r, links not followed), exists, list (sorted ds.vector of
+  names; empty on error), walk (every path below), current, set_current.
+- files.path: join, normalize, absolute, relative(p, base = null),
+  filename, basename (no extension), extension (no dot), dirname,
+  is_absolute, exists, metadata (files.metadata_t), permissions,
+  set_permissions, is_file, is_directory, is_symlink, symlink,
+  canonicalize (linux: O_PATH + /proc/self/fd; windows:
+  GetFinalPathNameByHandleW).
+- linux via syscalls (stat/lstat, getdents64, mkdir, rmdir, unlink, rename,
+  truncate, chmod, symlink, getcwd, chdir, readlink); windows via kernel32
+  (untested). test: tests/programs/files_api.cp (skipped on windows).
+
+doc comments everywhere
+- every public function / struct / define in lib/*.cp has a one line //
+  comment (above it, or trailing on one-liners) for editor hovers.
+- vscode-cp: indexes symbols inside submodule blocks (sym.sub), completes
+  files. / files.path. / path. inside the module, accepts dotted return
+  types (ds.vector<char *> f()), `submodule` keyword docs + grammar.
+- docs: manual 2.x (submodules), 8.7 (files tables), 8.10 (struct values);
+  README (submodules, files section); cheatsheet.

@@ -19,6 +19,7 @@ int time_unix()      // seconds since 1970-01-01 UTC
     return ts[0]
 }
 
+// milliseconds since 1970-01-01 UTC
 int time_unix_ms()
 {
     int ts[2]
@@ -35,6 +36,7 @@ int time_ns()        // monotonic nanoseconds (for measuring, not for dates)
 
 // ---- calendar -----------------------------------------------------------------
 
+// a UTC date and time: year, month 1-12, day 1-31, hour, minute, second
 struct datetime
 {
     int year
@@ -71,6 +73,7 @@ int __days_from_civil(int y, int m, int d)
     return era * 146097 + doe - 719468
 }
 
+// unix seconds -> the UTC calendar date and time
 datetime datetime_from_unix(int secs)
 {
     let days = secs / 86400
@@ -80,6 +83,7 @@ datetime datetime_from_unix(int secs)
     return dt
 }
 
+// the UTC calendar date and time -> unix seconds
 int unix_from_datetime(datetime & dt)
 {
     // (parens keep the expression going across lines - newlines end statements)
@@ -87,7 +91,7 @@ int unix_from_datetime(datetime & dt)
             + dt.hour * 3600 + dt.minute * 60 + dt.second)
 }
 
-datetime now_utc() => datetime_from_unix(time_unix())
+datetime now_utc() => datetime_from_unix(time_unix())   // the current date and time, UTC
 
 char * __str__(datetime & dt)  // "2026-09-18 12:30:00" - print and f-strings use this
 {
@@ -100,6 +104,7 @@ int day_of_week(int unix_secs)   // 0 = sunday ... 6 = saturday
     return d < 0 ? d + 7 : d
 }
 
+// 0 (sunday) .. 6 -> "sunday" .. "saturday" (static: don't free)
 char * weekday_name(int dow)
 {
     switch (dow)
@@ -116,18 +121,20 @@ char * weekday_name(int dow)
 
 // ---- timers ---------------------------------------------------------------------
 
+// a stopwatch on the monotonic clock: timer_start(), then elapsed_ms(t)
 struct timer
 {
     int start_ns
 }
 
+// a timer started now
 timer timer_start()
 {
     timer t = {time_ns()}
     return t
 }
 
-int   elapsed_ns(timer & t) => time_ns() - t.start_ns
-float elapsed_ms(timer & t) => (float)(time_ns() - t.start_ns) / 1000000.0
-float elapsed_s(timer & t)  => (float)(time_ns() - t.start_ns) / 1000000000.0
-void  restart(timer & t)    { t.start_ns = time_ns() }
+int   elapsed_ns(timer & t) => time_ns() - t.start_ns   // nanoseconds since the timer started
+float elapsed_ms(timer & t) => (float)(time_ns() - t.start_ns) / 1000000.0   // milliseconds since the timer started
+float elapsed_s(timer & t)  => (float)(time_ns() - t.start_ns) / 1000000000.0   // seconds since the timer started
+void  restart(timer & t)    { t.start_ns = time_ns() }   // start the timer again from now

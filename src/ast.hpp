@@ -615,7 +615,7 @@ static ast_node_t * parse_primary(parser_t & p)
         {
             ast_node_t * n = make_node(AST_IDENT, pos);
             n->name = tok.text;
-            // f<V>(...): a value template argument, e.g. print<2>("oops")
+            // f<V>(...): a value template argument, e.g. log<2>("oops")
             token_t & v = peek(p, 2);
             if (tok_is_punct(peek(p, 1), "<") && tok_is_punct(peek(p, 3), ">") && tok_is_punct(peek(p, 4), "(")
                 && (v.kind == TOK_INT || v.kind == TOK_IDENT))
@@ -1478,8 +1478,8 @@ static ast_node_t * parse_program(list_t<token_t> & tokens)
             name = expect_ident(p);
         }
 
-        // void print<int fd>(...args): value template parameters. called as
-        // print<2>(x); they are plain leading parameters of "print<>".
+        // void log<int level>(...args): value template parameters. called as
+        // log<2>(x); they are plain leading parameters of "log<>".
         ast_node_t * value_params = 0;
         if (is_punct(p, "<"))
         {

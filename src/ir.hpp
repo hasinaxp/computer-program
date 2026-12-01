@@ -38,6 +38,8 @@ static void gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_p
         expect(g, init, type);
         type_t * vt = gen_expr(g, init);
         if (vec_type(type) && !vec_type(vt)) { emit_splat(g, vt, vec_type(type), pos); vt = type; } // f32x4 v = 1.0
+        if (type->kind == TYPE_STRUCT && !is_wrapper(type) && wrapped_value(vt) && type_equal(wrapped_value(vt), type))
+            vt = emit_unwrap(g, vt, pos); // metadata_t m = files.path.metadata(p): the struct (an ERR stops the program)
         if (type->kind != TYPE_STRUCT && type->kind != TYPE_ARRAY) convert_or_error(g, vt, type, pos);
         else if (!type_equal(vt, type))
             error_at(pos, "cannot initialize '%s' from '%s'", type_to_string(type), type_to_string(vt));
@@ -329,7 +331,8 @@ static void gen_var_stmt(genfn_t & g, ast_node_t * node)
 
     addr_t target = { IR_LOCAL_ADDR, local->offset, false, 0 };
     bool done = false;
-    if (init && type->kind == TYPE_STRUCT && !is_bytes(type) && (init->kind == AST_CALL || init->kind == AST_BINOP))
+    if (init && type->kind == TYPE_STRUCT && !is_bytes(type) && (init->kind == AST_CALL || init->kind == AST_BINOP)
+        && !(is_wrapper(infer_type(g, init)) && !is_wrapper(type))) // a RESULT<T> into a T: unwrapped below
     {
         expect(g, init, type);
         type_t * vt = gen_into(g, init, target, &done); // T x = f(): f builds it in x

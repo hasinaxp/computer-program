@@ -108,6 +108,7 @@ struct source_file_t
     list_t<name_pair_t> imports;       // import "x" [as a]: alias -> module prefix ("" = main file)
     list_t<name_pair_t> froms;         // from "x" import n: n -> qualified name
     bool         is_lib;               // in a library directory: its functions compile only when used
+    source_file_t * parent;            // a `submodule name { }` block: the module around it (its names are seen too)
 };
 
 // where a token came from. every token / ast node keeps one of these so any

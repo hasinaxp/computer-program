@@ -11,6 +11,7 @@
 //  the signals (wait reports what linux would: 128 + the signal).
 // ============================================================================
 
+// this process's id (pid)
 int id()
 {
     if (__windows()) return __u32(__wincall("GetCurrentProcessId"))

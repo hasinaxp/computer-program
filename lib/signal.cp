@@ -27,13 +27,13 @@ define HUP   1     // the terminal went away
 define INT   2     // Ctrl-C
 define QUIT  3     // Ctrl-\ (windows: Ctrl-Break)
 define KILL  9     // can't be caught, ignored or restored
-define USR1  10
-define USR2  12
+define USR1  10   // user signal 1: yours to define
+define USR2  12   // user signal 2: yours to define
 define PIPE  13    // writing to a pipe / socket nobody reads
-define ALRM  14
+define ALRM  14   // a timer (alarm) went off
 define TERM  15    // "please stop": kill's default, process.terminate
 define CHLD  17    // a child ended (ignored by default)
-define CONT  18
+define CONT  18   // continue after a STOP
 define STOP  19    // can't be caught either
 define WINCH 28    // the terminal was resized (ignored by default)
 

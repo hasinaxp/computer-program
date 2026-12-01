@@ -1,19 +1,20 @@
-// files and program arguments (std wraps the raw read/write/open syscalls).
-// read_file / write_file return a RESULT: used as a plain value, an error
-// stops the program with its message; or_else, `if (r)` or `?` handle it.
+// files and program arguments. lib/files.cp builds on std's raw read /
+// write / open: files.read / files.write return a RESULT. used as a plain
+// value, an error stops the program; or_else, `if (r)` or `?` handle it.
+import "files"
 
 int main()
 {
-    let path = f"{temp_dir()}/cp_demo.txt"
-    write_file(path, "written by a .cp program\n")    // an error here would stop the program
-    let content = read_file(path)                       // the string itself
+    let path = f"{files.temp_dir()}/cp_demo.txt"
+    files.write(path, "written by a .cp program\n")    // an error here would stop the program
+    let content = files.read(path)                       // the string itself
     putstr(content)
     free(content)
 
-    println(read_file("/no/such/file"))                   // printing shows it: error: not found
-    let fallback = read_file("/no/such/file").or_else("(none)")
+    println(files.read("/no/such/file"))                   // printing shows it: error: not found
+    let fallback = files.read("/no/such/file").or_else("(none)")
     println(fallback)
-    RESULT<char *> r = read_file("/no/such/file")
+    RESULT<char *> r = files.read("/no/such/file")
     if (!r) println(f"could not read: {r.error()}")
 
     println(f"argc = {argc()}")

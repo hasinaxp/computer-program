@@ -529,6 +529,9 @@ int main()
 }
 ```
 
+A module can hold submodules as blocks: `submodule path { ... }` in files.cp
+is `files.path`, and code in it sees the enclosing module's names.
+
 Each module loads once (import cycles are fine). std is always there,
 unprefixed. Special functions (`__len__`, `__str__`, ...) and operators are
 found by type, so they work across modules with no import.
@@ -563,10 +566,10 @@ error stops the program with a message naming the line. Handle it where you
 care to:
 
 ```c
-let text = read_file("config.txt")          // a string; a missing file stops the program
+let text = files.read("config.txt")         // a string; a missing file stops the program
 let port = parse_int(arg(1)) + 1            // so does "12x"
 let n = parse_int(s).or_else(0)             // ...or give a fallback
-RESULT<int> fd = open("data.bin", "r")      // ...or keep the error
+RESULT<int> fd = files.open("data.bin", "r") // ...or keep the error
 if (!fd) println(f"can't open: {fd.error()}") // can't open: not found
 RESULT<int> sum(char * a, char * b) => OK(parse_int(a)? + parse_int(b)?)   // ...or pass it up
 ```
@@ -574,11 +577,10 @@ RESULT<int> sum(char * a, char * b) => OK(parse_int(a)? + parse_int(b)?)   // ..
 ### The standard library (lib/std.cp)
 
 Always available, written in the language itself, readable code over raw
-syscalls: `println(a, b, ...) println<fd>(...) putstr eprint` · `len concat substr
+syscalls: `println(a, b, ...) putstr eprint(a, b, ...)` · `len concat substr
 str_eq starts_with index_of parse_int to_str hex` · `max min` (built in, any count,
 numbers only) `clamp swap abs` · `allocate alloc realloc free alloc_pages
-memcpy memmove memset memcmp mem_eq` · `open(path, "w") read write write<fd> flush close read_file
-write_file` · `now sleep_ms time_ms` · `argc arg exit process_exit
+memcpy memmove memset memcmp mem_eq` · `open read write seek tell flush close` (raw) · `now sleep_ms time_ms` · `argc arg exit process_exit
 assert` · `syscall(n, ...)` for anything else · `load_dynamic_lib load_dynamic_func`
 · `read_line` · `parse_float trim to_upper to_lower
 replace ends_with contains index_of(s, sub)` · `RESULT OPTION ERROR or_else unwrap
@@ -683,8 +685,8 @@ for (let w in regex.compile("\\b\\w").matches("the fox")) println(w)   // t, f
 ```c
 void log(char * tag, ...args)          // each extra argument keeps its own type
 {
-    println<2>(tag, args.len, "values:")
-    for (let v in args) println<2>("  ", v)  // unrolled per argument: v is int, then char*, ...
+    eprintln(tag, args.len, "values:")
+    for (let v in args) eprintln("  ", v)  // unrolled per argument: v is int, then char*, ...
 }
 int sum(...n) { int s = 0; for (let i in 0..n.len) s += n.values[i]; return s }
 
@@ -705,6 +707,24 @@ you may `free`:
 let s = f"item {i} = {i * 3}"
 println(s)
 free(s)
+```
+
+### Files (lib/files.cp)
+
+```c
+import "files"
+
+files.write("notes.txt", "one\n")
+files.append("notes.txt", "two\n")
+let text = files.read("notes.txt")                  // an error stops the program...
+let cfg = files.read("app.conf").or_else("")        // ...unless you handle it
+files.replace("app.conf", "port=80", "port=8080")    // llm edit style: exactly one match
+files.copy("notes.txt", "b.txt")  files.move("b.txt", "c.txt")  files.delete("c.txt")
+
+files.directory.create("out/logs", true)            // mkdir -p
+for (let name in files.directory.list(".")) println(name)
+let m = files.path.metadata("notes.txt")             // size, mode, modified, is_file, ...
+println(files.path.join("out", "a.txt"), files.path.extension("a.tar.gz"))   // out/a.txt gz
 ```
 
 ### Time (lib/time.cp)

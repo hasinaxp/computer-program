@@ -459,8 +459,9 @@ static local_t * add_local(genfn_t & g, const char * name, type_t * type, src_po
     for (int i = 0; i < g.scope->locals.count; i++)
         if (str_eq(g.scope->locals[i].name, name))
             error_at(pos, "redefinition of '%s'", name);
-    for (int i = 0; !hidden && pos.file && i < pos.file->imports.count; i++)
-        if (str_eq(pos.file->imports[i].a, name))
+    for (source_file_t * f = hidden ? 0 : pos.file; f; f = f->parent) // a submodule block: its parent's too
+      for (int i = 0; i < f->imports.count; i++)
+        if (str_eq(f->imports[i].a, name))
             error_at(pos, "'%s' names a module imported in this file: pick another name, "
                           "or import it as something else (import \"...\" as m)", name);
     if (!hidden) g.scope_version++; // names resolve differently from here on
@@ -538,14 +539,14 @@ static source_file_t * g_ctx; // the file whose code is being compiled
 
 template<typename F> static auto in_scope(const char * name, F find) -> decltype(find(name))
 {
-    if (g_ctx && !strchr(name, '.'))
+    for (source_file_t * f = g_ctx; f && !strchr(name, '.'); f = f->parent) // a submodule block, then its parent
     {
         char buf[256];
-        if (g_ctx->module && snprintf(buf, sizeof(buf), "%s.%s", g_ctx->module, name) < (int)sizeof(buf))
+        if (f->module && snprintf(buf, sizeof(buf), "%s.%s", f->module, name) < (int)sizeof(buf))
             if (auto r = find(buf)) return r;
-        for (int i = 0; i < g_ctx->froms.count; i++)
-            if (str_eq(g_ctx->froms[i].a, name))
-                if (auto r = find(g_ctx->froms[i].b)) return r;
+        for (int i = 0; i < f->froms.count; i++)
+            if (str_eq(f->froms[i].a, name))
+                if (auto r = find(f->froms[i].b)) return r;
     }
     return find(name);
 }
@@ -584,11 +585,11 @@ static int func_heads(sema_t & sema, const char * name, int heads[4], type_t * u
         for (int k = 0; h && k < n; k++) if (heads[k] == *h) h = 0;
         if (h && n < 4) heads[n++] = *h;
     };
-    if (g_ctx && !strchr(name, '.'))
+    for (source_file_t * f = g_ctx; f && !strchr(name, '.'); f = f->parent)
     {
-        if (g_ctx->module) add(str_format("%s.%s", g_ctx->module, name));
-        for (int i = 0; i < g_ctx->froms.count; i++)
-            if (str_eq(g_ctx->froms[i].a, name)) add(g_ctx->froms[i].b);
+        if (f->module) add(str_format("%s.%s", f->module, name));
+        for (int i = 0; i < f->froms.count; i++)
+            if (str_eq(f->froms[i].a, name)) add(f->froms[i].b);
     }
     add(name);
     while (ufcs && (ufcs->kind == TYPE_REF || ufcs->kind == TYPE_PTR)) ufcs = ufcs->inner;
@@ -1228,13 +1229,13 @@ static bool is_wrapper(type_t * t)
 }
 
 // the T of a RESULT<T> / OPTION<T> that is used as a plain T where one is
-// wanted (an ERR / NONE stops the program), or 0. only scalars and pointers
+// wanted (an ERR / NONE stops the program), or 0. not arrays
 static type_t * wrapped_value(type_t * t)
 {
     if (!is_wrapper(t)) return 0;
     if (t->kind == TYPE_REF) t = t->inner;
     type_t * v = t->strct->variants[0].fields[0].type;
-    return v->kind == TYPE_STRUCT || v->kind == TYPE_ARRAY ? 0 : v;
+    return v->kind == TYPE_ARRAY ? 0 : v;
 }
 
 static int conv_cost(type_t * from, type_t * to, bool lvalue, bool ufcs_obj)

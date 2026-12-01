@@ -294,9 +294,12 @@ static module_t * pp_module(preprocessor_t & pp, const char * path, list_t<token
 static macro_t * pp_lookup_macro(preprocessor_t & pp, source_file_t * file, const char * name)
 {
     macro_t * m = 0;
-    if (file->module && !strchr(name, '.')) m = pp_find_macro(pp, qualify(file->module, name));
-    for (int i = 0; !m && i < file->froms.count; i++)
-        if (str_eq(file->froms[i].a, name)) m = pp_find_macro(pp, file->froms[i].b);
+    for (source_file_t * f = file; f && !m; f = f->parent)
+    {
+        if (f->module && !strchr(name, '.')) m = pp_find_macro(pp, qualify(f->module, name));
+        for (int i = 0; !m && i < f->froms.count; i++)
+            if (str_eq(f->froms[i].a, name)) m = pp_find_macro(pp, f->froms[i].b);
+    }
     return m ? m : pp_find_macro(pp, name);
 }
 
@@ -305,6 +308,8 @@ static macro_t * pp_lookup_macro(preprocessor_t & pp, source_file_t * file, cons
 static bool can_see_private(const char * from, const char * to)
 {
     if (!*to || (from && str_eq(from, to))) return true;
+    size_t t = strlen(to); // a submodule block sees its parent's
+    if (from && strncmp(from, to, t) == 0 && from[t] == '.') return true;
     module_t * m = find_module(to);
     const char * pkg = m ? m->package : 0;
     size_t n = pkg ? strlen(pkg) : 0;
@@ -352,8 +357,9 @@ static int pp_qualify(preprocessor_t * pp, source_file_t * file, list_t<token_t>
           && tokens[i + 2].kind == TOK_IDENT)) return 0;
     if (i > 0 && (tok_is_punct_pp(tokens[i - 1], ".") || tok_is_punct_pp(tokens[i - 1], "->"))) return 0;
     const char * prefix = 0;
-    for (int k = 0; k < file->imports.count; k++)
-        if (str_eq(file->imports[k].a, tok.text)) prefix = file->imports[k].b;
+    for (source_file_t * f = file; f && !prefix; f = f->parent) // a submodule block: then its parent's
+        for (int k = 0; k < f->imports.count; k++)
+            if (str_eq(f->imports[k].a, tok.text)) prefix = f->imports[k].b;
     if (!prefix) return 0;
     const char * shown = tok.text;
     int used = 2;
@@ -372,15 +378,16 @@ static int pp_qualify(preprocessor_t * pp, source_file_t * file, list_t<token_t>
 
 // expand one file's token list into `out`
 static void pp_process_tokens(preprocessor_t & pp, list_t<token_t> & tokens,
-                              source_file_t * file, list_t<token_t> & out)
+                              source_file_t * top, list_t<token_t> & out)
 {
-    const char * my_dir = dir_of(file->path);
+    const char * my_dir = dir_of(top->path);
     int depth = 0; // { } nesting: imports only at the top level
 
     for (int i = 0; i < tokens.count; i++)
     {
         token_t tok = tokens[i];
         if (tok.kind == TOK_EOF) break; // caller appends the final EOF
+        source_file_t * file = tok.pos.file ? tok.pos.file : top; // inside a submodule block: its own
         if (tok_is_punct_pp(tok, "{")) depth++;
         if (tok_is_punct_pp(tok, "}")) depth--;
 
@@ -503,6 +510,48 @@ static void pp_process_tokens(preprocessor_t & pp, list_t<token_t> & tokens,
     }
 }
 
+// `submodule name { ... }` at a module's top level: the block is the module
+// "<module>.name" (files.path), its tokens given a file of their own that
+// sees the enclosing module's names. the header and the closing } go away
+static void pp_submodules(list_t<token_t> & in, int from, int to, source_file_t * file, list_t<token_t> & out)
+{
+    int depth = 0;
+    for (int i = from; i < to; i++)
+    {
+        token_t t = in[i];
+        bool stmt_start = i == from || t.newline_before || tok_is_punct_pp(in[i - 1], ";");
+        if (!depth && stmt_start && t.kind == TOK_IDENT && str_eq(t.text, "submodule") && i + 2 < to
+            && in[i + 1].kind == TOK_IDENT && tok_is_punct_pp(in[i + 2], "{"))
+        {
+            if (!file->module) error_at(t.pos, "a submodule belongs in a module (a file that is imported)");
+            const char * name = in[i + 1].text;
+            int close = i + 3;
+            for (int d = 1; close < to; close++)
+            {
+                if (tok_is_punct_pp(in[close], "{")) d++;
+                if (tok_is_punct_pp(in[close], "}") && --d == 0) break;
+            }
+            if (close >= to) error_at(in[i + 2].pos, "submodule '%s' has no closing '}'", name);
+            source_file_t * sub = new_file(file->path, qualify(file->module, name));
+            sub->src = file->src;
+            sub->parent = file;
+            if (find_module(sub->module)) error_at(in[i + 1].pos, "'%s' is already a module", sub->module);
+            module_t m = { str_format("%s{%s}", canon_path(file->path), sub->module), sub->module, file->module, 0, sub };
+            push(g_modules, m);
+            name_pair_t alias = { name, sub->module }; // `path.join` in the module and its blocks
+            push(file->imports, alias);
+            if (in[i + 3].pos.line == t.pos.line) in[i + 3].newline_before = true; // submodule x { int f() ...
+            pp_submodules(in, i + 3, close, sub, out);
+            i = close;
+            continue;
+        }
+        if (tok_is_punct_pp(t, "{")) depth++;
+        if (tok_is_punct_pp(t, "}")) depth--;
+        t.pos.file = file;
+        push(out, t);
+    }
+}
+
 static void pp_run(preprocessor_t & pp, source_file_t * file, list_t<token_t> & out)
 {
     if (pp_already_included(pp, file->path)) return;
@@ -513,9 +562,12 @@ static void pp_run(preprocessor_t & pp, source_file_t * file, list_t<token_t> & 
     if (!src) fatal("cannot read file '%s'", file->path);
     file->src = src;
 
-    list_t<token_t> tokens = lex_file(file);
-    if (tokens.count) tokens[0].newline_before = true; // spliced after another file's last line
+    list_t<token_t> raw = lex_file(file);
+    if (raw.count) raw[0].newline_before = true; // spliced after another file's last line
+    list_t<token_t> tokens = {};
+    pp_submodules(raw, 0, raw.count, file, tokens);
     pp_process_tokens(pp, tokens, file, out);
+    free(raw.items);
     free(tokens.items);
 }
 

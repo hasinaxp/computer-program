@@ -1,0 +1,30 @@
+// lib/files.cp: files, files.directory and files.path (linux)
+import "files"
+int main()
+{
+    let d = "build/files_api_dir"
+    files.directory.remove(d, true).or_else(0)
+    println(files.directory.create("build/files_api_dir/a/b", true), files.directory.exists(d), files.directory.create(d))
+    files.write("build/files_api_dir/a/x.txt", "hello\n")
+    println(files.exists("build/files_api_dir/a/x.txt"), files.exists(d), files.size("build/files_api_dir/a/x.txt"))
+    println(files.copy("build/files_api_dir/a/x.txt", "build/files_api_dir/y.txt"), files.move("build/files_api_dir/y.txt", "build/files_api_dir/z.txt"), files.exists("build/files_api_dir/y.txt"))
+    println(files.truncate("build/files_api_dir/z.txt", 2), files.read("build/files_api_dir/z.txt"))
+    println(files.path.symlink("a/x.txt", "build/files_api_dir/link"), files.path.is_symlink("build/files_api_dir/link"), files.path.is_file("build/files_api_dir/link"))
+    println(files.directory.list(d))
+    println(files.directory.walk(d))
+    println(files.path.set_permissions("build/files_api_dir/z.txt", 384), files.path.permissions("build/files_api_dir/z.txt"))
+    let m = files.path.metadata("build/files_api_dir/a/x.txt")
+    println(m.size, m.is_file, m.is_directory, m.modified > 1700000000)
+    println(files.delete("build/files_api_dir/z.txt"), files.delete("build/files_api_dir/z.txt"), files.size("nope"))
+    println(files.path.join("out", "a.txt"), files.path.join("out/", "/abs"), files.path.normalize("a/./b/../c//d/"), files.path.normalize("../x/.."), files.path.normalize("/../a"))
+    println(files.path.filename("a/b.tar.gz"), files.path.basename("a/b.tar.gz"), files.path.extension("a/b.tar.gz"), files.path.extension(".bashrc"), files.path.dirname("a/b.txt"), files.path.dirname("b.txt"), files.path.dirname("/x"))
+    println(files.path.relative("/a/b/c", "/a/d"), files.path.relative("/a/b", "/a/b"), files.path.relative("/a/bc", "/a/b"), files.path.relative("/a", "/a/b/c"))
+    let cwd = files.directory.current()
+    println(files.path.relative(files.path.absolute("build/files_api_dir/a"), cwd))
+    println(ends_with(files.path.canonicalize("build/files_api_dir/link"), "build/files_api_dir/a/x.txt"), files.path.canonicalize("nope"))
+    files.directory.set_current("build/files_api_dir")
+    println(files.path.exists("a/x.txt"))
+    files.directory.set_current(cwd)
+    println(files.directory.remove(d), files.directory.remove(d, true), files.path.exists(d))
+    return 0
+}

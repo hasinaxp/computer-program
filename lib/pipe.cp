@@ -19,6 +19,7 @@
 //  as in C).
 // ============================================================================
 
+// a pipe's two ends: bytes written to write_fd come out of read_fd
 struct pipe
 {
     int read_fd     // -1 once closed
@@ -82,7 +83,7 @@ RESULT<int> write(pipe & p, const char * buf, int n)
     return OK(n)
 }
 
-RESULT<int> write(pipe & p, const char * s) => write(p, s, len(s))
+RESULT<int> write(pipe & p, const char * s) => write(p, s, len(s))   // write all of s into the pipe; OK(bytes written)
 
 // everything until every write end is closed, as a fresh string
 RESULT<char *> read_all(pipe & p)
@@ -127,5 +128,6 @@ OPTION<char *> read_line(pipe & p)
 // closed (a child's copy too), the writer ERR(CLOSED) once no read end is
 // left. closing a closed end does nothing
 void close_read(pipe & p)  { if (p.read_fd >= 0)  close(p.read_fd);  p.read_fd = -1 }
+// close the write end: the reader then sees the end of input
 void close_write(pipe & p) { if (p.write_fd >= 0) close(p.write_fd); p.write_fd = -1 }
-void close(pipe & p) { close_read(p); close_write(p) }
+void close(pipe & p) { close_read(p); close_write(p) }   // close both ends

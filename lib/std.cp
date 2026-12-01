@@ -10,14 +10,17 @@
 
 // ---- errors -------------------------------------------------------------------
 // a function that can fail returns RESULT<T>: OK(value) or ERR(error). use
-// it like a plain value (`let n = parse_int(s)`, `int fd = open(p, "r")`,
+// it like a plain value (`let n = parse_int(s)`, `int pid = process.spawn(..)`,
 // passed on, or ignored) and an ERR stops the program with its message.
 // handle it instead with `?` (pass it up), or_else(r, fallback), `if (r)`
 // or a match. raw calls (syscall, open(path, flags, perm), read, write,
 // close) stay c style: a negative errno, which os_error() turns into an ERROR.
 
+// why something failed: an ERR's error. OS(code) for an errno without a name here
 enum ERROR { NOT_FOUND, EXISTS, DENIED, INVALID, EOF, TIMEOUT, CLOSED, NO_MEMORY, OS(int code) }
+// OK(value) or ERR(error): used as a plain value it is the value (an ERR stops the program)
 template<T> enum RESULT { OK(T value), ERR(ERROR e) }
+// SOME(value) or NONE: used as a plain value it is the value (NONE stops the program)
 template<T> enum OPTION { SOME(T value), NONE }
 
 // a raw call's result: OK(r), or ERR when it is a negative errno
@@ -79,6 +82,7 @@ const char * message(ERROR e) => match (e)
     NO_MEMORY => "out of memory"
     OS(c)     => __errno_text(c) ? __errno_text(c) : "os error"
 }
+// println(e) / f"{e}": the error in words, a fresh string
 char * __str__(ERROR e)
 {
     match (e) { OS(c) => { if (!__errno_text(c)) return f"os error {c}" } else => {} }
@@ -97,6 +101,7 @@ template<T> T unwrap(RESULT<T> r)
     match (r) { ERR(e) => __panic(f"unwrap: {e}") else => {} }
     return r?
 }
+// the value; NONE stops the program
 template<T> T unwrap(OPTION<T> o)
 {
     match (o) { NONE => __panic("unwrap: NONE") else => {} }
@@ -104,14 +109,16 @@ template<T> T unwrap(OPTION<T> o)
 }
 // the value, or `fallback` on an ERR / NONE
 template<T> T or_else(RESULT<T> r, T fallback) => match (r) { OK(v) => v, else => fallback }
+// the value, or fallback for NONE
 template<T> T or_else(OPTION<T> o, T fallback) => match (o) { SOME(v) => v, else => fallback }
 
 // if (r) / if (!r): did it work
 template<T> bool __bool__(RESULT<T> r) => match (r) { OK(_) => true, else => false }
-template<T> bool __bool__(OPTION<T> o) => match (o) { SOME(_) => true, else => false }
+template<T> bool __bool__(OPTION<T> o) => match (o) { SOME(_) => true, else => false }   // if (o): is it SOME?
 
 // printing: the value itself, "error: <message>", "none"
 template<T> char * __str__(RESULT<T> r) => match (r) { OK(v) => to_str(v), ERR(e) => f"error: {e}" }
+// println(o): the value, or "none"
 template<T> char * __str__(OPTION<T> o) => match (o) { SOME(v) => to_str(v), NONE => to_str("none") }
 
 // the compiler's checks: a RESULT / OPTION used as its value, or ignored
@@ -131,8 +138,8 @@ char * __unwrap_option(char * r, char * where)
 int __argc      // filled in by the runtime before main runs
 char ** __argv
 
-int argc() => __argc
-char * arg(int i) => __argv[i]
+int argc() => __argc   // how many command line arguments (the program counts as one)
+char * arg(int i) => __argv[i]   // command line argument i; arg(0) is the program
 
 // ---- windows ------------------------------------------------------------------
 // __wincall("Name", args...) calls a win32 function (microsoft x64 abi) and
@@ -232,6 +239,7 @@ void __args_init()
     __argv = argv
 }
 
+// end the program with code (output flushed, every thread ends)
 void exit(int code)
 {
     __out_sync()
@@ -270,30 +278,6 @@ char * __win_utf8(const char * w, int units)
     return s
 }
 
-// ---- files and directories --------------------------------------------------
-
-// the directory for temporary files as a fresh string, without a trailing
-// separator: $TMPDIR (or /tmp) on linux, GetTempPathW on windows
-char * temp_dir()
-{
-    char * dir = null
-    if (__windows())
-    {
-        char w[2048]
-        let n = __u32(__wincall("GetTempPathW", 1024, w))   // units, ending in '\'
-        dir = n > 0 && n < 1024 ? __win_utf8(w, n) : to_str(".")
-    }
-    else
-    {
-        for (let e = __argv + __argc + 1; *e; e++)
-            if (starts_with(*e, "TMPDIR=") && (*e)[7] != 0) dir = to_str(*e + 7)
-        if (!dir) dir = to_str("/tmp")
-    }
-    let n = len(dir)
-    if (n > 1 && (dir[n - 1] == '/' || dir[n - 1] == '\\')) dir[n - 1] = 0
-    return dir
-}
-
 // ---- raw io -----------------------------------------------------------------
 
 // buffered stdout (see print) is flushed first, so output stays in order
@@ -304,24 +288,45 @@ int write(int fd, const char * buf, int n)
     if (__windows() && __win_socket_hook != null && __win_socket_hook(1, fd, (char *)buf, n, &r)) return r
     return syscall(1, fd, buf, n)
 }
+// raw read of up to n bytes into buf: bytes read, 0 at the end, or a negative errno
 int read(int fd, char * buf, int n)
 {
     int r = 0
     if (__windows() && __win_socket_hook != null && __win_socket_hook(0, fd, buf, n, &r)) return r
     return syscall(0, fd, buf, n)
 }
+// raw open with O_* flags and unix permissions for a new file: an fd or a negative errno
 int open(const char * path, int flags, int mode)
 {
     if (__windows()) return __win_open(path, flags)  // no unix permissions: mode is unused
     return syscall(2, path, flags, mode)
 }
 int open(const char * path) => open(path, 0, 0)  // O_RDONLY
+// close fd: 0 or a negative errno
 int close(int fd)
 {
     int r = 0
     if (__windows() && __win_socket_hook != null && __win_socket_hook(2, fd, null, 0, &r)) return r
     return syscall(3, fd)
 }
+
+// move fd's position: whence SEEK_SET (from the start), SEEK_CUR (from
+// here) or SEEK_END (from the end). the new position, or a negative errno.
+// seek(fd, 0, SEEK_END) is the file size; tell(fd) the current position.
+define SEEK_SET 0
+define SEEK_CUR 1   // seek: from the current position
+define SEEK_END 2   // seek: from the end of the file
+// move fd's position (whence SEEK_SET / SEEK_CUR / SEEK_END): the new position or a negative errno
+int seek(int fd, int offset, int whence)
+{
+    if (!__windows()) return syscall(8, fd, offset, whence)  // lseek
+    if (whence < 0 || whence > 2) return -22
+    let h = fd >= 0 && fd <= 2 ? __wincall("GetStdHandle", -10 - fd) : fd
+    int pos = 0
+    if (__u32(__wincall("SetFilePointerEx", h, offset, &pos, whence)) == 0) return __win_last_error()
+    return pos
+}
+int tell(int fd) => seek(fd, 0, SEEK_CUR)   // fd's current position, or a negative errno
 
 // windows sockets are not file handles: reading, writing and closing one
 // take ws2_32's recv / send / closesocket. lib/net.cp installs this hook
@@ -330,31 +335,14 @@ int close(int fd)
 // of its sockets. op: 0 read, 1 write, 2 close. (null on linux.)
 fn(int, int, char *, int, int *) -> bool __win_socket_hook
 
-// fopen style: open("log.txt", "a"). modes "r" "w" "a" "r+" "w+" "a+"; files
-// are created rw-r--r--. OK(the fd)
-RESULT<int> open(const char * path, const char * mode)
-{
-    int flags = -1
-    if (str_eq(mode, "r"))       flags = 0
-    else if (str_eq(mode, "w"))  flags = 577     // O_WRONLY | O_CREAT | O_TRUNC
-    else if (str_eq(mode, "a"))  flags = 1089    // O_WRONLY | O_CREAT | O_APPEND
-    else if (str_eq(mode, "r+")) flags = 2
-    else if (str_eq(mode, "w+")) flags = 578
-    else if (str_eq(mode, "a+")) flags = 1090
-    if (flags < 0) return ERR(INVALID)           // unknown mode
-    let fd = open(path, flags, 420)              // 0644
-    if (fd < 0) return ERR(os_error(fd))
-    return OK(fd)
-}
-
 // handy open() flag values (o_creat | o_wronly | o_trunc = 577)
 define O_RDONLY 0
-define O_WRONLY 1
-define O_RDWR   2
-define O_CREAT  64
-define O_EXCL   128
-define O_TRUNC  512
-define O_APPEND 1024
+define O_WRONLY 1   // open for writing only
+define O_RDWR   2   // open for reading and writing
+define O_CREAT  64   // create the file when missing
+define O_EXCL   128   // with O_CREAT: fail (EEXIST) when it exists
+define O_TRUNC  512   // cut an existing file to 0 bytes
+define O_APPEND 1024   // every write goes to the end
 
 // open() on windows: the linux flags as CreateFileW's access and disposition.
 // the path is utf-8; files are shared for read, write and delete, as on linux.
@@ -405,6 +393,7 @@ char * __chunk_end
 int    __heap_lock
 bool   __threaded
 
+// n bytes of fresh zeroed pages straight from the os (mmap / VirtualAlloc)
 char * alloc_pages(int n)
 {
     if (__windows()) return (char *)__wincall("VirtualAlloc", 0, n, 0x3000, 4) // MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE
@@ -483,6 +472,7 @@ char * __alloc_big(int n)
     return base + 32
 }
 
+// n zeroed bytes from the heap; give them back with free
 char * alloc(int n)
 {
     if (n > 4096) return __alloc_big(n)
@@ -590,6 +580,7 @@ void memcpy(char * dst, const char * src, int n)
     while (i < n) { dst[i] = src[i]; i++ }
 }
 
+// set n bytes at p to value
 void memset(char * p, int value, int n)
 {
     if (n >= 64) { __memset(p, value, n); return }
@@ -622,13 +613,14 @@ bool __mem_eq(const char * a, const char * b, int n)
     return true
 }
 
-bool mem_eq(const char * a, const char * b, int n) => __mem_eq(a, b, n)
+bool mem_eq(const char * a, const char * b, int n) => __mem_eq(a, b, n)   // are the n bytes at a and b equal?
 
 // zeroed heap memory; free() it (or `defer free(p)`)
 char * allocate(int n) => alloc(n)
 
 // ---- strings ------------------------------------------------------------------
 
+// the string's length in bytes (up to its 0)
 int len(const char * s)
 {
     let n = 0
@@ -636,6 +628,7 @@ int len(const char * s)
     return n
 }
 
+// do the strings hold the same bytes?
 bool str_eq(const char * a, const char * b)
 {
     let i = 0
@@ -647,6 +640,7 @@ bool str_eq(const char * a, const char * b)
     return a[i] == b[i]
 }
 
+// a + b as a fresh string
 char * concat(const char * a, const char * b)
 {
     let la = len(a), lb = len(b)
@@ -657,6 +651,7 @@ char * concat(const char * a, const char * b)
     return out
 }
 
+// count chars of s from start, a fresh string
 char * substr(const char * s, int start, int count)
 {
     let out = alloc(count + 1)
@@ -665,6 +660,7 @@ char * substr(const char * s, int start, int count)
     return out
 }
 
+// does s begin with prefix?
 bool starts_with(const char * s, const char * prefix)
 {
     let i = 0
@@ -676,6 +672,7 @@ bool starts_with(const char * s, const char * prefix)
     return true
 }
 
+// the index of the first c in s, -1 when absent
 int index_of(const char * s, char c)
 {
     for (let i = 0; s[i] != '\0'; i++)
@@ -989,6 +986,7 @@ void __sb_fmt(__sb_t & b, char c, const char * spec)
 // ---- to_str / format / hex: every one returns a fresh string, which the
 // caller may free ---------------------------------------------------------------
 
+// a fresh copy of s
 char * to_str(const char * s)
 {
     let n = len(s)
@@ -997,12 +995,12 @@ char * to_str(const char * s)
     return out
 }
 
-char * to_str(uint v)  { __sb_t b = {0}; __sb_add(b, v); return __sb_finish(b) }
-char * to_str(int v)   { __sb_t b = {0}; __sb_add(b, v); return __sb_finish(b) }
-char * to_str(bool v)  { __sb_t b = {0}; __sb_add(b, v); return __sb_finish(b) }
-char * to_str(char c)  { __sb_t b = {0}; __sb_add(b, c); return __sb_finish(b) }
-char * to_str(byte v)  { __sb_t b = {0}; __sb_add(b, v); return __sb_finish(b) }
-char * to_str(float f) { __sb_t b = {0}; __sb_add(b, f); return __sb_finish(b) }
+char * to_str(uint v)  { __sb_t b = {0}; __sb_add(b, v); return __sb_finish(b) }   // the number as a fresh string
+char * to_str(int v)   { __sb_t b = {0}; __sb_add(b, v); return __sb_finish(b) }   // the number as a fresh string
+char * to_str(bool v)  { __sb_t b = {0}; __sb_add(b, v); return __sb_finish(b) }   // "true" / "false", a fresh string
+char * to_str(char c)  { __sb_t b = {0}; __sb_add(b, c); return __sb_finish(b) }   // the char as a fresh one char string
+char * to_str(byte v)  { __sb_t b = {0}; __sb_add(b, v); return __sb_finish(b) }   // the byte's number as a fresh string
+char * to_str(float f) { __sb_t b = {0}; __sb_add(b, f); return __sb_finish(b) }   // the number as a fresh string (6 decimals)
 
 // a vector's lanes, "[1, 2, 3, 4]" (to_str / print of an f32x4, u8x16, ... comes
 // here). kind: 0 f32, 1 f64, then i8 u8 i16 u16 i32 u32 i64 u64
@@ -1027,6 +1025,7 @@ char * __simd_str(byte * p, int n, int kind)
 
 char * __ftoa(float f, int prec) { __sb_t b = {0}; __sb_float(b, f, prec); return __sb_finish(b) }
 
+// "0x1f": the number in hex, a fresh string
 char * hex(uint v)
 {
     let digits = "0123456789abcdef"
@@ -1045,12 +1044,19 @@ char * hex(uint v)
     return __sb_finish(b)
 }
 
+// v formatted like an f-string hole {v:spec}, a fresh string
 char * format(int v, const char * spec)    { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
+// v formatted like an f-string hole {v:spec}, a fresh string
 char * format(uint v, const char * spec)   { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
+// v formatted like an f-string hole {v:spec} ("8.2": width 8, 2 decimals)
 char * format(float v, const char * spec)  { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
+// s padded like an f-string hole {s:spec} ("-10": left aligned in 10)
 char * format(const char * s, const char * spec) { __sb_t b = {0}; __sb_fmt(b, s, spec); return __sb_finish(b) }
+// v formatted like an f-string hole {v:spec}, a fresh string
 char * format(bool v, const char * spec)   { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
+// c formatted like an f-string hole {c:spec}, a fresh string
 char * format(char c, const char * spec)   { __sb_t b = {0}; __sb_fmt(b, c, spec); return __sb_finish(b) }
+// v formatted like an f-string hole {v:spec}, a fresh string
 char * format(byte v, const char * spec)   { __sb_t b = {0}; __sb_fmt(b, v, spec); return __sb_finish(b) }
 
 // ---- print --------------------------------------------------------------------
@@ -1107,6 +1113,7 @@ void __out_put(const char * s, int n)
     __out_release()
 }
 
+// the string to stdout, no newline
 void putstr(const char * s)
 {
     if (__out_buffered) __out_put(s, len(s))
@@ -1124,22 +1131,22 @@ void __sb_out(__sb_t & b, int fd, bool nl)
 
 // print(x): no newline. println(x): then a newline
 void print(const char * s)    { __sb_t b = {0}; __sb_add(b, s); __sb_out(b, 1, false) }
-void print(int v)             { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, false) }
-void print(uint v)            { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, false) }
-void print(float v)           { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, false) }
-void print(bool v)            { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, false) }
-void print(char c)            { __sb_t b = {0}; __sb_add(b, c); __sb_out(b, 1, false) }
-void print(byte v)            { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, false) }
-void println(const char * s)  { __sb_t b = {0}; __sb_add(b, s); __sb_out(b, 1, true) }
-void println(int v)           { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, true) }
-void println(uint v)          { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, true) }
-void println(float v)         { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, true) }
-void println(bool v)          { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, true) }
-void println(char c)          { __sb_t b = {0}; __sb_add(b, c); __sb_out(b, 1, true) }
-void println(byte v)          { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, true) }
+void print(int v)             { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, false) }   // the number, no newline
+void print(uint v)            { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, false) }   // the number, no newline
+void print(float v)           { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, false) }   // the number, no newline
+void print(bool v)            { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, false) }   // true / false, no newline
+void print(char c)            { __sb_t b = {0}; __sb_add(b, c); __sb_out(b, 1, false) }   // the char, no newline
+void print(byte v)            { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, false) }   // the byte's number, no newline
+void println(const char * s)  { __sb_t b = {0}; __sb_add(b, s); __sb_out(b, 1, true) }   // the string and a newline
+void println(int v)           { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, true) }   // the number and a newline
+void println(uint v)          { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, true) }   // the number and a newline
+void println(float v)         { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, true) }   // the number and a newline
+void println(bool v)          { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, true) }   // true / false and a newline
+void println(char c)          { __sb_t b = {0}; __sb_add(b, c); __sb_out(b, 1, true) }   // the char and a newline
+void println(byte v)          { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, true) }   // the byte's number and a newline
 
-void eprint(const char * s)   { __sb_t b = {0}; __sb_add(b, s); __sb_out(b, 2, false) }
-void eprintln(const char * s) { __sb_t b = {0}; __sb_add(b, s); __sb_out(b, 2, true) }
+void eprint(const char * s)   { __sb_t b = {0}; __sb_add(b, s); __sb_out(b, 2, false) }   // the string to stderr, no newline
+void eprintln(const char * s) { __sb_t b = {0}; __sb_add(b, s); __sb_out(b, 2, true) }   // the string to stderr and a newline
 
 // print(a, b, c): python style. each value formatted like an f-string hole
 // ({v}: to_str for your own types), separated by spaces. println adds a
@@ -1151,6 +1158,7 @@ void print(...args)
     for (let& v in args) { if (!first) __sb_char(b, ' '); first = false; __sb_hole(b, v) }
     __sb_out(b, 1, false)
 }
+// println(a, b, c): each value, space separated, then a newline
 void println(...args)
 {
     __sb_t b = {0}
@@ -1159,28 +1167,27 @@ void println(...args)
     __sb_out(b, 1, true)
 }
 
-// print<2>("oops", code): the same, to file descriptor fd
-void print<int fd>(...args)
+// eprint(a, b, c) / eprintln(...): the same, to stderr
+void eprint(...args)
 {
     __sb_t b = {0}
     bool first = true
     for (let& v in args) { if (!first) __sb_char(b, ' '); first = false; __sb_hole(b, v) }
-    __sb_out(b, fd, false)
+    __sb_out(b, 2, false)
 }
-void println<int fd>(...args)
+// eprintln(a, b, c): each value, space separated, to stderr with a newline
+void eprintln(...args)
 {
     __sb_t b = {0}
     bool first = true
     for (let& v in args) { if (!first) __sb_char(b, ' '); first = false; __sb_hole(b, v) }
-    __sb_out(b, fd, true)
+    __sb_out(b, 2, true)
 }
 
-// raw output, no newline, no formatting: write(s) / write(buf, n) to stdout,
-// write<fd>(...) anywhere (write(fd, buf, n) is the raw syscall form)
+// raw output, no newline, no formatting: write(s) / write(buf, n) to stdout
+// (write(fd, buf, n) is the raw syscall form, for any other fd)
 int write(const char * buf, int n)        { if (__out_buffered) { __out_put(buf, n); return n } return write(1, buf, n) }
-int write(const char * s)                 => write(s, len(s))
-int write<int fd>(const char * buf, int n) => fd == 1 ? write(buf, n) : write(fd, buf, n)
-int write<int fd>(const char * s)          => fd == 1 ? write(s, len(s)) : write(fd, s, len(s))
+int write(const char * s)                 => write(s, len(s))   // the string to stdout raw: no newline, no formatting
 
 // push buffered stdout out now (it also happens at exit and before stderr output)
 void flush() { __out_sync() }
@@ -1190,10 +1197,10 @@ void flush() { __out_sync() }
 // min / max are built into the compiler for numbers: min(a, b, c, ...) with
 // any mix of int / uint / float / char. other types declare their own.
 template<T> T clamp(T v, T lo, T hi) => v < lo ? lo : (v > hi ? hi : v)
-template<T> void swap(T & a, T & b) { T t = a; a = b; b = t }
+template<T> void swap(T & a, T & b) { T t = a; a = b; b = t }   // exchange the values of a and b
 
-int abs(int v)     => v < 0 ? -v : v
-float abs(float v) => v < 0.0 ? -v : v
+int abs(int v)     => v < 0 ? -v : v   // the absolute value
+float abs(float v) => v < 0.0 ? -v : v   // the absolute value
 
 // base^e by squaring: log2(e) multiplications (parse_float; math.pow(float, int))
 float __powi(float base, int e)
@@ -1210,6 +1217,7 @@ float __powi(float base, int e)
     return neg ? 1.0 / r : r
 }
 
+// stop the program with "assertion failed: msg" when cond is false
 void assert(bool cond, const char * msg)
 {
     if (!cond)
@@ -1221,6 +1229,7 @@ void assert(bool cond, const char * msg)
 
 // ---- time ----------------------------------------------------------------------
 
+// sleep for ms milliseconds
 void sleep_ms(int ms)
 {
     int ts[2]
@@ -1229,52 +1238,12 @@ void sleep_ms(int ms)
     syscall(35, ts, 0)          // nanosleep
 }
 
+// monotonic milliseconds (for measuring time, not for dates)
 int time_ms()
 {
     int ts[2]
     syscall(228, 1, ts)         // clock_gettime(CLOCK_MONOTONIC)
     return ts[0] * 1000 + ts[1] / 1000000
-}
-
-// ---- files -----------------------------------------------------------------------
-
-// the whole file as a string (a fresh block)
-RESULT<char *> read_file(const char * path)
-{
-    let fd = open(path)
-    if (fd < 0) return ERR(os_error(fd))
-    let cap = 1 << 16
-    let buf = alloc(cap + 1)
-    let total = 0
-    for (;;)
-    {
-        let n = read(fd, buf + total, cap - total)
-        if (n == -4) continue                       // EINTR
-        if (n < 0) { free(buf); close(fd); return ERR(os_error(n)) }
-        if (n == 0) break
-        total += n
-        if (total == cap) { cap *= 2; buf = realloc(buf, cap + 1) }
-    }
-    close(fd)
-    buf[total] = '\0'
-    return OK(buf)
-}
-
-// create or replace the file; OK(bytes written)
-RESULT<int> write_file(const char * path, const char * content)
-{
-    let fd = open(path, 577, 420)   // creat|wronly|trunc, 0644
-    if (fd < 0) return ERR(os_error(fd))
-    let n = len(content), done = 0
-    while (done < n)
-    {
-        let k = write(fd, content + done, n - done)
-        if (k == -4) continue                       // EINTR
-        if (k <= 0) { close(fd); return ERR(k < 0 ? os_error(k) : OS(5)) }
-        done += k
-    }
-    close(fd)
-    return OK(n)
 }
 
 // ---- input -----------------------------------------------------------------------
@@ -1315,6 +1284,7 @@ char * read_line()
 
 bool __is_space(int c) => c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12
 
+// does s end with suffix?
 bool ends_with(const char * s, const char * suffix)
 {
     let a = len(s), b = len(suffix)
@@ -1328,8 +1298,9 @@ int index_of(const char * s, const char * sub, int from = 0)   // -1 when absent
         if (mem_eq(s + i, sub, m)) return i
     return -1
 }
-bool contains(const char * s, const char * sub) => index_of(s, sub) >= 0
+bool contains(const char * s, const char * sub) => index_of(s, sub) >= 0   // is sub somewhere in s?
 
+// s without leading and trailing whitespace, a fresh string
 char * trim(const char * s)
 {
     let a = 0, b = len(s)
@@ -1338,12 +1309,14 @@ char * trim(const char * s)
     return substr(s, a, b - a)
 }
 
+// s with a-z made A-Z, a fresh string
 char * to_upper(const char * s)
 {
     let out = to_str(s)
     for (let i = 0; out[i]; i++) if (out[i] >= 'a' && out[i] <= 'z') out[i] = out[i] - 32
     return out
 }
+// s with A-Z made a-z, a fresh string
 char * to_lower(const char * s)
 {
     let out = to_str(s)
@@ -1422,15 +1395,15 @@ RESULT<float> parse_float(const char * s)
 // ---- hashing and key equality (ds.hashmap, `x in ds.vector`) ----------------------------
 // your own key types: give them `uint __hash__(K)` and `==` (or `bool key_eq(K, K)`)
 
-uint __hash__(int k) { let x = (uint)k * 11400714819323198485u; return x ^ (x >> 29) }
+uint __hash__(int k) { let x = (uint)k * 11400714819323198485u; return x ^ (x >> 29) }   // an int key's hash (hashmap / set)
 uint __hash__(const char * s)   // fnv-1a
 {
     let h = 14695981039346656037u
     for (let i = 0; s[i]; i++) h = (h ^ (uint)s[i]) * 1099511628211u
     return h
 }
-template<T> bool key_eq(T a, T b) => a == b
-bool key_eq(char * a, char * b) => str_eq(a, b)
+template<T> bool key_eq(T a, T b) => a == b   // are two keys equal? (hashmap / set; your own key types overload it)
+bool key_eq(char * a, char * b) => str_eq(a, b)   // string keys compare by contents
 
 // ---- special functions of the std types -------------------------------------------
 // the python style protocol (manual 8.9): for-in calls __iter__ / __next__,
@@ -1439,7 +1412,8 @@ bool key_eq(char * a, char * b) => str_eq(a, b)
 
 // strings: for (let c in s) gives each char; "ab" in s and 'a' in s search s
 struct __str_iter { const char * at }
-__str_iter __iter__(const char * s) => __str_iter{s}
+__str_iter __iter__(const char * s) => __str_iter{s}   // for (let c in s): each char of the string
+// the next char (a pointer to it), null at the end
 const char * __next__(__str_iter & it)
 {
     if (*it.at == '\0') return null
@@ -1447,8 +1421,8 @@ const char * __next__(__str_iter & it)
     it.at++
     return p
 }
-bool __contains__(const char * s, const char * sub) => index_of(s, sub) >= 0
-bool __contains__(const char * s, char c) => index_of(s, c) >= 0
+bool __contains__(const char * s, const char * sub) => index_of(s, sub) >= 0   // "ab" in s: is sub somewhere in s?
+bool __contains__(const char * s, char c) => index_of(s, c) >= 0   // 'a' in s: is c in s?
 
 // how an element looks inside a printed container: strings quoted
 void __repr_add(__sb_t & b, char * s) { __sb_char(b, '"'); __sb_add(b, s); __sb_char(b, '"') }
@@ -1470,11 +1444,12 @@ extern "dl" {
     char * __dlerror() as "dlerror"
 }
 
+// a loaded shared library (load_dynamic_lib): if (lib) when it loaded
 struct dynlib
 {
     void * handle   // null when loading failed
 }
-bool __bool__(dynlib & lib) => lib.handle != null
+bool __bool__(dynlib & lib) => lib.handle != null   // if (lib): did it load?
 
 // windows: a relative path means relative to the current directory, as on
 // linux (LoadLibrary would try its own search order, the program's directory

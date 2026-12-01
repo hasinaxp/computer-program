@@ -18,6 +18,7 @@
 // ============================================================================
 
 
+// a running thread: join it to wait for it
 struct thread
 {
     int    tid
@@ -238,6 +239,7 @@ struct mutex
     int locked
 }
 
+// take the mutex, sleeping while another thread holds it
 void lock(mutex & m)
 {
     if (__atomic_xchg(&m.locked, 1) == 0) return    // it was free: ours
@@ -245,6 +247,7 @@ void lock(mutex & m)
         __addr_wait(&m.locked, 2)                   // ... and sleep while it is
 }
 
+// release the mutex, waking one waiting thread
 void unlock(mutex & m)
 {
     if (__atomic_xchg(&m.locked, 0) == 2)           // someone may be asleep
@@ -268,6 +271,7 @@ struct condition
     int seq
 }
 
+// release m, sleep until notified, then take m again
 void wait(condition & c, mutex & m)
 {
     let seen = __atomic_load(&c.seq)
@@ -276,5 +280,5 @@ void wait(condition & c, mutex & m)
     lock(m)
 }
 
-void notify_one(condition & c) { __atomic_add(&c.seq, 1); __addr_wake_one(&c.seq) }
-void notify_all(condition & c) { __atomic_add(&c.seq, 1); __addr_wake_all(&c.seq) }
+void notify_one(condition & c) { __atomic_add(&c.seq, 1); __addr_wake_one(&c.seq) }   // wake one thread waiting on c
+void notify_all(condition & c) { __atomic_add(&c.seq, 1); __addr_wake_all(&c.seq) }   // wake every thread waiting on c

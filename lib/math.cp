@@ -13,17 +13,17 @@
 
 // ---- constants -------------------------------------------------------------------
 
-define PI    3.141592653589793
-define TAU   6.283185307179586
-define E     2.718281828459045
-define SQRT2 1.4142135623730951
-define LN2   0.6931471805599453
-define LN10  2.302585092994046
+define PI    3.141592653589793   // half a turn in radians
+define TAU   6.283185307179586   // a full turn in radians (2 pi)
+define E     2.718281828459045   // euler's number
+define SQRT2 1.4142135623730951   // the square root of 2
+define LN2   0.6931471805599453   // the natural log of 2
+define LN10  2.302585092994046   // the natural log of 10
 
 float inf() { float z = 0.0; return 1.0 / z }   // +infinity (-math.inf() for the other)
 float nan() { float z = 0.0; return z / z }     // not a number: x != x
-bool  is_nan(float x) => x != x
-bool  is_inf(float x) => x == x && x - x != x - x
+bool  is_nan(float x) => x != x   // is x not a number?
+bool  is_inf(float x) => x == x && x - x != x - x   // is x +inf or -inf?
 
 int   _fbits(float f) => *(int *)&f   // a float's bits as an int
 float _bitsf(int b)   => *(float *)&b
@@ -31,6 +31,7 @@ float _bitsf(int b)   => *(float *)&b
 // ---- roots and powers ------------------------------------------------------------
 
 float sqrt(float x) => x <= 0.0 ? 0.0 : __sqrt(x)   // one sqrtsd, correctly rounded
+// the cube root (negative for negative x)
 float cbrt(float x)
 {
     if (x == 0.0 || x != x || is_inf(x)) return x
@@ -53,16 +54,17 @@ float pow(float base, int e) => __powi(base, e)   // by squaring: exact for smal
 
 // ---- exp, log, rounding, trigonometry ----------------------------------------
 
+// the largest whole number <= x
 float floor(float x)
 {
     if (!(abs(x) < 4503599627370496.0)) return x   // 2^52 and up, inf, nan: already whole
     let t = (float)(int)x
     return t > x ? t - 1.0 : t
 }
-float ceil(float x)  => -floor(-x)
-float trunc(float x) => x < 0.0 ? ceil(x) : floor(x)
+float ceil(float x)  => -floor(-x)   // the smallest whole number >= x
+float trunc(float x) => x < 0.0 ? ceil(x) : floor(x)   // x without its fraction (toward zero)
 float round(float x) => x < 0.0 ? -floor(0.5 - x) : floor(x + 0.5)   // halves away from zero
-float fmod(float a, float b) => a - b * trunc(a / b)
+float fmod(float a, float b) => a - b * trunc(a / b)   // the remainder of a / b, with a's sign
 
 float _scale2(float x, int k)   // x * 2^k
 {
@@ -71,6 +73,7 @@ float _scale2(float x, int k)   // x * 2^k
     return x * _bitsf((k + 1023) << 52)
 }
 
+// e to the power x
 float exp(float x)
 {
     if (x != x) return x
@@ -102,9 +105,10 @@ float log(float x)   // natural log
           + s * (1.0 / 13.0 + s * (1.0 / 15.0 + s * (1.0 / 17.0 + s * (1.0 / 19.0)))))))))
     return (float)e * 0.6931471805599453 + 2.0 * f * (1.0 + t)
 }
-float log2(float x)  => log(x) * 1.4426950408889634
-float log10(float x) => log(x) * 0.4342944819032518
+float log2(float x)  => log(x) * 1.4426950408889634   // log base 2
+float log10(float x) => log(x) * 0.4342944819032518   // log base 10
 
+// x to the power y
 float pow(float x, float y)
 {
     if (abs(y) < 9007199254740992.0 && (float)(int)y == y) return __powi(x, (int)y)
@@ -135,6 +139,7 @@ float _reduce(float x, int & q)
     q = k & 3
     return ((x - fk * 1.5707963267341256) - fk * 6.077100506303966e-11) - fk * 2.0222662487111665e-21
 }
+// sine of x radians
 float sin(float x)
 {
     if (!(abs(x) < 1e15)) return nan()
@@ -145,6 +150,7 @@ float sin(float x)
     if (q == 2) return -_sin_k(r)
     return -_cos_k(r)
 }
+// cosine of x radians
 float cos(float x)
 {
     if (!(abs(x) < 1e15)) return nan()
@@ -155,8 +161,9 @@ float cos(float x)
     if (q == 2) return -_cos_k(r)
     return _sin_k(r)
 }
-float tan(float x) => sin(x) / cos(x)
+float tan(float x) => sin(x) / cos(x)   // tangent of x radians
 
+// arc tangent, in -pi/2 .. pi/2
 float atan(float x)
 {
     if (x != x) return x
@@ -173,6 +180,7 @@ float atan(float x)
     if (big) r = 1.5707963267948966 - r
     return neg ? -r : r
 }
+// the angle of the point (x, y), in -pi .. pi
 float atan2(float y, float x)
 {
     if (x != x || y != y) return nan()
@@ -182,11 +190,12 @@ float atan2(float y, float x)
     if (y < 0.0) return -PI / 2.0
     return 0.0
 }
-float asin(float x) => abs(x) > 1.0 ? nan() : atan2(x, sqrt(1.0 - x * x))
-float acos(float x) => abs(x) > 1.0 ? nan() : atan2(sqrt(1.0 - x * x), x)
+float asin(float x) => abs(x) > 1.0 ? nan() : atan2(x, sqrt(1.0 - x * x))   // arc sine, nan outside -1..1
+float acos(float x) => abs(x) > 1.0 ? nan() : atan2(sqrt(1.0 - x * x), x)   // arc cosine, nan outside -1..1
 
-float sinh(float x) { let a = exp(x); return (a - 1.0 / a) / 2.0 }
-float cosh(float x) { let a = exp(x); return (a + 1.0 / a) / 2.0 }
+float sinh(float x) { let a = exp(x); return (a - 1.0 / a) / 2.0 }   // hyperbolic sine
+float cosh(float x) { let a = exp(x); return (a + 1.0 / a) / 2.0 }   // hyperbolic cosine
+// hyperbolic tangent
 float tanh(float x)
 {
     if (x > 20.0) return 1.0
@@ -197,6 +206,7 @@ float tanh(float x)
 
 // ---- integers ----------------------------------------------------------------------
 
+// the greatest common divisor (always >= 0)
 int gcd(int a, int b)
 {
     a = abs(a)
@@ -204,7 +214,7 @@ int gcd(int a, int b)
     while (b) { let t = a % b; a = b; b = t }
     return a
 }
-int lcm(int a, int b) => a == 0 || b == 0 ? 0 : abs(a / gcd(a, b) * b)
+int lcm(int a, int b) => a == 0 || b == 0 ? 0 : abs(a / gcd(a, b) * b)   // the least common multiple
 
 // ---- random numbers ----------------------------------------------------------------
 // xorshift64: fast and good enough for games and simulations, not for secrets.
@@ -212,7 +222,7 @@ int lcm(int a, int b) => a == 0 || b == 0 ? 0 : abs(a / gcd(a, b) * b)
 
 uint _state
 
-void seed(uint s) { _state = s ? s : 0x9e3779b97f4a7c15u }
+void seed(uint s) { _state = s ? s : 0x9e3779b97f4a7c15u }   // seed the random generator: the same seed gives the same numbers
 uint rand()   // 64 random bits
 {
     if (_state == 0u) seed((uint)time_ms() * 2654435761u + 1u)
@@ -258,6 +268,7 @@ void _trim(bigint & a)   // drop leading zero limbs; zero has no sign
     if (a.n == 0) a.neg = false
 }
 
+// an int as a bigint
 bigint big(int v)
 {
     bigint r
@@ -286,6 +297,7 @@ bigint big(const char * s)   // "-123...": optional sign, then digits (panics on
     _trim(r)
     return r
 }
+// an independent copy (let b = a moves instead)
 bigint clone(const bigint & a)
 {
     bigint r
@@ -295,9 +307,9 @@ bigint clone(const bigint & a)
     r.neg = a.neg
     return r
 }
-bool is_zero(const bigint & a) => a.n == 0
-int sign(const bigint & a) => a.n == 0 ? 0 : (a.neg ? -1 : 1)
-bigint abs(const bigint & a) { let r = clone(a); r.neg = false; return r }
+bool is_zero(const bigint & a) => a.n == 0   // is it 0?
+int sign(const bigint & a) => a.n == 0 ? 0 : (a.neg ? -1 : 1)   // -1, 0 or 1
+bigint abs(const bigint & a) { let r = clone(a); r.neg = false; return r }   // the absolute value, a new bigint
 int to_int(const bigint & a)   // the low 64 bits (wraps when it doesn't fit)
 {
     uint r = 0u
@@ -352,9 +364,10 @@ bigint _add(const bigint & a, const bigint & b, bool bneg)   // a + (bneg ? -|b|
     return r
 }
 
-bigint operator+(const bigint & a, const bigint & b) => _add(a, b, b.neg)
-bigint operator-(const bigint & a, const bigint & b) => _add(a, b, !b.neg)
-bigint operator-(const bigint & a) { let r = clone(a); if (r.n) r.neg = !r.neg; return r }
+bigint operator+(const bigint & a, const bigint & b) => _add(a, b, b.neg)   // a + b
+bigint operator-(const bigint & a, const bigint & b) => _add(a, b, !b.neg)   // a - b
+bigint operator-(const bigint & a) { let r = clone(a); if (r.n) r.neg = !r.neg; return r }   // -a
+// a * b
 bigint operator*(const bigint & a, const bigint & b)
 {
     bigint r
@@ -453,10 +466,13 @@ void _mul_small(bigint & t, const bigint & b, int x)   // t = |b| * x, x < BASE
     if (carry) _push(t, carry)
     _trim(t)
 }
+// a / b, truncating toward zero
 bigint operator/(const bigint & a, const bigint & b) { bigint q; bigint r; divmod(a, b, q, r); return q }
+// a % b, with a's sign
 bigint operator%(const bigint & a, const bigint & b) { bigint q; bigint r; divmod(a, b, q, r); return r }
 
-bool operator==(const bigint & a, const bigint & b) => a.neg == b.neg && _cmp_abs(a, b) == 0
+bool operator==(const bigint & a, const bigint & b) => a.neg == b.neg && _cmp_abs(a, b) == 0   // a == b
+// a < b
 bool operator<(const bigint & a, const bigint & b)
 {
     if (a.neg != b.neg) return a.neg
@@ -466,16 +482,16 @@ bool operator<(const bigint & a, const bigint & b)
 
 // mixed with int: the int becomes a bigint
 bigint operator+(const bigint & a, int b) => a + big(b)
-bigint operator+(int a, const bigint & b) => big(a) + b
-bigint operator-(const bigint & a, int b) => a - big(b)
-bigint operator-(int a, const bigint & b) => big(a) - b
-bigint operator*(const bigint & a, int b) => a * big(b)
-bigint operator*(int a, const bigint & b) => big(a) * b
-bigint operator/(const bigint & a, int b) => a / big(b)
-bigint operator%(const bigint & a, int b) => a % big(b)
-bool operator==(const bigint & a, int b) => a == big(b)
-bool operator<(const bigint & a, int b) => a < big(b)
-bool operator<(int a, const bigint & b) => big(a) < b
+bigint operator+(int a, const bigint & b) => big(a) + b   // int + bigint
+bigint operator-(const bigint & a, int b) => a - big(b)   // bigint - int
+bigint operator-(int a, const bigint & b) => big(a) - b   // int - bigint
+bigint operator*(const bigint & a, int b) => a * big(b)   // bigint * int
+bigint operator*(int a, const bigint & b) => big(a) * b   // int * bigint
+bigint operator/(const bigint & a, int b) => a / big(b)   // bigint / int
+bigint operator%(const bigint & a, int b) => a % big(b)   // bigint % int
+bool operator==(const bigint & a, int b) => a == big(b)   // bigint == int
+bool operator<(const bigint & a, int b) => a < big(b)   // bigint < int
+bool operator<(int a, const bigint & b) => big(a) < b   // int < bigint
 
 bigint pow(const bigint & a, int e)   // by squaring; e >= 0
 {

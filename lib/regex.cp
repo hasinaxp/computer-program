@@ -282,6 +282,7 @@ pattern compile(const char * src)
     return p
 }
 
+// does src compile as a pattern?
 bool is_valid(const char * src)
 {
     pattern p = {}
@@ -410,11 +411,13 @@ bool full(pattern & p, const char * s)   // does the whole string match?
 // every match, left to right: for (let m in re.matches(s)) println(m.start())
 // it keeps its own copy of the pattern: regex.compile("x").matches(s) is fine
 struct match_iter { pattern own; _matcher mt; found cur; int from }
+// iterate over every match: for (let m in re.matches(s)) println(m)
 match_iter matches(pattern & p, const char * s)
 {
     pattern own = {ds.to_vector(ds.view(p.prog)), ds.to_vector(ds.view(p.sets)), p.groups}
     return match_iter{own, _matcher_for(p, s), found{}, 0}
 }
+// the next match of the iterator (for-in calls it), null when done
 found * __next__(match_iter & it)
 {
     it.mt.p = &it.own   // (the iterator may have moved since)
@@ -431,6 +434,7 @@ ds.vector<char *> find_all(pattern & p, const char * s)   // the matched texts (
     return out
 }
 
+// how many non-overlapping matches s has
 int count(pattern & p, const char * s)
 {
     int n = 0
@@ -485,6 +489,7 @@ bool test(const char * pat, const char * s)
     let p = compile(pat)
     return test(p, s)
 }
+// replace every match of pattern pat in s with `with` (\1 is group 1): a fresh string
 char * replace(const char * pat, const char * s, const char * with)
 {
     let p = compile(pat)
@@ -493,7 +498,9 @@ char * replace(const char * pat, const char * s, const char * with)
 
 // ---- a match ----------------------------------------------------------------------
 
+// where group g (0: the whole match) starts in the text, -1 when it didn't take part
 int start(found & m, int g = 0) => g >= 0 && g < m.count ? m.spans[2 * g] : -1
+// where group g (0: the whole match) ends in the text, -1 when it didn't take part
 int end(found & m, int g = 0) => g >= 0 && g < m.count ? m.spans[2 * g + 1] : -1
 
 // group g's text, a fresh string: "" when the group didn't take part
@@ -504,5 +511,5 @@ char * group(found & m, int g = 0)
     return a < 0 ? to_str("") : substr(m.text, a, m.spans[2 * g + 1] - a)
 }
 
-bool __bool__(found & m) => m.count > 0
-char * __str__(found & m) => m.count ? group(m) : to_str("no match")
+bool __bool__(found & m) => m.count > 0   // if (m): did it match?
+char * __str__(found & m) => m.count ? group(m) : to_str("no match")   // println(m): the matched text, or "no match"

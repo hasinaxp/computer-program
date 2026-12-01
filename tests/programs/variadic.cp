@@ -1,5 +1,6 @@
 // variadic functions (...args) and the core builtins
 import "process"
+import "files"
 
 struct pt_t { int x; int y }
 char * to_str(pt_t & p) => f"({p.x}, {p.y})"
@@ -46,13 +47,13 @@ int main()
     pt_t p = {1, 2}
     println("p =", p, "n =", 3, 4.5, true)
     println()
-    println<1>("to stdout", 1)
-    println<2>("to stderr", 2)
+    println("to stdout", 1)
+    eprintln("to stderr", 2)
 
     // raw writes
     write("raw ")
     write("bytes\n", 6)
-    write<1>("fd one\n")
+    write("fd one\n")
     bytes<4> tag = "abcd"
     write(tag, 4)
     write("\n")
@@ -63,14 +64,21 @@ int main()
     println(max(-1, -5), min(2.5, -0.5, 1))
 
     // files, fopen style
-    int fd = open("build/variadic_tmp.txt", "w")
-    write<fd>("line 1\n")
+    int fd = files.open("build/variadic_tmp.txt", "w")
+    write(fd, "line 1\n", 7)
     close(fd)
-    fd = open("build/variadic_tmp.txt", "a")
-    write<fd>("line 2\n")
+    fd = files.open("build/variadic_tmp.txt", "a")
+    write(fd, "line 2\n", 7)
     close(fd)
-    println(read_file("build/variadic_tmp.txt"))
-    println(open("build/no/such/file", "r"), open("x", "q"))   // error: not found, error: invalid
+    println(files.read("build/variadic_tmp.txt"))
+    fd = files.open("build/variadic_tmp.txt", "r")
+    println(seek(fd, 0, SEEK_END), seek(fd, 5, SEEK_SET), tell(fd))   // size 14, then 5 5
+    close(fd)
+    files.append("build/variadic_tmp.txt", "line 3 and more", 6)
+    println(files.replace("build/variadic_tmp.txt", "line", "L"), files.replace("build/variadic_tmp.txt", "2", "two"),
+            files.replace("build/variadic_tmp.txt", "line", "L", true))   // error: invalid 1 3
+    println(files.read("build/variadic_tmp.txt"))
+    println(files.open("build/no/such/file", "r"), files.open("x", "q"))   // error: not found, error: invalid
 
     char * mem = allocate(16)
     mem[0] = 'x'

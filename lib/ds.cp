@@ -19,10 +19,12 @@
 // out of a local moves it). elements are copied in and out as plain bytes:
 // they are not destroyed with it (free strings with free_all).
 
+// a growable array: push / pop / v[i], frees its buffer at scope exit
 template<T> struct vector { T * items; int count; int cap }
 
 template<T> void _on_destroy(vector<T> & v) { free((char *)v.items) }
 
+// make room for n items without growing again
 template<T> void reserve(vector<T> & v, int n)
 {
     if (n <= v.cap) return
@@ -30,25 +32,29 @@ template<T> void reserve(vector<T> & v, int n)
     memset((char *)(v.items + v.cap), 0, (n - v.cap) * sizeof(T))
     v.cap = n
 }
+// add item at the end
 template<T> void push(vector<T> & v, T item)
 {
     if (v.count == v.cap) reserve(v, v.cap ? v.cap * 2 : 8)
     v.items[v.count] = item
     v.count++
 }
+// remove and return the last item
 template<T> T pop(vector<T> & v)
 {
     if (v.count == 0) __panic("pop: the vector is empty")
     v.count--
     return v.items[v.count]
 }
+// v[i]: the item at i (bounds checked)
 template<T> T * operator[](vector<T> & v, int i)
 {
     if ((uint)i >= (uint)v.count) __panic(f"vector index {i} out of range (count {v.count})")
     return &v.items[i]
 }
-template<T> T last(vector<T> & v) => v[v.count - 1]
-template<T> void clear(vector<T> & v) { v.count = 0 }
+template<T> T last(vector<T> & v) => v[v.count - 1]   // the last item
+template<T> void clear(vector<T> & v) { v.count = 0 }   // remove every item (keeps the buffer)
+// put item at index i, shifting the rest right
 template<T> void insert(vector<T> & v, int i, T item)
 {
     if (i < 0 || i > v.count) __panic(f"insert at {i}: out of range (count {v.count})")
@@ -63,9 +69,12 @@ template<T> T remove_at(vector<T> & v, int i)   // keeps the order
     v.count--
     return item
 }
+// sort in place by less(a, b)
 template<T> void sort(vector<T> & v, fn(T, T) -> bool less) { __sort(v.items, 0, v.count - 1, less) }
-template<T> void sort(vector<T> & v) { __sort(v.items, 0, v.count - 1, (T a, T b) => a < b) }
+template<T> void sort(vector<T> & v) { __sort(v.items, 0, v.count - 1, (T a, T b) => a < b) }   // sort in place, smallest first
+// sort the viewed items in place by less(a, b)
 template<T> void sort(data_view<T> d, fn(T, T) -> bool less) { __sort(d.items, 0, d.count - 1, less) }
+// sort the viewed items in place, smallest first
 template<T> void sort(data_view<T> d) { __sort(d.items, 0, d.count - 1, (T a, T b) => a < b) }
 template<T> void __sort(T * a, int lo, int hi, fn(T, T) -> bool less)   // quicksort, insertion sort below 16
 {
@@ -119,8 +128,9 @@ template<T> int binary_search(data_view<T> d, T x)   // d sorted by <: an index 
     }
     return -1
 }
-template<T> void reverse(vector<T> & v) { reverse(view(v)) }
-template<T> int find(vector<T> & v, T x) => find(view(v), x)
+template<T> void reverse(vector<T> & v) { reverse(view(v)) }   // reverse the order in place
+template<T> int find(vector<T> & v, T x) => find(view(v), x)   // the index of the first x, -1 when absent
+// the index of x in a sorted vector, -1 when absent
 template<T> int binary_search(vector<T> & v, T x) => binary_search(view(v), x)
 
 // ---- data_view<T>: a borrowed slice ---------------------------------------------------
@@ -133,17 +143,19 @@ template<T> int binary_search(vector<T> & v, T x) => binary_search(view(v), x)
 // data_view<char> is a string view: it prints as its text, to_str(d) copies it
 // out, and split_view cuts a string into views without allocating the parts.
 
+// a non owning view of count items at items (data_view<char>: a string view)
 template<T> struct data_view { T * items; int count }
 
-template<T> data_view<T> view(T * p, int n) => data_view<T>{p, n}
-template<T> data_view<T> view(vector<T> & v) => data_view<T>{v.items, v.count}
-data_view<char> view(const char * s) => data_view<char>{(char *)s, len(s)}
+template<T> data_view<T> view(T * p, int n) => data_view<T>{p, n}   // a view of n items at p
+template<T> data_view<T> view(vector<T> & v) => data_view<T>{v.items, v.count}   // a view of the vector's items
+data_view<char> view(const char * s) => data_view<char>{(char *)s, len(s)}   // a view of the string's characters
 template<T> data_view<T> slice(data_view<T> d, int lo, int hi)   // [lo, hi)
 {
     if (lo < 0 || hi < lo || hi > d.count) __panic(f"slice [{lo}, {hi}) out of range (count {d.count})")
     return data_view<T>{d.items + lo, hi - lo}
 }
-template<T> data_view<T> slice(vector<T> & v, int lo, int hi) => slice(view(v), lo, hi)
+template<T> data_view<T> slice(vector<T> & v, int lo, int hi) => slice(view(v), lo, hi)   // a view of items lo..hi-1
+// d[i]: the item at i (bounds checked)
 template<T> T * operator[](data_view<T> d, int i)
 {
     if ((uint)i >= (uint)d.count) __panic(f"view index {i} out of range (count {d.count})")
@@ -155,8 +167,10 @@ template<T> bool operator==(data_view<T> a, data_view<T> b)   // same elements
     for (let i = 0; i < a.count; i++) if (!key_eq(a.items[i], b.items[i])) return false
     return true
 }
-template<T> bool operator!=(data_view<T> a, data_view<T> b) => !(a == b)
+template<T> bool operator!=(data_view<T> a, data_view<T> b) => !(a == b)   // do the views hold different items?
+// does d start with the items of p?
 template<T> bool starts_with(data_view<T> d, data_view<T> p) => p.count <= d.count && slice(d, 0, p.count) == p
+// does d end with the items of p?
 template<T> bool ends_with(data_view<T> d, data_view<T> p) => p.count <= d.count && slice(d, d.count - p.count, d.count) == p
 template<T> vector<T> to_vector(data_view<T> d)   // a copy that owns its elements
 {
@@ -181,6 +195,7 @@ vector<data_view<char>> split_view(data_view<char> s, const char * sep)   // vie
     parts.push(slice(s, i, s.count))
     return parts
 }
+// split s at every sep into views into s (no copies)
 vector<data_view<char>> split_view(const char * s, const char * sep) => split_view(view(s), sep)
 
 // ---- strings <-> vectors ------------------------------------------------------------
@@ -207,6 +222,7 @@ vector<char *> split(const char * s, const char * sep)   // free the parts with 
     return parts
 }
 
+// the parts glued with sep between them: a fresh string
 char * join(vector<char *> & parts, const char * sep)
 {
     __sb_t b = {0}
@@ -230,6 +246,7 @@ char * __key_own(char * k) => to_str(k)
 template<T> void __key_drop(T k) {}
 void __key_drop(char * k) { free(k) }
 
+// a hash map: set(m, k, v), get(m, k), m.has(k), for (let k in m); frees at scope exit
 template<K, V> struct hashmap { K * keys; V * vals; byte * used; int count; int cap }
 
 template<K, V> void _on_destroy(hashmap<K, V> & m)
@@ -261,6 +278,7 @@ template<K, V> void __grow(hashmap<K, V> & m)
         }
     free((char *)ok); free((char *)ov); free((char *)ou)
 }
+// store val under key (replacing an old value)
 template<K, V> void set(hashmap<K, V> & m, K key, V val)
 {
     if ((m.count + 1) * 4 > m.cap * 3) __grow(m)
@@ -268,6 +286,7 @@ template<K, V> void set(hashmap<K, V> & m, K key, V val)
     if (!m.used[i]) { m.used[i] = 1; m.keys[i] = __key_own(key); m.count++ }
     m.vals[i] = val
 }
+// the value stored under key, null when absent
 template<K, V> V * get(hashmap<K, V> & m, K key)
 {
     if (m.count == 0) return null
@@ -275,18 +294,20 @@ template<K, V> V * get(hashmap<K, V> & m, K key)
     if (m.used[i]) return &m.vals[i]
     return null
 }
+// the value stored under key, fallback when absent
 template<K, V> V get(hashmap<K, V> & m, K key, V fallback)
 {
     let p = get(m, key)
     if (p) return *p
     return fallback
 }
-template<K, V> bool has(hashmap<K, V> & m, K key) => get(m, key) != null
+template<K, V> bool has(hashmap<K, V> & m, K key) => get(m, key) != null   // is key in the map?
 template<K, V> V * operator[](hashmap<K, V> & m, K key)   // inserts a zero value when missing
 {
     if (!has(m, key)) { V zero; set(m, key, zero) }
     return &m.vals[__slot(m, key)]
 }
+// remove key; false when it wasn't there
 template<K, V> bool remove(hashmap<K, V> & m, K key)
 {
     if (m.count == 0) return false
@@ -321,8 +342,10 @@ template<K, V> bool remove(hashmap<K, V> & m, K key)
 // same rules as hashmap: string keys are copied in (and freed with the set); other
 // types need `uint __hash__(T)` and `==` (or `bool key_eq(T, T)`).
 
+// a hash set: add(s, x), s.has(x), for (let x in s); frees at scope exit
 template<T> struct set { T * keys; byte * used; int count; int cap }
 
+// remove every item
 template<T> void clear(set<T> & s)
 {
     for (let i = 0; i < s.cap; i++) if (s.used[i]) { __key_drop(s.keys[i]); s.used[i] = 0 }
@@ -356,7 +379,8 @@ template<T> bool add(set<T> & s, T x)   // true when x was not there yet
     s.count++
     return true
 }
-template<T> bool has(set<T> & s, T x) => s.count > 0 && s.used[__slot(s, x)] != 0
+template<T> bool has(set<T> & s, T x) => s.count > 0 && s.used[__slot(s, x)] != 0   // is x in the set?
+// remove x; false when it wasn't there
 template<T> bool remove(set<T> & s, T x)
 {
     if (s.count == 0) return false
@@ -412,7 +436,7 @@ template<T> bool is_subset(set<T> & a, set<T> & b)    // every element of a is i
 template<T> struct deque { T * items; int head; int count; int cap }   // cap: a power of 2
 
 template<T> void _on_destroy(deque<T> & d) { free((char *)d.items) }
-template<T> void clear(deque<T> & d) { d.head = 0; d.count = 0 }
+template<T> void clear(deque<T> & d) { d.head = 0; d.count = 0 }   // remove every item
 template<T> void __grow(deque<T> & d)   // double, unwrapping the ring to the front
 {
     let nc = d.cap ? d.cap * 2 : 8
@@ -423,12 +447,14 @@ template<T> void __grow(deque<T> & d)   // double, unwrapping the ring to the fr
     d.head = 0
     d.cap = nc
 }
+// add x at the back
 template<T> void push_back(deque<T> & d, T x)
 {
     if (d.count == d.cap) __grow(d)
     d.items[(d.head + d.count) & (d.cap - 1)] = x
     d.count++
 }
+// add x at the front
 template<T> void push_front(deque<T> & d, T x)
 {
     if (d.count == d.cap) __grow(d)
@@ -436,12 +462,14 @@ template<T> void push_front(deque<T> & d, T x)
     d.items[d.head] = x
     d.count++
 }
+// remove and return the back item
 template<T> T pop_back(deque<T> & d)
 {
     if (d.count == 0) __panic("pop_back: the deque is empty")
     d.count--
     return d.items[(d.head + d.count) & (d.cap - 1)]
 }
+// remove and return the front item
 template<T> T pop_front(deque<T> & d)
 {
     if (d.count == 0) __panic("pop_front: the deque is empty")
@@ -450,16 +478,19 @@ template<T> T pop_front(deque<T> & d)
     d.count--
     return x
 }
+// d[i]: the i-th item from the front (bounds checked)
 template<T> T * operator[](deque<T> & d, int i)
 {
     if ((uint)i >= (uint)d.count) __panic(f"deque index {i} out of range (count {d.count})")
     return &d.items[(d.head + i) & (d.cap - 1)]
 }
+// the front item
 template<T> T * front(deque<T> & d)
 {
     if (d.count == 0) __panic("front: the deque is empty")
     return &d.items[d.head]
 }
+// the back item
 template<T> T * back(deque<T> & d)
 {
     if (d.count == 0) __panic("back: the deque is empty")
@@ -468,9 +499,10 @@ template<T> T * back(deque<T> & d)
 
 // ---- special functions (manual 8.9) --------------------------------------------------
 
-template<T> int __len__(vector<T> & v) => v.count
-template<T> struct vector_iter { T * at; T * end }
-template<T> vector_iter<T> __iter__(vector<T> & v) => vector_iter<T>{v.items, v.items + v.count}
+template<T> int __len__(vector<T> & v) => v.count   // len(v): the item count
+template<T> struct vector_iter { T * at; T * end }   // for-in over a vector or view: a pointer walking the items
+template<T> vector_iter<T> __iter__(vector<T> & v) => vector_iter<T>{v.items, v.items + v.count}   // for (let x in v)
+// the next item, null at the end
 template<T> T * __next__(vector_iter<T> & it)
 {
     if (it.at == it.end) return null
@@ -478,6 +510,7 @@ template<T> T * __next__(vector_iter<T> & it)
     it.at++
     return p
 }
+// x in v: a linear search
 template<T> bool __contains__(vector<T> & v, T x)
 {
     for (let i = 0; i < v.count; i++) if (key_eq(v.items[i], x)) return true
@@ -496,9 +529,9 @@ template<T> char * __str__(vector<T> & v)   // [1, 2, 3]
     return __sb_finish(b)
 }
 
-template<T> int __len__(data_view<T> d) => d.count
-template<T> vector_iter<T> __iter__(data_view<T> d) => vector_iter<T>{d.items, d.items + d.count}
-template<T> bool __contains__(data_view<T> d, T x) => find(d, x) >= 0
+template<T> int __len__(data_view<T> d) => d.count   // len(d): the item count
+template<T> vector_iter<T> __iter__(data_view<T> d) => vector_iter<T>{d.items, d.items + d.count}   // for (let x in d)
+template<T> bool __contains__(data_view<T> d, T x) => find(d, x) >= 0   // x in d: a linear search
 template<T> char * __str__(data_view<T> d)   // [1, 2, 3]
 {
     __sb_t b = {0}
@@ -520,10 +553,10 @@ void __repr_add(__sb_t & b, data_view<char> d)   // inside a container: quoted
     __sb_char(b, '"')
 }
 
-template<K, V> int __len__(hashmap<K, V> & m) => m.count
-template<K, V> bool __contains__(hashmap<K, V> & m, K key) => has(m, key)
-template<K, V> struct hashmap_iter { hashmap<K, V> * m; int i }
-template<K, V> hashmap_iter<K, V> __iter__(hashmap<K, V> & m) => hashmap_iter<K, V>{&m, 0}
+template<K, V> int __len__(hashmap<K, V> & m) => m.count   // len(m): the number of keys
+template<K, V> bool __contains__(hashmap<K, V> & m, K key) => has(m, key)   // key in m
+template<K, V> struct hashmap_iter { hashmap<K, V> * m; int i }   // for-in over a hashmap: its keys
+template<K, V> hashmap_iter<K, V> __iter__(hashmap<K, V> & m) => hashmap_iter<K, V>{&m, 0}   // for (let k in m): every key
 template<K, V> K * __next__(hashmap_iter<K, V> & it)   // the keys, in table order
 {
     while (it.i < it.m->cap)
@@ -553,10 +586,10 @@ template<K, V> char * __str__(hashmap<K, V> & m)   // {"a": 1, "b": 2}
 }
 
 
-template<T> int __len__(set<T> & s) => s.count
-template<T> bool __contains__(set<T> & s, T x) => has(s, x)
-template<T> struct set_iter { set<T> * s; int i }
-template<T> set_iter<T> __iter__(set<T> & s) => set_iter<T>{&s, 0}
+template<T> int __len__(set<T> & s) => s.count   // len(s): the item count
+template<T> bool __contains__(set<T> & s, T x) => has(s, x)   // x in s
+template<T> struct set_iter { set<T> * s; int i }   // for-in over a set: its items
+template<T> set_iter<T> __iter__(set<T> & s) => set_iter<T>{&s, 0}   // for (let x in s)
 template<T> T * __next__(set_iter<T> & it)   // table order
 {
     while (it.i < it.s->cap)
@@ -583,9 +616,10 @@ template<T> char * __str__(set<T> & s)   // {1, 2, 3}
     return __sb_finish(b)
 }
 
-template<T> int __len__(deque<T> & d) => d.count
-template<T> struct deque_iter { deque<T> * d; int i }
-template<T> deque_iter<T> __iter__(deque<T> & d) => deque_iter<T>{&d, 0}
+template<T> int __len__(deque<T> & d) => d.count   // len(d): the item count
+template<T> struct deque_iter { deque<T> * d; int i }   // for-in over a deque: front to back
+template<T> deque_iter<T> __iter__(deque<T> & d) => deque_iter<T>{&d, 0}   // for (let x in d)
+// the next item, null at the end
 template<T> T * __next__(deque_iter<T> & it)
 {
     if (it.i == it.d->count) return null
@@ -593,6 +627,7 @@ template<T> T * __next__(deque_iter<T> & it)
     it.i++
     return p
 }
+// x in d: a linear search
 template<T> bool __contains__(deque<T> & d, T x)
 {
     for (let i = 0; i < d.count; i++) if (key_eq(d.items[(d.head + i) & (d.cap - 1)], x)) return true
