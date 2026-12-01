@@ -441,14 +441,14 @@ for (let& x in v) x += 1
 print(v, len(v), 9 in v)               // [17, 10, 8, 5, 2] 5 false
 ```
 
-### ds.map<K, V>: hash map
+### ds.hashmap<K, V>: hash map
 
 String keys are copied in and freed with the map. Other key types need
 `uint __hash__(K)` and `==` (or `bool key_eq(K, K)`).
 
 | function | what |
 |---|---|
-| `ds.map<K, V>{}` | empty |
+| `ds.hashmap<K, V>{}` | empty |
 | `m.set(k, v)` | insert or overwrite |
 | `m[k]` | a reference; inserts a zero value when missing (`m["a"] += 1` counts) |
 | `m.get(k)` | `V*`, `null` when missing |
@@ -459,7 +459,7 @@ String keys are copied in and freed with the map. Other key types need
 | `for (let k in m)` | the keys, in table order |
 
 ```c
-let counts = ds.map<char *, int>{}
+let counts = ds.hashmap<char *, int>{}
 for (const let& w in ds.split("a b a c a", " ")) counts[w] += 1
 print(counts["a"], counts.get("z", 0)) // 3 0
 for (let k in counts) print(k, counts[k])
@@ -503,7 +503,7 @@ for (let f in ds.split_view("name=ada;age=36", ";")) {
 
 ### ds.set<T>: hash set
 
-Same key rules as `ds.map`: strings are copied in and freed with the set.
+Same key rules as `ds.hashmap`: strings are copied in and freed with the set.
 
 | function | what |
 |---|---|

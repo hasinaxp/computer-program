@@ -1,32 +1,6 @@
-process.cp: child processes move out of std into a module
 
-std keeps only what every program needs (argc, arg, exit, process_exit);
-running and controlling other programs is now `import "process"`, named
-like the other modules: process.spawn, process.wait, process.terminate,
-process.kill, process.exit_code, process.exec, process.id,
-process.parent_id.
 
-- lib/process.cp: the linux fork / execve / wait4 / kill code and the
-  windows CreateProcessW side (child handle table, command line quoting),
-  unchanged apart from the names.
-- lib/std.cp: ~300 lines lighter. process_exit stays (an alias of exit the
-  compiler knows ends a path).
-- tests (variadic, process_more, errors) import "process"; manual,
-  cheatsheet and README document the module.
+ds.map is now ds.hashmap
 
-pipe.cp and signal.cp; process.spawn_io / process.output
-
-- lib/pipe.cp: pipe.create (try_create for a RESULT), read, write (all of
-  it; CLOSED when no reader is left), read_all, read_line, close_read /
-  close_write / close. linux pipe2(O_CLOEXEC), windows CreatePipe.
-- lib/process.cp: spawn_io(in, out, err, prog, args...) gives the child
-  these fds (dup2 after fork; inheritable handle copies on windows);
-  output(prog, args...) runs a program and returns its stdout.
-- lib/signal.cp: register (a C entry the kernel calls), ignore, restore,
-  catch / caught / wait (a count, no handler code), raise, send, name, and
-  HUP INT ... WINCH. linux rt_sigaction with SA_RESTART and std's sigreturn
-  trampoline; the crash signals stay std's. windows: SetConsoleCtrlHandler
-  (Ctrl-C INT, Ctrl-Break QUIT, close TERM), raise calls the handler, send
-  to another process ends it with 128 + sig.
-- tests/programs/pipes_signals.cp; checked on windows too (spawn_io with
-  sort, output from cmd, raise, send KILL). manual, cheatsheet, README.
+- lib/ds.cp: the hash map type (and its iterator) is named for what it is:
+  ds.hashmap<K, V>, ds.hashmap_iter. lib/net.cp, tests and docs follow.

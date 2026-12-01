@@ -34,14 +34,14 @@ int main()
     print(f"{words[0]} {words[1]} {words[2]}")
 
     // map
-    let m = ds.map<char *, int>{}
+    let m = ds.hashmap<char *, int>{}
     let text = ds.split("the cat and the hat and the bat", " ")
     for (let i in 0..text.count) m[text[i]] += 1
     text.free_all()
     print(f"{m.count} the={*m.get("the")} and={m.get("and", 0)} dog={m.get("dog", -1)} {m.has("cat")} {m.has("dog")}")
     m.remove("the")
     print(f"{m.count} {m.has("the")} {m.get("hat", 0)}")
-    let big = ds.map<int, int>{}
+    let big = ds.hashmap<int, int>{}
     for (let i in 0..10000) big.set(i * 7, i)
     let ok = true
     for (let i in 0..10000) if (big.get(i * 7, -1) != i) ok = false

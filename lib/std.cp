@@ -1375,7 +1375,7 @@ RESULT<float> parse_float(const char * s)
     return OK(neg ? -r : r)
 }
 
-// ---- hashing and key equality (ds.map, `x in ds.vector`) ----------------------------
+// ---- hashing and key equality (ds.hashmap, `x in ds.vector`) ----------------------------
 // your own key types: give them `uint __hash__(K)` and `==` (or `bool key_eq(K, K)`)
 
 uint __hash__(int k) { let x = (uint)k * 11400714819323198485u; return x ^ (x >> 29) }

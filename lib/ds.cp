@@ -3,7 +3,7 @@
 //
 //      import "ds"
 //
-//  ds.vector<T> (growable array), ds.map<K, V> (hash map), ds.set<T> (hash
+//  ds.vector<T> (growable array), ds.hashmap<K, V> (hash map), ds.set<T> (hash
 //  set), ds.deque<T> (ring buffer, both ends), ds.data_view<T> (a borrowed
 //  slice of contiguous elements; data_view<char> is a string view), algorithms (sort, reverse, find, binary_search) and
 //  the string helpers that produce vectors (split, join, free_all). each type
@@ -218,8 +218,8 @@ char * join(vector<char *> & parts, const char * sep)
     return __sb_finish(b)
 }
 
-// ---- map<K, V>: a hash map ---------------------------------------------------------
-//     let m = ds.map<char *, int>{}    m.set("a", 1)    m["b"] += 2    m.get("a") (a V*,
+// ---- hashmap<K, V> ---------------------------------------------------------------
+//     let m = ds.hashmap<char *, int>{}    m.set("a", 1)    m["b"] += 2    m.get("a") (a V*,
 //     null when missing)    m.has("a")    m.remove("a")    m.count
 //     for (let k in m) print(k, m[k])     `k in m`    len(m)    if (m)    print(m)
 // string keys are copied in (and freed with the map). other key types work when
@@ -230,21 +230,21 @@ char * __key_own(char * k) => to_str(k)
 template<T> void __key_drop(T k) {}
 void __key_drop(char * k) { free(k) }
 
-template<K, V> struct map { K * keys; V * vals; byte * used; int count; int cap }
+template<K, V> struct hashmap { K * keys; V * vals; byte * used; int count; int cap }
 
-template<K, V> void _on_destroy(map<K, V> & m)
+template<K, V> void _on_destroy(hashmap<K, V> & m)
 {
     for (let i = 0; i < m.cap; i++) if (m.used[i]) __key_drop(m.keys[i])
     free((char *)m.keys); free((char *)m.vals); free((char *)m.used)
 }
-template<K, V> int __slot(map<K, V> & m, K key)   // where key is, or the free slot it goes in
+template<K, V> int __slot(hashmap<K, V> & m, K key)   // where key is, or the free slot it goes in
 {
     let mask = m.cap - 1
     let i = (int)(__hash__(key) & (uint)mask)
     while (m.used[i] && !key_eq(m.keys[i], key)) i = (i + 1) & mask
     return i
 }
-template<K, V> void __grow(map<K, V> & m)
+template<K, V> void __grow(hashmap<K, V> & m)
 {
     let ok = m.keys, ov = m.vals, ou = m.used, oc = m.cap
     m.cap = oc ? oc * 2 : 16
@@ -261,33 +261,33 @@ template<K, V> void __grow(map<K, V> & m)
         }
     free((char *)ok); free((char *)ov); free((char *)ou)
 }
-template<K, V> void set(map<K, V> & m, K key, V val)
+template<K, V> void set(hashmap<K, V> & m, K key, V val)
 {
     if ((m.count + 1) * 4 > m.cap * 3) __grow(m)
     let i = __slot(m, key)
     if (!m.used[i]) { m.used[i] = 1; m.keys[i] = __key_own(key); m.count++ }
     m.vals[i] = val
 }
-template<K, V> V * get(map<K, V> & m, K key)
+template<K, V> V * get(hashmap<K, V> & m, K key)
 {
     if (m.count == 0) return null
     let i = __slot(m, key)
     if (m.used[i]) return &m.vals[i]
     return null
 }
-template<K, V> V get(map<K, V> & m, K key, V fallback)
+template<K, V> V get(hashmap<K, V> & m, K key, V fallback)
 {
     let p = get(m, key)
     if (p) return *p
     return fallback
 }
-template<K, V> bool has(map<K, V> & m, K key) => get(m, key) != null
-template<K, V> V * operator[](map<K, V> & m, K key)   // inserts a zero value when missing
+template<K, V> bool has(hashmap<K, V> & m, K key) => get(m, key) != null
+template<K, V> V * operator[](hashmap<K, V> & m, K key)   // inserts a zero value when missing
 {
     if (!has(m, key)) { V zero; set(m, key, zero) }
     return &m.vals[__slot(m, key)]
 }
-template<K, V> bool remove(map<K, V> & m, K key)
+template<K, V> bool remove(hashmap<K, V> & m, K key)
 {
     if (m.count == 0) return false
     let mask = m.cap - 1
@@ -318,7 +318,7 @@ template<K, V> bool remove(map<K, V> & m, K key)
 //     let s = ds.set<int>{}    s.add(3) (true when new)    s.has(3)    s.remove(3)    s.count
 //     for (let x in s) ...    `3 in s`    len(s)    if (s)    print(s)
 //     a.union_with(b)    a.intersect_with(b)    a.subtract(b)    a.is_subset(b)
-// same rules as map: string keys are copied in (and freed with the set); other
+// same rules as hashmap: string keys are copied in (and freed with the set); other
 // types need `uint __hash__(T)` and `==` (or `bool key_eq(T, T)`).
 
 template<T> struct set { T * keys; byte * used; int count; int cap }
@@ -520,11 +520,11 @@ void __repr_add(__sb_t & b, data_view<char> d)   // inside a container: quoted
     __sb_char(b, '"')
 }
 
-template<K, V> int __len__(map<K, V> & m) => m.count
-template<K, V> bool __contains__(map<K, V> & m, K key) => has(m, key)
-template<K, V> struct map_iter { map<K, V> * m; int i }
-template<K, V> map_iter<K, V> __iter__(map<K, V> & m) => map_iter<K, V>{&m, 0}
-template<K, V> K * __next__(map_iter<K, V> & it)   // the keys, in table order
+template<K, V> int __len__(hashmap<K, V> & m) => m.count
+template<K, V> bool __contains__(hashmap<K, V> & m, K key) => has(m, key)
+template<K, V> struct hashmap_iter { hashmap<K, V> * m; int i }
+template<K, V> hashmap_iter<K, V> __iter__(hashmap<K, V> & m) => hashmap_iter<K, V>{&m, 0}
+template<K, V> K * __next__(hashmap_iter<K, V> & it)   // the keys, in table order
 {
     while (it.i < it.m->cap)
     {
@@ -534,7 +534,7 @@ template<K, V> K * __next__(map_iter<K, V> & it)   // the keys, in table order
     }
     return null
 }
-template<K, V> char * __str__(map<K, V> & m)   // {"a": 1, "b": 2}
+template<K, V> char * __str__(hashmap<K, V> & m)   // {"a": 1, "b": 2}
 {
     __sb_t b = {0}
     __sb_char(b, '{')

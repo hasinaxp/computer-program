@@ -29,7 +29,7 @@ int fib(int n) => n < 2 ? n : fib(n - 1) + fib(n - 2)
 
 int main()
 {
-    let counts = ds.map<char *, int>{}
+    let counts = ds.hashmap<char *, int>{}
     for (let w in ds.split("the cat saw the dog", " ")) counts[w] += 1
     print(counts.get("the", 0))                      // 2
 
@@ -271,7 +271,7 @@ leave it. (Not allowed to `return` from inside a defer.)
 ```c
 for (let i in 0..n)  print(i)      // half open range
 for (let& x in arr)  x *= 2        // fixed arrays; x is a REFERENCE to the element
-for (let& x in v)    x *= 2        // anything with __iter__ / __next__ (ds.vector, ds.map keys, strings)
+for (let& x in v)    x *= 2        // anything with __iter__ / __next__ (ds.vector, ds.hashmap keys, strings)
 ```
 
 ### Special functions (python style)
@@ -602,7 +602,7 @@ print(math.rand_range(1, 7), math.random())              // a die, a float in [0
 
 ### Data structures and algorithms (lib/ds.cp)
 
-Not part of std: `import "ds"` for `ds.vector<T>`, `ds.map<K, V>`,
+Not part of std: `import "ds"` for `ds.vector<T>`, `ds.hashmap<K, V>`,
 `ds.set<T>`, `ds.deque<T>` (both ends), `ds.data_view<T>` (a borrowed slice,
 and a string view for `char`), `sort reverse find binary_search`, and the
 string helpers that make vectors, `ds.split ds.join ds.free_all`:
@@ -610,7 +610,7 @@ string helpers that make vectors, `ds.split ds.join ds.free_all`:
 ```c
 import "ds"
 
-let counts = ds.map<char *, int>{}
+let counts = ds.hashmap<char *, int>{}
 let line = read_line()                   // null at the end of input
 defer free(line)
 let words = ds.split(line, " ")          // a ds.vector<char *>
@@ -932,7 +932,7 @@ ABI) under `if (__windows())`: argv, open, processes, threads.
   error (`main` returns 0). Integer division by a literal 0 and a literal index
   outside a fixed array are compile errors; other indexes are checked at run
   time for `ds.vector` always, for arrays under `--safe`.
-- `ds.vector` / `ds.map` / `ds.set` / `ds.deque` copy elements as plain bytes: elements with
+- `ds.vector` / `ds.hashmap` / `ds.set` / `ds.deque` copy elements as plain bytes: elements with
   `_on_destroy` are not destroyed with the container.
 - Directly called functions take up to 6 arguments in registers; calls through
   function values (and `-O0` builds) push them. There is no auto-vectorization.

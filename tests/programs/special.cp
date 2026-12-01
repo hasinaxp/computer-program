@@ -42,13 +42,13 @@ int main()
     let e = ds.vector<float>{}
     if (!e) print("e is empty", e)
 
-    let m = ds.map<char *, int>{}
+    let m = ds.hashmap<char *, int>{}
     m["one"] = 1
     m["two"] = 2
     let keys = 0
     for (let k in m) keys += m[k]
     print(keys, len(m), "one" in m, "six" in m, m.count == 2)
-    let pm = ds.map<pt_t, char *>{}
+    let pm = ds.hashmap<pt_t, char *>{}
     pm.set(pt_t{1, 2}, "a")
     print(pt_t{1, 2} in pm, pt_t{2, 1} in pm, hash(pt_t{0, 7}), hash(42) == hash(42))
 

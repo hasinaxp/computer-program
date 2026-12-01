@@ -18,7 +18,7 @@ int main()
     v.sort((int a, int b) => a > b)
     print(v, v.last(), v.pop(), v.count)
 
-    let m = ds.map<char *, int>{}
+    let m = ds.hashmap<char *, int>{}
     for (const let& w in ds.split("to be or not to be", " ")) m[w] += 1
     print(m["to"], m["be"], m.get("xyz", -1), m.has("or"), len(m))
     m.remove("or")

@@ -180,7 +180,7 @@ int __sock_call(int nr, int fd, char * a, int * b) => __sock_call(nr, fd, a, (in
 // ---- windows: winsock -----------------------------------------------------------------
 
 bool __winsock_ready
-ds.map<int, int> __sockets        // the live sockets (a set: the values are unused)
+ds.hashmap<int, int> __sockets        // the live sockets (a set: the values are unused)
 int __sockets_lock
 
 void __sockets_acquire() { while (__atomic_xchg(&__sockets_lock, 1) != 0) {} }
