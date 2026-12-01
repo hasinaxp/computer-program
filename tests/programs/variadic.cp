@@ -1,4 +1,5 @@
 // variadic functions (...args) and the core builtins
+import "process"
 
 struct pt_t { int x; int y }
 char * to_str(pt_t & p) => f"({p.x}, {p.y})"
@@ -80,15 +81,15 @@ int main()
     print(t0 > 1700000000000000000u)          // true: after 2023
 
     // processes
-    print(process_id() > 0)
-    int child = process_spawn("sh", "-c", "exit 3")
-    print(child > 0, process_wait(child))     // true 3
-    child = process_spawn("echo", "hello", "from", "echo")
-    print(process_wait(child))                // 0
-    child = process_spawn("sleep", "5")
-    print(process_terminate(child), process_wait(child))   // 0 143
-    print(!process_wait(child))               // true: already reaped
-    print(process_spawn("/no/such/program"))  // error: not found - it never started
+    print(process.id() > 0)
+    int child = process.spawn("sh", "-c", "exit 3")
+    print(child > 0, process.wait(child))     // true 3
+    child = process.spawn("echo", "hello", "from", "echo")
+    print(process.wait(child))                // 0
+    child = process.spawn("sleep", "5")
+    print(process.terminate(child), process.wait(child))   // 0 143
+    print(!process.wait(child))               // true: already reaped
+    print(process.spawn("/no/such/program"))  // error: not found - it never started
     process_exit(0)
     print("not reached")
     return 1

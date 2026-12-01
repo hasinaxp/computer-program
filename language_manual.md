@@ -178,7 +178,7 @@ int main()
 - **`match`** arms name union members bare or qualified:
   `circle(r) =>` and `geometry.circle(r) =>` both work.
 - **std** is always loaded and unprefixed (`print`, `len`, `alloc`, ...).
-  `lib/ds.cp`, `lib/math.cp`, `lib/regex.cp`, `lib/thread.cp`, `lib/net.cp`, `lib/time.cp` are ordinary modules:
+  `lib/ds.cp`, `lib/math.cp`, `lib/regex.cp`, `lib/thread.cp`, `lib/net.cp`, `lib/time.cp`, `lib/process.cp`, `lib/pipe.cp`, `lib/signal.cp` are ordinary modules:
   `import "thread"` then `thread.spawn(f, 1)`, `m.lock()`.
 - **Locals** can't take the name of a module imported in their file: pick
   another name or import it `as` something else.
@@ -1541,15 +1541,7 @@ These are available in every program without an import. Most are plain
 | `free(p)` | release `allocate` / `alloc` / f-string memory |
 | `now()` | `uint` nanoseconds since the unix epoch |
 | `min(a, b, ...)` / `max(a, b, ...)` | any count of numbers, mixing `int` / `uint` / `float` / `char`; the result has their common type. **Only primitives**: other types declare their own `min` / `max` overloads, which are then used |
-| `process_spawn(prog, args...)` | run a child: string arguments, `$PATH` searched when `prog` has no `/`, environment and stdin / stdout / stderr inherited (Linux: every open fd). `RESULT<int>`: the pid, or why it couldn't start (`NOT_FOUND`) |
-| `process_wait(pid)` | wait for a child: `RESULT<int>`, its exit code, `128 + n` if signal `n` ended it; an error if not a child |
-| `process_terminate(pid)` | send SIGTERM; `OK(0)` when sent. Windows has no signals: the child ends at once, and `process_wait` reports 143 as on Linux |
-| `process_kill(pid)` | send SIGKILL, which can't be caught; `OK(0)` when sent. Windows: the child ends at once, and `process_wait` reports 137 |
-| `process_exit_code(pid)` | never blocks: `OK(code)` (as `process_wait` gives it, and the child is reaped) once it ended; `OS(11)`, "try again", while it runs; an error if not a child |
-| `process_exec(prog, args...)` | replace this program with `prog` (POSIX exec, `$PATH` searched as for spawn), output flushed first. Only returns on failure, with the error. Windows has no exec: `prog` runs as a child and this process exits with its exit code (as MSVC's `_execv` does) |
-| `process_id()` | this process's pid |
-| `process_parent_id()` | the parent's pid (Windows: 0 if it can't be told) |
-| `process_exit(code)` | flush output and exit (all threads) |
+| `process_exit(code)` | the same as `exit`: flush output and exit (all threads) |
 | `read_line()` | the next line of stdin without its `\n` / `\r\n`, a fresh string; `null` at the end of input |
 | `parse_int(s)` / `parse_float(s)` | `" -42 "`, `"1.5e3"`: `RESULT`, `INVALID` unless the whole string (spaces aside) is a number that fits |
 | `read_file(path)` / `write_file(path, s)` | `RESULT<char *>` (a fresh string) / `RESULT<int>` (bytes written) |
@@ -1581,6 +1573,126 @@ for (let i in 1..31) f = f * i               // f *= i works too
 print(f, f.digits())                         // 265252859812191058636308480000000 33
 print(math.pow(math.big(2), 100) % 1000007)  // temporaries are fine: a + b * c
 ```
+
+`import "process"` (lib/process.cp) runs and controls child processes:
+
+| function | what |
+|---|---|
+| `process.spawn(prog, args...)` | run a child: string arguments, `$PATH` searched when `prog` has no `/`, environment and stdin / stdout / stderr inherited (Linux: every open fd). `RESULT<int>`: the pid, or why it couldn't start (`NOT_FOUND`) |
+| `process.wait(pid)` | wait for a child: `RESULT<int>`, its exit code, `128 + n` if signal `n` ended it; an error if not a child |
+| `process.terminate(pid)` | send SIGTERM; `OK(0)` when sent. Windows has no signals: the child ends at once, and `process.wait` reports 143 as on Linux |
+| `process.kill(pid)` | send SIGKILL, which can't be caught; `OK(0)` when sent. Windows: the child ends at once, and `process.wait` reports 137 |
+| `process.exit_code(pid)` | never blocks: `OK(code)` (as `process.wait` gives it, and the child is reaped) once it ended; `OS(11)`, "try again", while it runs; an error if not a child |
+| `process.exec(prog, args...)` | replace this program with `prog` (POSIX exec, `$PATH` searched as for spawn), output flushed first. Only returns on failure, with the error. Windows has no exec: `prog` runs as a child and this process exits with its exit code (as MSVC's `_execv` does) |
+| `process.spawn_io(in, out, err, prog, args...)` | `spawn`, with the child's stdin / stdout / stderr taken from these fds (`-1`: ours): a pipe end, a file, the same fd twice for `2>&1` |
+| `process.output(prog, args...)` | run it and wait: `RESULT<char *>`, everything it wrote to stdout (a fresh string), whatever its exit code; stderr stays ours |
+| `process.id()` | this process's pid |
+| `process.parent_id()` | the parent's pid (Windows: 0 if it can't be told) |
+
+```c
+import "process"
+
+int pid = process.spawn("ls", "-l", "/tmp")
+int code = process.wait(pid)             // 0
+pid = process.spawn("sleep", "10")
+process.terminate(pid)
+print(process.wait(pid))                 // 143: 128 + SIGTERM
+
+char * head = process.output("git", "rev-parse", "HEAD")   // its stdout
+```
+
+On Linux the process functions use fork / execve / wait4 / kill, on Windows
+CreateProcessW / WaitForSingleObject / TerminateProcess, with the arguments
+quoted so the child's C runtime splits them back exactly. `process.spawn`
+flushes buffered output first, so the child never repeats it and its output
+comes after ours.
+
+`import "pipe"` (lib/pipe.cp) adds anonymous pipes: a one way byte channel,
+`write_fd` in, `read_fd` out. Reads block until there is data and give the
+end of input once every write end is closed, a child's copy included. On
+Linux the ends are close-on-exec, so a child only gets the ones
+`process.spawn_io` hands it.
+
+| function | what |
+|---|---|
+| `pipe.create()` | a `pipe.pipe { read_fd, write_fd }`; failing (out of fds) stops the program. `pipe.try_create()`: a `RESULT<pipe.pipe>` |
+| `p.write(s)` / `p.write(buf, n)` | all of it: `RESULT<int>`, `CLOSED` when no reader is left |
+| `p.read(buf, n)` | up to `n` bytes: `RESULT<int>`, `OK(0)` at the end of input |
+| `p.read_all()` | everything until the end of input: `RESULT<char *>`, a fresh string |
+| `p.read_line()` | the next line without `\n` / `\r\n`: `OPTION<char *>`, `NONE` at the end |
+| `p.close_read()` / `p.close_write()` / `p.close()` | close one end / both; closing twice is fine |
+
+```c
+import "pipe"
+import "process"
+
+let p = pipe.create()                    // within one program
+p.write("one\ntwo\n")
+p.close_write()
+print(p.read_line(), p.read_all())       // one two
+p.close()
+
+let in = pipe.create()                   // feed a child and read what it says
+let out = pipe.create()
+let pid = process.spawn_io(in.read_fd, out.write_fd, -1, "tr", "a-z", "A-Z")
+in.close_read()                          // the child has its own copies now
+out.close_write()                        // else read_all never sees the end
+in.write("shout\n")
+in.close_write()                         // tr sees the end of its input
+print(out.read_all())                    // SHOUT
+process.wait(pid)
+```
+
+Writing to a pipe nobody reads raises SIGPIPE on Linux, which ends the
+program as in C; after `signal.ignore(signal.PIPE)` the write is
+`ERR(CLOSED)` instead (as on Windows).
+
+`import "signal"` (lib/signal.cp) handles signals. Names: `signal.HUP INT
+QUIT KILL USR1 USR2 PIPE ALRM TERM CHLD CONT STOP WINCH` (Linux numbers; any
+other number 1..64 works too).
+
+| function | what |
+|---|---|
+| `signal.register(sig, handler)` | run `handler(sig)` when `sig` comes: a named function (or a lambda that captures nothing) taking an `int`. `RESULT<int>`; `INVALID` for `KILL`, `STOP` and the crash signals `SEGV FPE BUS` (std's crash trace keeps those) |
+| `signal.ignore(sig)` | let it pass unnoticed |
+| `signal.restore(sig)` | back to the default action (most signals end the program, `128 + sig` for `process.wait`) |
+| `signal.catch(sig)` | count it instead, no handler code runs |
+| `signal.caught(sig)` | how many came since the last look (0: none), for `catch`ed signals |
+| `signal.wait(sig)` | block until it comes (`catch`ing it if nothing else was set): `RESULT<int>`, how many came |
+| `signal.raise(sig)` | send it to this program (output flushed first) |
+| `signal.send(pid, sig)` | send it to another process (`kill(2)`); `sig` 0 only checks the process exists |
+| `signal.name(sig)` | `"SIGINT"`, `"SIG40"`: a fresh string |
+
+A handler interrupts the program wherever it is, like C's. Keep it to setting
+a variable, `write`, or `exit`: allocating or `print` may find the heap or
+the output buffer halfway through an update on the same thread. `catch` /
+`caught` / `wait` run no code in the signal at all, so they are the safe
+way to react in the program's own time.
+
+```c
+import "signal"
+
+bool stop
+void on_int(int sig) { stop = true }
+
+signal.register(signal.INT, on_int)      // Ctrl-C: finish the loop, then clean up
+while (!stop) work()
+
+signal.catch(signal.TERM)                // a server: poll between requests
+while (!signal.caught(signal.TERM)) serve_one()
+
+signal.wait(signal.USR1)                 // sleep until someone sends USR1
+signal.ignore(signal.PIPE)               // a closed pipe / socket: ERR(CLOSED), not death
+signal.send(pid, signal.TERM)
+print(signal.name(signal.TERM))          // SIGTERM
+```
+
+Windows has no signals. A console's Ctrl-C arrives as `INT`, Ctrl-Break as
+`QUIT`, closing the window or logging off as `TERM` (Windows ends the program
+once the handler returns); handlers run on a thread of their own there.
+`raise` calls the handler directly (as C's `raise` does on Windows), and
+`send` to another process ends it with exit code `128 + sig`, as an unhandled
+signal would on Linux.
 
 `import "ds"` (lib/ds.cp, not part of std) adds the containers:
 
@@ -1645,18 +1757,6 @@ flush()
 print(max(3, 9.5, 4), min(5u, 2u))       // 9.500000 2
 uint t0 = now()
 
-int pid = process_spawn("ls", "-l", "/tmp")
-int code = process_wait(pid)             // 0
-pid = process_spawn("sleep", "10")
-process_terminate(pid)
-print(process_wait(pid))                 // 143: 128 + SIGTERM
-```
-
-On Linux the process functions use fork / execve / wait4 / kill, on Windows
-CreateProcessW / WaitForSingleObject / TerminateProcess, with the arguments
-quoted so the child's C runtime splits them back exactly. `process_spawn`
-flushes buffered output first, so the child never repeats it and its output
-comes after ours.
 
 ### 8.8 Builtins (handled by the compiler, not std)
 
@@ -1783,7 +1883,8 @@ std returns a `RESULT` from:
 
 - parsing: `parse_int`, `parse_float` (`INVALID` unless the whole string is a number, overflow included);
 - files: `read_file`, `write_file` (`OK(bytes written)`), the fopen-style `open(path, mode)`;
-- processes: `process_spawn`, `process_wait`, `process_terminate`, `process_kill`, `process_exit_code`, `process_exec`;
+- processes (`import "process"`): `process.spawn`, `process.spawn_io`, `process.output`, `process.wait`, `process.terminate`, `process.kill`, `process.exit_code`, `process.exec`;
+- pipes and signals: `pipe.try_create`, a pipe's `read` / `write` / `read_all` (`OPTION` from `read_line`), and every `signal.*` but `caught` and `name`;
 - net: `tcp_listen`, `tcp_accept`, `tcp_connect`, `sock_port`, `send_str`, and `recv_str` / `recv_all` (`CLOSED` when the peer has closed).
 
 The raw calls stay as in C, returning a negative errno: `syscall`,

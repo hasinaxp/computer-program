@@ -262,19 +262,28 @@ let text = read_file("notes.txt")      // "one\ntwo\n"
 |---|---|
 | `argc()` / `arg(i)` | command line arguments (`arg(0)` is the program) |
 | `exit(code)` / `process_exit(code)` | end the process (output flushed, every thread ends) |
-| `process_id()` | |
-| `process_parent_id()` | the parent's pid |
-| `process_spawn(path, args...)` | run a child (searched in `$PATH` without a `/`); `RESULT<int>`: its pid (`NOT_FOUND`: no such program) |
-| `process_wait(pid)` | `RESULT<int>`: its exit code, `128 + n` when signal n ended it |
-| `process_terminate(pid)` | SIGTERM (windows: ends it; wait reports 143); `RESULT<int>` |
-| `process_kill(pid)` | SIGKILL, which it can't refuse (wait reports 137, windows too); `RESULT<int>` |
-| `process_exit_code(pid)` | without blocking: `OK(exit code)` once it ended (reaped then), `OS(11)` "try again" while it runs |
-| `process_exec(path, args...)` | replace this program (POSIX exec); only returns on failure. windows: runs it and exits with its code |
+
+child processes: `import "process"` (lib/process.cp)
+
+| function | what |
+|---|---|
+| `process.id()` | |
+| `process.parent_id()` | the parent's pid |
+| `process.spawn(path, args...)` | run a child (searched in `$PATH` without a `/`); `RESULT<int>`: its pid (`NOT_FOUND`: no such program) |
+| `process.wait(pid)` | `RESULT<int>`: its exit code, `128 + n` when signal n ended it |
+| `process.terminate(pid)` | SIGTERM (windows: ends it; wait reports 143); `RESULT<int>` |
+| `process.kill(pid)` | SIGKILL, which it can't refuse (wait reports 137, windows too); `RESULT<int>` |
+| `process.exit_code(pid)` | without blocking: `OK(exit code)` once it ended (reaped then), `OS(11)` "try again" while it runs |
+| `process.spawn_io(in, out, err, path, args...)` | spawn with the child's stdin / stdout / stderr from these fds (`-1`: ours) |
+| `process.output(path, args...)` | run and wait; `RESULT<char *>`: its stdout |
+| `process.exec(path, args...)` | replace this program (POSIX exec); only returns on failure. windows: runs it and exits with its code |
 
 ```c
+import "process"
+
 for (let i in 1..argc()) print(arg(i))
-let pid = process_spawn("ls", "-l", "/tmp")
-print("exit code", process_wait(pid))
+let pid = process.spawn("ls", "-l", "/tmp")
+print("exit code", process.wait(pid))
 ```
 
 ---
@@ -635,6 +644,49 @@ let s = net.tcp_accept(fd)
 net.send_str(c, "ping")
 print(net.recv_str(s))                 // ping
 close(c); close(s); close(fd)
+```
+
+## import "pipe"
+
+| function | what |
+|---|---|
+| `pipe.create()` | `pipe.pipe { read_fd, write_fd }` (`try_create()`: a `RESULT`) |
+| `p.write(s)` / `p.write(buf, n)` | all of it; `CLOSED` when no reader is left |
+| `p.read(buf, n)` | `RESULT<int>`, 0 at the end of input |
+| `p.read_all()` / `p.read_line()` | a fresh string / `OPTION<char *>`, `NONE` at the end |
+| `p.close_read()` / `p.close_write()` / `p.close()` | |
+
+```c
+import "pipe"
+import "process"
+
+let out = pipe.create()
+let pid = process.spawn_io(-1, out.write_fd, -1, "ls", "-l")
+out.close_write()                        // our copy: else read_all never ends
+print(out.read_all())
+process.wait(pid)
+print(process.output("ls", "-l"))        // the same in one call
+```
+
+## import "signal"
+
+`signal.HUP INT QUIT KILL USR1 USR2 PIPE ALRM TERM CHLD CONT STOP WINCH`
+
+| function | what |
+|---|---|
+| `signal.register(sig, handler)` | run `handler(int sig)` when it comes (keep it small: set a flag, `exit`) |
+| `signal.ignore(sig)` / `signal.restore(sig)` | ignore it / the default action again |
+| `signal.catch(sig)` / `signal.caught(sig)` | count it / how many since the last look |
+| `signal.wait(sig)` | block until it comes |
+| `signal.raise(sig)` / `signal.send(pid, sig)` | to this program / to another |
+| `signal.name(sig)` | `"SIGINT"` |
+
+```c
+import "signal"
+
+signal.catch(signal.INT)
+while (!signal.caught(signal.INT)) work()    // Ctrl-C ends the loop
+signal.ignore(signal.PIPE)                   // a closed pipe: ERR(CLOSED)
 ```
 
 ## import "time"

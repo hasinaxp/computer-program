@@ -1,0 +1,13 @@
+one two three none
+from echo
+
+SHOUT
+ 0
+error: not found
+error: closed
+20
+0
+2 0
+1
+SIGINT SIG40 error: invalid
+0 137

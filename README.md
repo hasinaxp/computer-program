@@ -574,8 +574,7 @@ syscalls: `print(a, b, ...) print<fd>(...) putstr eprint` · `len concat substr
 str_eq starts_with index_of parse_int to_str hex` · `max min` (built in, any count,
 numbers only) `clamp swap abs` · `allocate alloc realloc free alloc_pages
 memcpy memmove memset memcmp mem_eq` · `open(path, "w") read write write<fd> flush close read_file
-write_file` · `now sleep_ms time_ms` · `process_spawn process_wait
-process_terminate process_id process_exit` · `argc arg exit
+write_file` · `now sleep_ms time_ms` · `argc arg exit process_exit
 assert` · `syscall(n, ...)` for anything else · `load_dynamic_lib load_dynamic_func`
 · `read_line` · `parse_float trim to_upper to_lower
 replace ends_with contains index_of(s, sub)` · `RESULT OPTION ERROR or_else unwrap
@@ -663,8 +662,8 @@ int sum(...n) { int s = 0; for (let i in 0..n.len) s += n.values[i]; return s }
 
 log("start", 42, "ok", 2.5)
 print("total", sum(1, 2, 3), "max", max(4, 9.5, 1))   // total 6 max 9.500000
-int pid = process_spawn("ls", "-l")      // a RESULT used as a plain int
-print("ls exited with", process_wait(pid))
+int pid = process.spawn("ls", "-l")      // import "process"; a RESULT used as a plain int
+print("ls exited with", process.wait(pid))
 ```
 
 `alloc` returns zeroed memory, `realloc` grows or shrinks a block keeping its
@@ -697,6 +696,24 @@ print(f"took {t.elapsed_ms():.2} ms")    // monotonic nanosecond timers
 
 UTC only (no timezone database). Works on both targets - the windows syscall
 shim translates the realtime clock to GetSystemTimeAsFileTime.
+
+### Pipes and signals (lib/pipe.cp, lib/signal.cp)
+
+```c
+import "pipe"
+import "process"
+import "signal"
+
+let out = pipe.create()
+let pid = process.spawn_io(-1, out.write_fd, -1, "ls", "-l")   // the child's stdout
+out.close_write()
+print(out.read_all())
+print(process.output("git", "rev-parse", "HEAD"))            // or in one call
+
+signal.catch(signal.INT)                                     // Ctrl-C: stop cleanly
+while (!signal.caught(signal.INT)) work()
+signal.register(signal.USR1, on_usr1)                         // or a handler
+```
 
 ### Networking (lib/net.cp)
 

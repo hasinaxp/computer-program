@@ -11,4 +11,4 @@ failed: invalid
 not found no space left on device os error 999 connection refused true no error
 2 none -1
 3
-panic: unhandled error: invalid (at tests/programs/errors.cp:60)
+panic: unhandled error: invalid (at tests/programs/errors.cp:61)
