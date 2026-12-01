@@ -781,6 +781,7 @@ static bool is_cast_start(parser_t & p)
     token_t & t1 = peek(p, 1);
     if (tok_is_kw(t1, "fn") || tok_is_kw(t1, "extern")) return true; // (fn(int) -> int)ptr, (extern fn() -> int)p
     bool named = (t1.kind == TOK_KEYWORD && is_type_keyword(t1.text));
+    for (const simd_info_t & v : g_simd) named = named || (t1.kind == TOK_IDENT && str_eq(t1.text, v.name)); // (f32x4)i
     if (!named && t1.kind != TOK_IDENT) return false;
     int i = p.at + 2;
     if (!named && tok_is_punct(p.tokens[i], "<")) // (node_t<T> *): template arguments

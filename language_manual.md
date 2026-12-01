@@ -507,6 +507,119 @@ level_t l = high                  // just an int
 int n = l + 1                     // 2
 ```
 
+### Vectors (SIMD)
+
+Ten built in **vector types** hold the lanes of one 16 byte SSE register, as
+values. They need no import:
+
+| type | lanes | | type | lanes |
+|---|---|---|---|---|
+| `f32x4` | 4 × `float32` | | `f64x2` | 2 × `float` |
+| `i8x16` / `u8x16` | 16 × `int8` / `byte` | | `i16x8` / `u16x8` | 8 × `int16` / `uint16` |
+| `i32x4` / `u32x4` | 4 × `int32` / `uint32` | | `i64x2` / `u64x2` | 2 × `int` / `uint` |
+
+Every operator works **lane by lane** and compiles to SSE instructions
+(`addps`, `pmulld`, `pcmpgtb`, ...). A number on either side is **splat** to
+every lane; a constant splat is 16 bytes of data, with no code at run time.
+
+```c
+f32x4 a = {1, 2, 3, 4}           // an initializer list fills lanes in order (the rest stay 0)
+f32x4 one = 1.0                  // a number: every lane
+let b = a * 2.0 + a              // [3, 6, 9, 12]
+b -= one                         // compound assignment: [2, 5, 8, 11]
+let c = f32x4{4, 3, 2, 1}        // a literal, like a struct's
+print(b, b.x, b[3], sizeof(f32x4))   // [2.000000, 5.000000, 8.000000, 11.000000] 2.000000 11.000000 16
+b[0] = 7                         // v[i] is lane i, an lvalue; checked like an array index
+b.w = 0                          // up to 4 lanes are also fields x y z w
+
+i32x4 i = {1, -2, 3, -4}
+print(i * i, i << 2, i >> 1, i & 3, ~i, -i)   // shifts: every lane by one integer count
+print(i / 2, i % 3)              // integer division: lane by lane (no SSE instruction)
+```
+
+**Comparisons** give a **mask**: the signed integer vector of the same lane
+width (`f32x4` → `i32x4`, `f64x2` → `i64x2`), each lane all ones (`-1`) where
+true. A mask is not a truth value: test it with `any` / `all`, or use it with
+`select` and the bit operators.
+
+```c
+f32x4 a = {1, 2, 3, 4}
+let m = a > 2.0                  // i32x4 [0, 0, -1, -1]
+print(any(m), all(m), bitmask(m))   // true false 12  (bitmask: lane i's top bit in bit i)
+print(select(m, a, 0.0))         // [0, 0, 3, 4]: a where m is set, else 0
+let big = m & (a < 4.0)          // combine masks with & | ^ ~
+if (a > 2.0) ...                 // error: i32x4 is lane by lane, not one truth value
+```
+
+**Builtins** (the compiler's; also as methods: `v.sum()`, `a.min(b)`):
+
+| call | result |
+|---|---|
+| `min(a, b)` / `max(a, b)` | lane by lane (`b` may be a number) |
+| `min(v)` / `max(v)` / `sum(v)` | over the lanes: a scalar (`int`, `uint`, `float32` or `float`) |
+| `dot(a, b)` | `sum(a * b)` |
+| `abs(v)` / `sqrt(v)` | lane by lane (`sqrt`: float lanes) |
+| `any(m)` / `all(m)` / `bitmask(m)` | some lane / every lane set / the lanes' top bits as an int |
+| `select(m, a, b)` | `a`'s lanes where mask `m` is set, `b`'s elsewhere (bit by bit) |
+| `shuffle(v, 3, 2, 1, 0)` | lane `i` is `v`'s lane `args[i]`: one constant per lane (`pshufd` for 32 / 64 bit lanes) |
+| `swizzle(v, idx)` | bytes (`u8x16` / `i8x16`): lane `i` is `v[idx[i] & 15]`, 0 where `idx[i] >= 128` (`pshufb`: a 16 entry table lookup) |
+| `to_str(v)` / `print(v)` | `[1, 2, 3, 4]` |
+
+```c
+f32x4 v = {3, 1, 4, 1}
+print(sum(v), min(v), max(v), dot(v, v))     // 9 1 4 27
+print(shuffle(v, 3, 2, 1, 0), v.sqrt())     // [1, 4, 1, 3] [1.732051, 1, 2, 1]
+u8x16 hex = {'0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'}
+u8x16 nib = {1, 15, 0, 10}
+print(swizzle(hex, nib))          // [49, 102, 48, 97, 48, ...]: "1f0a0..."
+```
+
+**Conversions**: `(T)v` between vectors with the same number of lanes
+converts each lane, as `(T)x` does a scalar (`f32x4` ↔ `i32x4` in one
+`cvttps2dq` / `cvtdq2ps`; `i32x4` ↔ `u32x4` keep the bits; others lane by
+lane). `(T)x` of a number splats it. To see the same 16 bytes as another
+type, go through a pointer.
+
+```c
+f32x4 n = {-1.5, 2.7, -0.2, 9.9}
+print((i32x4)n)                  // [-1, 2, 0, 9]: toward zero
+let bits = *(u32x4 *)&n          // the same bytes, as u32x4
+let h = (i16x8)7                 // every lane 7
+let w = (f64x2)i64x2{3, -4}      // [3, -4]
+(i64x2)i32x4{1, 2, 3, 4}         // error: the lane counts differ
+```
+
+**Memory**: a vector is 16 bytes, aligned to 16 inside a struct. Load
+and store any 16 bytes through a pointer cast. Unaligned addresses are fine
+(`movups`).
+
+```c
+float32 * x = (float32 *)alloc(n * 4)      // y = 0.5 * x + y, four lanes at a time
+for (int i = 0; i + 4 <= n; i += 4)
+{
+    let p = (f32x4 *)&y[i]
+    *p = *(f32x4 *)&x[i] * 0.5 + *p
+}
+
+struct particle { f32x4 pos; f32x4 vel }    // fields, by value params, returns, arrays,
+void step(particle & p, float32 dt) { p.pos += p.vel * dt }   // ds.vector<f32x4>: all as any struct
+f32x4 lerp(f32x4 a, f32x4 b, float32 t) => a + (b - a) * t
+```
+
+- Floats take `+ - * /`, compares, `min max abs sqrt`; no bit operators
+  (compare into a mask, then `select`). Integers take everything but `sqrt`;
+  `+ - *` wrap around like the lane type.
+- What SSE has no instruction for is compiled lane by lane, with the same
+  result: `*` on 8 and 64 bit lanes, `/` and `%`, `<` on unsigned lanes,
+  shifts of 8 bit lanes, `>>` of `i64x2`, `min` / `max` / `abs` of 64 bit
+  lanes, `shuffle` of 8 / 16 bit lanes.
+- A shift by the lane width or more gives 0 (`>>` of a signed lane: its
+  sign), as the SSE instructions do.
+- The instructions are SSE2 plus SSE4.1 / 4.2 and SSSE3 (`pmulld`, `pminsd`,
+  `pcmpgtq`, `pabsd`, `pshufb`): every x86-64 CPU since about 2009. No AVX.
+- A vector crosses into C as a struct of its lanes (`struct { float x, y, z, w; }`),
+  not as `__m128`.
+
 ### Tagged unions
 
 An `enum` whose members carry values is a **tagged union**: an 8 byte tag
@@ -2795,6 +2908,7 @@ Notation: `[a, b]` means `b` is on top of the stack.
 | `FSQRT` | | f → sqrt(f) | `sqrtsd`: correctly rounded; NaN below zero |
 | `MEMCOPY` | | [dst, src, n] → dst | copy `n` bytes front to back (`rep movsb`); partial overlap as in 6.7 |
 | `MEMFILL` | | [dst, byte, n] → dst | set `n` bytes to the low byte of `byte` (`rep stosb`) |
+| `SIMD` | a = `SV_*` op, b = `SL_*` lane kind \| extra << 8 | [dst, x, y] → dst | 16 byte vectors at those addresses: dst = x op y (`movups` in, one or a few SSE instructions, `movups` out). `y` is ignored by the unary ops and is the 8 byte count for shifts; `SELECT` reads its mask from `dst`; `MASK` writes an 8 byte int. Reads `x` and `y` before writing `dst`. src/simd.hpp, src/simd_x64.hpp |
 
 `int clamp0(int x) => x < 0 ? 0 : x`, as `--emit-ir -O0` prints it:
 

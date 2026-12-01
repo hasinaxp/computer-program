@@ -267,6 +267,8 @@ static bool lend_temporary(genfn_t & g, type_t * pt, ast_node_t * arg, list_t<le
     return true;
 }
 
+static type_t * gen_simd_call(genfn_t & g, const char * name, list_t<ast_node_t*> & args, bool ufcs_obj, src_pos_t pos);
+
 static type_t * gen_call_named(genfn_t & g, const char * name,
                                list_t<ast_node_t*> & args, bool ufcs_obj, src_pos_t pos, addr_t * into = 0)
 {
@@ -413,6 +415,8 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
             : synth_call("__sb_add", pos, args[0], synth_call("to_str", pos, v));
         return gen_expr(g, call);
     }
+
+    if (type_t * r = gen_simd_call(g, name, args, ufcs_obj, pos)) return r; // min(a, b), sum(v), ... on vectors
 
     // min(a, b, ...) / max(a, b, ...) on numbers: built in, any count, mixed
     // int / uint / float / char (the result has their common type). structs
@@ -732,6 +736,8 @@ static type_t * common_type(type_t * a, type_t * b)
     return type_prim(TYPE_INT);
 }
 
+#include "simd.hpp"
+
 // ---- operator overloading ---------------------------------------------------
 //
 // overloads are ordinary free functions named operator<op>. a struct operand
@@ -861,6 +867,7 @@ static type_t * gen_binop(genfn_t & g, ast_node_t * node)
 
     type_t * lt = infer_type(g, lhs);
     type_t * rt = infer_type(g, rhs);
+    if (vec_type(lt) || vec_type(rt)) return gen_simd_bin(g, simd_op_of(op), lhs, rhs, node->pos, op);
 
     // struct operands -> operator overload:  a + b  ->  operator+(a, b)
     // bytes<N> == bytes<N>: bytewise (unless an overload says otherwise)
@@ -1105,6 +1112,7 @@ static type_t * gen_assign(genfn_t & g, ast_node_t * node)
         }
         expect(g, rhs, lt);
         type_t * rt = gen_expr(g, rhs);
+        if (vec_type(lt) && !vec_type(rt)) { emit_splat(g, rt, vec_type(lt), rhs->pos); rt = lt; } // v = 0.0: every lane
         convert_or_error(g, rt, lt, node->pos);
         gen_addr(g, lhs);
         emit_store(g, lt);
@@ -1359,6 +1367,18 @@ static type_t * gen_addr(genfn_t & g, ast_node_t * node)
             }
             type_t * bt = infer_type(g, base);
             type_t * elem;
+            if (vec_type(bt)) // v[i]: lane i
+            {
+                type_t * vt = vec_type(bt), * lt = simd_lane_type(vt);
+                gen_addr(g, base);
+                type_t * it = gen_expr(g, node->children[1]);
+                if (!is_int_family(it)) error_at(node->children[1]->pos, "index must be an integer");
+                check_const_index(node->children[1], vt->strct->simd_n);
+                emit_bounds_check(g, vt->strct->simd_n, node->pos);
+                if (type_size(lt) > 1) { emit(g, IR_PUSH_INT, type_size(lt)); emit(g, IR_MUL); }
+                emit(g, IR_ADD);
+                return bt->is_const ? type_const(lt) : lt;
+            }
             if (is_bytes(bt)) // b[i]: the i-th byte
             {
                 gen_addr(g, base);
@@ -1955,7 +1975,7 @@ static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
             }
             if (ast_node_t * e = pack_index(g, node)) return gen_expr(g, e);
             if (node->kind == AST_INDEX && infer_type(g, node->children[0])->kind == TYPE_STRUCT
-                && !is_bytes(infer_type(g, node->children[0])))
+                && !is_bytes(infer_type(g, node->children[0])) && !is_simd(unconst(infer_type(g, node->children[0]))))
             {
                 type_t * r = gen_operator_call(g, "[]", node->children[0], node->children[1], node->pos);
                 if (r->kind != TYPE_PTR) return r; // operator[] returning a value
@@ -2009,6 +2029,8 @@ static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
                 emit(g, IR_LNOT);
                 return type_prim(TYPE_BOOL);
             }
+            if ((str_eq(op, "-") || str_eq(op, "~")) && vec_type(infer_type(g, node->children[0])))
+                return gen_simd_unary(g, op[0] == '-' ? SV_NEG : SV_NOT, node->children[0], node->pos, op);
             if (infer_type(g, node->children[0])->kind == TYPE_STRUCT) // -v -> operator-(v)
                 return gen_operator_call(g, op, node->children[0], 0, node->pos);
 
@@ -2074,6 +2096,7 @@ static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
                 emit(g, IR_LOCAL_ADDR, tmp);
                 return load_value(g, to);
             }
+            if (is_simd(unconst(to))) return gen_simd_cast(g, unconst(to), node->children[1], node->pos);
             if (to->kind == TYPE_FUNC && to->c_abi) expect(g, node->children[1], to); // (extern fn(...))callback
             type_t * from = gen_expr(g, node->children[1]);
             if (type_equal(from, to)) return to;

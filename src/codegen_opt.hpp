@@ -1242,11 +1242,13 @@ static void gen_copy_small(opt_t & o, int n)
     vval_t src = vpop(o, owned(dst));
     mem_t md = mem_of(o, dst, owned(src));
     mem_t ms = mem_of(o, src, owned(dst));
+    int x = n >= 16 ? alloc_xreg(o, 0) : -1;
     for (int k = 0, w; k < n; k += w)
     {
-        w = n - k >= 8 ? 8 : 1;
+        w = n - k >= 16 ? 16 : n - k >= 8 ? 8 : 1;
         mem_t s = ms, d = md;
         s.disp += k; d.disp += k;
+        if (w == 16) { sx_load(cg, x, s); sx_store(cg, x, d); continue; } // movups
         o_load(cg, w, R11, s);
         o_store(cg, w, R11, d);
     }
@@ -1582,14 +1584,14 @@ static void gen_ins_opt(opt_t & o, int i)
             if (addr.kind == V_PLOCAL && addr.base >= 16) // float local in xmm
             {
                 int x = addr.base - 16;
-                unshare_x(o, x);
+                unshare_x(o, x, val.kind == V_XREG ? reg_bit(val.base) : 0); // (not into the value being stored)
                 o_xset(o, x, val);
                 vpush(o, next == IR_POP ? v_imm(0) : v_xreg(x));
                 break;
             }
             if (addr.kind == V_PLOCAL)
             {
-                unshare(o, addr.base);
+                unshare(o, addr.base, owned(val)); // views of the old value move out, not into val's register
                 move_to(o, val, addr.base);
                 vpush(o, next == IR_POP ? v_imm(0) : v_reg(addr.base));
                 break;
@@ -1764,6 +1766,20 @@ static void gen_ins_opt(opt_t & o, int i)
         }
 
         case IR_MEMCOPY: case IR_MEMFILL: gen_fallback(o, ins, 3, 1); break;
+
+        case IR_SIMD: // three addresses as memory operands, two temporary xmm registers
+        {
+            vval_t y = vpop(o);
+            vval_t x = vpop(o, owned(y));
+            vval_t d = vpop(o, owned(x) | owned(y));
+            mem_t md = mem_of(o, d, owned(x) | owned(y));
+            mem_t mx = mem_of(o, x, owned(d) | owned(y));
+            mem_t my = mem_of(o, y, owned(d) | owned(x));
+            int x0 = alloc_xreg(o, 0), x1 = alloc_xreg(o, reg_bit(x0));
+            gen_simd(cg, (int)ins.a, ins.b, md, mx, my, x0, x1);
+            vpush(o, d);
+            break;
+        }
 
         case IR_LABEL:
         {

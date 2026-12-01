@@ -1,6 +1,26 @@
+SIMD: built in vector types on SSE
 
-
-ds.map is now ds.hashmap
-
-- lib/ds.cp: the hash map type (and its iterator) is named for what it is:
-  ds.hashmap<K, V>, ds.hashmap_iter. lib/net.cp, tests and docs follow.
+- f32x4 f64x2 i8x16 u8x16 i16x8 u16x8 i32x4 u32x4 i64x2 u64x2: 16 byte values
+  riding on the struct machinery (copies, params, returns, fields, arrays,
+  ds.vector), lanes as v[i] and (up to 4 lanes) .x .y .z .w.
+- operators lane by lane: + - * / % & | ^ ~ << >> and compares (a mask: the
+  signed integer vector of the same lane width, -1 where true); a number on
+  either side is splat to every lane (a constant splat is 16 bytes of data).
+  v = 1.0, f32x4 v = 1.0, (f32x4)x splat; (i32x4)f converts lane by lane.
+- builtins (also as methods): min max (lane by lane, or over the lanes) sum
+  dot abs sqrt any all bitmask select shuffle swizzle; print / to_str give
+  "[1, 2, 3, 4]" (std's __simd_str).
+- new IR op IR_SIMD [dst, x, y] -> dst (src/simd.hpp front end,
+  src/simd_x64.hpp encoder for both backends: movups in, sse op, movups out;
+  sse2 + sse4.1/4.2 + ssse3). what sse lacks (64 / 8 bit multiply, integer
+  division, unsigned compares, 8 bit shifts, ...) is generated lane by lane.
+- the x86 encoder takes three byte opcodes (0F 38 xx); 16 byte struct copies
+  move through an xmm register.
+- fix (optimizing backend): storing into a register promoted local could
+  clobber the value being stored while moving the old value's views out
+  (print(max(v), min(v)) printed a wrong min).
+- `if (mask)` explains itself: test a vector with any(m) / all(m).
+- tests: tests/programs/simd.cp, tests/errors/simd_truth.cp.
+- docs: manual "Vectors (SIMD)" + the IR_SIMD row, cheatsheet table, README
+  section and benchmark note (an f32x4 saxpy is 14x the scalar loop);
+  vscode-cp knows the type names.

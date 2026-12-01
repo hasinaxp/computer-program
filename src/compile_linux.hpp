@@ -159,6 +159,7 @@ static void gen_call_c(codegen_t & cg, ir_ins_t & ins);
 static void gen_c_entries(codegen_t & cg);
 static void o_load(codegen_t & cg, int size, int dst, mem_t m, bool sign = false);
 static void o_store(codegen_t & cg, int size, int src, mem_t m);
+static void gen_simd(codegen_t & cg, int op, int64_t b, mem_t d, mem_t mx, mem_t my, int x0, int x1);
 static void o_sext(codegen_t & cg, int bits, int r);
 static void o_load_f32(codegen_t & cg, int x, mem_t m);
 static void o_store_f32(codegen_t & cg, int tmp, int x, mem_t m);
@@ -662,6 +663,14 @@ static void gen_ins(codegen_t & cg, ir_func_t * fn, ir_ins_t & ins,
             B(PFX_F2, OP_ESC, OP2_SQRTSD, MODRM_RR(XMM0, XMM0)); // sqrtsd xmm0, xmm0
             x_movq_rax_xmm0(cg);
             x_push_rax(cg);
+            break;
+
+        case IR_SIMD:                      // [dst, x, y] -> dst
+            x_pop_rcx(cg);
+            x_pop_rax(cg);
+            x_pop_rdx(cg);
+            gen_simd(cg, (int)ins.a, ins.b, M(RDX, 0), M(RAX, 0), M(RCX, 0), XMM0, XMM1);
+            x_push(cg, RDX);
             break;
 
         case IR_MEMCOPY:                   // [dst, src, n] -> dst
@@ -1334,6 +1343,7 @@ static void e_rex(codegen_t & cg, bool w, int reg, int idx, int base, int byte_r
 
 static void e_opcode(codegen_t & cg, int op)
 {
+    if (op > 0xFFFF) b1(cg, (uint8_t)(op >> 16)); // 0F 38 xx / 0F 3A xx
     if (op > 0xFF) b1(cg, (uint8_t)(op >> 8));
     b1(cg, (uint8_t)op);
 }
@@ -1533,6 +1543,7 @@ static int const_pool(codegen_t & cg, int64_t bits)
     return off;
 }
 
+#include "simd_x64.hpp"
 #include "c_call.hpp"
 #include "ir_util.hpp"
 #include "codegen_opt.hpp"

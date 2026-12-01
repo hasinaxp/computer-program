@@ -1004,6 +1004,27 @@ char * to_str(char c)  { __sb_t b = {0}; __sb_add(b, c); return __sb_finish(b) }
 char * to_str(byte v)  { __sb_t b = {0}; __sb_add(b, v); return __sb_finish(b) }
 char * to_str(float f) { __sb_t b = {0}; __sb_add(b, f); return __sb_finish(b) }
 
+// a vector's lanes, "[1, 2, 3, 4]" (to_str / print of an f32x4, u8x16, ... comes
+// here). kind: 0 f32, 1 f64, then i8 u8 i16 u16 i32 u32 i64 u64
+char * __simd_str(byte * p, int n, int kind)
+{
+    __sb_t b = {0}
+    __sb_char(b, '[')
+    let w = 16 / n
+    for (int i = 0; i < n; i++)
+    {
+        if (i > 0) __sb_put(b, ", ", 2)
+        let q = p + i * w
+        if (kind == 0) __sb_add(b, (float)*(float32 *)q)
+        else if (kind == 1) __sb_add(b, *(float *)q)
+        else if (kind == 9) __sb_add(b, *(uint *)q)
+        else if (kind % 2 == 0) __sb_add(b, w == 1 ? (int)*(int8 *)q : w == 2 ? (int)*(int16 *)q : w == 4 ? (int)*(int32 *)q : *(int *)q)
+        else __sb_add(b, w == 1 ? (int)*q : w == 2 ? (int)*(uint16 *)q : (int)*(uint32 *)q)
+    }
+    __sb_char(b, ']')
+    return __sb_finish(b)
+}
+
 char * __ftoa(float f, int prec) { __sb_t b = {0}; __sb_float(b, f, prec); return __sb_finish(b) }
 
 char * hex(uint v)

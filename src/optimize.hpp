@@ -1079,7 +1079,7 @@ static int writes_at(reuse_t & r, int k)
             return id >= 0 && !r.escapes[id] ? id : -2;
         }
         case IR_CALL: case IR_CALL_PTR: case IR_SYSCALL: case IR_CLONE: case IR_XCHG: case IR_ATOMIC:
-        case IR_CALL_C: case IR_MEMCOPY: case IR_MEMFILL: return -2;
+        case IR_CALL_C: case IR_MEMCOPY: case IR_MEMFILL: case IR_SIMD: return -2;
         default: return -1;
     }
 }

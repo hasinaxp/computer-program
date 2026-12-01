@@ -67,6 +67,8 @@ fib(30) = 832040
 - **Modern types:** tagged unions with exhaustive `match`, templates, tuples,
   lambdas, operator overloading, destructors (`_on_destroy`), and Python-style
   special functions (`__str__`, `__len__`, `__iter__`, ...).
+- **SIMD as values:** `f32x4`, `i32x4`, `u8x16` and the rest are built in types;
+  `a * 2.0 + b`, compares into masks, `select`, `shuffle`, `sum` compile to SSE.
 - **Modules and packages** the Python way: `import "geo"`, `geo.shapes.area`,
   `_package.cp`, relative imports, `_private` names.
 - **C when you want it:** declare C functions in an `extern` block and call any
@@ -156,6 +158,8 @@ Beyond the kernels above:
 
 - **Output** is buffered like C's stdio when stdout is a file or a pipe:
   a million `print`s take 0.03s (the same as `printf`), not 0.24s.
+- **SIMD**: `y = k * x + y` over a million `float32`s, written with `f32x4`,
+  runs 14x faster than the scalar loop (0.39 ms against 5.6 ms a pass).
 - **`math.sqrt`** is one `sqrtsd` instruction: exact over the whole double range
   and about as fast as C's.
 - **The compiler** runs in time linear in the program: deeply nested
@@ -634,6 +638,30 @@ v.sort()                                 // or v.sort((float a, float b) => a > 
 print(v[0], v.count, v.binary_search(2.5))
 ```
 
+### SIMD vectors
+
+`f32x4 f64x2 i8x16 u8x16 i16x8 u16x8 i32x4 u32x4 i64x2 u64x2` are built in:
+16 bytes of lanes, operated on with SSE. Operators work lane by lane, a
+number is splat to every lane, and compares give masks:
+
+```c
+f32x4 a = {1, 2, 3, 4}
+let b = a * 2.0 + a                      // [3, 6, 9, 12]: mulps, addps
+print(sum(b), b.x, b[3], min(a, 2.5))    // 30 3 12 [1, 2, 2.5, 2.5]
+let m = a > 2.0                          // i32x4 [0, 0, -1, -1]
+print(any(m), bitmask(m), select(m, a, 0.0))   // true 12 [0, 0, 3, 4]
+
+for (int i = 0; i + 4 <= n; i += 4)      // y = k * x + y, four floats a step
+{
+    let p = (f32x4 *)&y[i]
+    *p = *(f32x4 *)&x[i] * k + *p
+}
+```
+
+`shuffle(v, 3, 2, 1, 0)`, `swizzle(bytes, idx)` (`pshufb`), `dot`, `abs`,
+`sqrt`, `(i32x4)f` conversions; what SSE lacks (64 bit multiply, integer
+division, ...) is compiled lane by lane. The manual's "Vectors (SIMD)" has it all.
+
 ### Regular expressions (lib/regex.cp)
 
 Python's `re` syntax, without the exponential blowup: matching takes at most
@@ -842,6 +870,7 @@ src/
     sema.hpp             types, hoisting, overloads, templates, escape analysis,
                          type inference: what expr.hpp and ir.hpp share
     expr.hpp             expressions -> ir: calls, ufcs, operators, lambdas, f-strings
+    simd.hpp             the vector types (f32x4 ...): operators, builtins, lane by lane fallbacks
     ir.hpp               statements, functions and the program -> a tiny stack-machine ir
     inline.hpp           optimizer: inlining of small functions (ir -> ir)
     optimize.hpp         optimizer: constant folding + propagation, compile-time evaluation,
@@ -849,6 +878,7 @@ src/
                          reuse (cse + loop invariants), dead stores (ir -> ir)
     ir_util.hpp          ir facts + constant evaluation shared by the optimizer and codegen
     x64.hpp              named x86-64 encoding bytes (registers, opcodes, ModRM)
+    simd_x64.hpp         IR_SIMD as sse instructions (both backends)
     codegen_opt.hpp      optimizing code generator: registers, folding, scalar replacement,
                          magic-number division, jump tables
     c_interop.hpp        extern C functions: C types, finding + checking libraries, bridges, callbacks
@@ -871,7 +901,7 @@ tests/programs/          programs pinning down semantics the optimizer must keep
 bench/                   benchmarks with equivalent C, and bench/run.sh
 language_manual.md       the precise semantics, abi and ir contract
 lib/math.cp              floats, random numbers, bigint (import "math")
-lib/ds.cp                vector, map, set, deque, data_view, algorithms (import "ds")
+lib/ds.cp                vector, hashmap, set, deque, data_view, algorithms (import "ds")
 cheatsheet.md            every library function, one table per area, with examples
 ```
 
@@ -935,7 +965,8 @@ ABI) under `if (__windows())`: argv, open, processes, threads.
 - `ds.vector` / `ds.hashmap` / `ds.set` / `ds.deque` copy elements as plain bytes: elements with
   `_on_destroy` are not destroyed with the container.
 - Directly called functions take up to 6 arguments in registers; calls through
-  function values (and `-O0` builds) push them. There is no auto-vectorization.
+  function values (and `-O0` builds) push them. There is no auto-vectorization:
+  SIMD is explicit, with the vector types (`f32x4` ...), SSE only (no AVX).
 - Everything in std and lib/ (threads, processes, sockets, crash traces,
   dynamic libraries, argv, files, print, time) works on both targets.
 - C interop is declared by hand for now (C header import comes later). Not

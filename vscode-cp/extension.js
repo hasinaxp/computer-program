@@ -16,7 +16,8 @@ const KEYWORDS = ['if', 'else', 'while', 'for', 'in', 'return', 'break', 'contin
     'switch', 'case', 'default', 'sizeof', 'match', 'true', 'false', 'null', 'template', 'operator',
     'fn', 'import', 'from', 'as', 'define', 'defer', 'enum', 'const', 'typedef', 'extern'];
 const TYPES = ['int', 'uint', 'float', 'char', 'bool', 'void', 'byte', 'bytes',
-               'int8', 'int16', 'int32', 'uint16', 'uint32', 'float32'];
+               'int8', 'int16', 'int32', 'uint16', 'uint32', 'float32',
+               'f32x4', 'f64x2', 'i8x16', 'u8x16', 'i16x8', 'u16x8', 'i32x4', 'u32x4', 'i64x2', 'u64x2'];
 const NOT_TYPES = new Set(['return', 'else', 'case', 'if', 'while', 'for', 'in', 'match', 'defer',
     'switch', 'default', 'break', 'continue', 'sizeof', 'true', 'false', 'null', 'import', 'from', 'define']);
 const KEYWORD_DOCS = {
@@ -38,6 +39,10 @@ const KEYWORD_DOCS = {
     bytes: 'Byte buffer type.', void: 'No value.',
     int8: '8 bit signed (C\'s signed char).', int16: '16 bit signed (C\'s short).', int32: '32 bit signed (C\'s int).',
     uint16: '16 bit unsigned.', uint32: '32 bit unsigned (C\'s unsigned).', float32: '32 bit float (C\'s float).',
+    f32x4: 'SIMD vector: 4 float32 lanes (16 bytes, SSE). Operators work lane by lane; compares give an i32x4 mask.',
+    f64x2: 'SIMD vector: 2 float lanes.', i8x16: 'SIMD vector: 16 int8 lanes.', u8x16: 'SIMD vector: 16 byte lanes.',
+    i16x8: 'SIMD vector: 8 int16 lanes.', u16x8: 'SIMD vector: 8 uint16 lanes.', i32x4: 'SIMD vector: 4 int32 lanes.',
+    u32x4: 'SIMD vector: 4 uint32 lanes.', i64x2: 'SIMD vector: 2 int lanes.', u64x2: 'SIMD vector: 2 uint lanes.',
     extern: '`extern "lib" { ... }`: C functions from a library; `extern fn(...) -> T`: a C function pointer.',
 };
 

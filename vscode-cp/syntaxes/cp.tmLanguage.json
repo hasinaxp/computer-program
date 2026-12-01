@@ -77,7 +77,7 @@
         { "name": "storage.modifier.cp", "match": "\\bconst\\b" },
         { "name": "keyword.operator.sizeof.cp", "match": "\\bsizeof\\b" },
         { "name": "constant.language.cp", "match": "\\b(true|false|null)\\b" },
-        { "name": "storage.type.primitive.cp", "match": "\\b(int|uint|float|char|bool|void|byte|bytes|int8|int16|int32|uint16|uint32|float32)\\b" },
+        { "name": "storage.type.primitive.cp", "match": "\\b(int|uint|float|char|bool|void|byte|bytes|int8|int16|int32|uint16|uint32|float32|f32x4|f64x2|i8x16|u8x16|i16x8|u16x8|i32x4|u32x4|i64x2|u64x2)\\b" },
         { "name": "variable.language.cp", "match": "\\b__[A-Za-z_]\\w*\\b" }
       ]
     },

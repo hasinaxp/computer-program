@@ -119,6 +119,9 @@ struct struct_info_t
     bool                   is_union; // a tagged union: `enum shape { circle(float r), ... }`
     list_t<variant_info_t> variants; // (tag = index; no fields of its own)
 
+    int                    simd_n;    // > 0: a built in vector type (f32x4 ...): simd_n lanes of simd_lane
+    type_kind_t            simd_lane; //   (16 bytes, see simd.hpp)
+
     char                   drop;     // 0 unknown, 1 nothing to destroy, 2 needs destroying (_on_destroy)
     void *                 dtor;     // its own _on_destroy (a func_inst_t), or null
 };
@@ -352,6 +355,38 @@ enum ir_op_t
     // the path ends there; the entries are data, not instructions.
     IR_JTABLE,       // a = entry count
     IR_CASE,         // a = label
+
+    IR_SIMD,         // [dst, x, y] -> dst   16 byte vectors at those addresses: dst = x op y
+                     //   a = SV_* op, b = SL_* lane kind | extra << 8 (a shuffle's
+                     //   pattern, a conversion's target lane). see simd.hpp
+};
+
+// ---- simd (IR_SIMD) ----------------------------------------------------------
+// what IR_SIMD computes (a) on which kind of lanes (b & 0xff)
+enum simd_op_t
+{
+    SV_ADD, SV_SUB, SV_MUL, SV_DIV, SV_MIN, SV_MAX, SV_AND, SV_OR, SV_XOR,
+    SV_EQ, SV_NE, SV_LT, SV_LE, SV_GT, SV_GE,   // lanes all ones / zero
+    SV_SHL, SV_SHR,      // by the 8 byte count at y (SHR: arithmetic on signed lanes)
+    SV_NEG, SV_ABS, SV_NOT, SV_SQRT,             // unary: y unused
+    SV_SPLAT,            // every lane = x's lane 0
+    SV_SHUFFLE,          // dst lane i = x's lane (b >> 8 >> 2i) & 3 (32 bit lanes; pshufd)
+    SV_SWIZZLE,          // 8 bit lanes: dst lane i = x's lane y[i] & 15, 0 when y[i] >= 128 (pshufb)
+    SV_SELECT,           // dst holds a mask: dst = mask ? x : y, bit by bit
+    SV_MASK,             // dst (8 bytes) = each lane's top bit, lane 0 in bit 0
+    SV_CVT,              // dst = x's lanes converted to lane kind b >> 8 (f32 <-> i32)
+    SV_MOD,              // (never emitted: computed lane by lane)
+};
+enum simd_lane_t { SL_F32, SL_F64, SL_I8, SL_U8, SL_I16, SL_U16, SL_I32, SL_U32, SL_I64, SL_U64 };
+
+// the vector types by name
+struct simd_info_t { const char * name; type_kind_t lane; int n; simd_lane_t sl; };
+static const simd_info_t g_simd[] = {
+    { "f32x4", TYPE_FLOAT32, 4, SL_F32 }, { "f64x2", TYPE_FLOAT,  2,  SL_F64 },
+    { "i8x16", TYPE_INT8,   16, SL_I8 },  { "u8x16", TYPE_BYTE,   16, SL_U8 },
+    { "i16x8", TYPE_INT16,   8, SL_I16 }, { "u16x8", TYPE_UINT16,  8, SL_U16 },
+    { "i32x4", TYPE_INT32,   4, SL_I32 }, { "u32x4", TYPE_UINT32,  4, SL_U32 },
+    { "i64x2", TYPE_INT,     2, SL_I64 }, { "u64x2", TYPE_UINT,    2, SL_U64 },
 };
 
 // ---- C interop ----------------------------------------------------------------

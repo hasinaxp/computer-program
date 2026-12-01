@@ -30,7 +30,7 @@ static void stack_effect(ir_ins_t & ins, int * pops, int * pushes)
         case IR_LOAD: case IR_ZERO: case IR_NEG: case IR_BNOT: case IR_LNOT: case IR_FNEG:
         case IR_I2F: case IR_F2I: case IR_U2F: case IR_FSQRT: case IR_SEXT: case IR_F32:
             *pops = 1; *pushes = 1; break;
-        case IR_MEMCOPY: case IR_MEMFILL: *pops = 3; *pushes = 1; break;
+        case IR_MEMCOPY: case IR_MEMFILL: case IR_SIMD: *pops = 3; *pushes = 1; break;
         case IR_CALL:     *pops = (int)ins.b; *pushes = 1; break;
         case IR_CALL_PTR: *pops = (int)ins.b + 1; *pushes = 1; break;
         case IR_SYSCALL:  *pops = (int)ins.a; *pushes = 1; break;

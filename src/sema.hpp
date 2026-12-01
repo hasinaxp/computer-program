@@ -435,6 +435,7 @@ static uint64_t float_words(type_t * t, int at)
         case TYPE_STRUCT:
         {
             uint64_t m = 0;
+            if (t->strct->simd_n) return 0; // vectors live in memory, never in float registers
             for (int i = 0; i < t->strct->fields.count; i++)
                 m |= float_words(t->strct->fields[i].type, at + t->strct->fields[i].offset);
             return m;
@@ -739,6 +740,37 @@ static type_t * type_bytes(sema_t & sema, int64_t n, src_pos_t pos)
 static bool is_bytes(type_t * t) { return t->kind == TYPE_STRUCT && t->strct->bytes_n > 0; }
 static bool is_union(type_t * t) { return t->kind == TYPE_STRUCT && t->strct->is_union; }
 
+// the built in vector types (g_simd): 16 bytes of lanes, operated on with sse
+// (simd.hpp). they ride on the struct machinery like bytes<N>; up to 4 lanes
+// are also fields x y z w
+static type_t * type_simd(sema_t & sema, const char * name)
+{
+    for (const simd_info_t & v : g_simd)
+    {
+        if (!str_eq(v.name, name)) continue;
+        struct_info_t * info = find_struct_info(sema, name);
+        if (!info)
+        {
+            info = allocate<struct_info_t>(g_arena);
+            info->name      = v.name;
+            info->size      = 16;
+            info->align     = 16;
+            info->complete  = true;
+            info->simd_n    = v.n;
+            info->simd_lane = v.lane;
+            info->drop      = 1;
+            static const char * xyzw[] = { "x", "y", "z", "w" };
+            int ls = 16 / v.n;
+            for (int i = 0; i < v.n && v.n <= 4; i++) push(info->fields, field_info_t{ xyzw[i], type_prim(v.lane), i * ls });
+            add_struct_info(sema, info);
+        }
+        return type_struct(info);
+    }
+    return 0;
+}
+
+static bool is_simd(type_t * t) { return t && t->kind == TYPE_STRUCT && t->strct->simd_n > 0; }
+
 // "<open>A, B<close>": names template instances and tuples
 static const char * type_list_name(const char * open, list_t<type_t*> & ts, const char * close)
 {
@@ -958,6 +990,8 @@ static type_t * resolve_type(sema_t & sema, ast_node_t * node, list_t<binding_t>
                 return t;
             }
             ast_node_t * src = find_struct_src(sema, n);
+            if (!src && !node->children.count)
+                if (type_t * v = type_simd(sema, n)) return v;
             if (!src) error_at(node->pos, "unknown type '%s'%s", n, module_hint(sema, n));
             list_t<type_t*> args = {};
             for (int i = 0; i < node->children.count; i++)
@@ -1888,6 +1922,8 @@ static void gen_branch(genfn_t & g, ast_node_t * node, int label, bool when)
         return;
     }
     if (ast_node_t * truth = truth_of(g, node)) node = truth; // if (v): __bool__ / __len__
+    else if (is_simd(unconst(infer_type(g, node))))
+        error_at(node->pos, "%s is lane by lane, not one truth value: test it with any(m) or all(m)", type_to_string(infer_type(g, node)));
     else if (is_struct_node(g, node))
         error_at(node->pos, "'%s' is not a truth value: give it bool __bool__(%s) or int __len__(%s)",
                  type_to_string(infer_type(g, node)), type_to_string(infer_type(g, node)), type_to_string(infer_type(g, node)));

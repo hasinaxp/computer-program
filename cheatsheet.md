@@ -44,6 +44,35 @@ syscall(39)                      // getpid
 
 ---
 
+## SIMD vectors (in the compiler)
+
+`f32x4 f64x2 i8x16 u8x16 i16x8 u16x8 i32x4 u32x4 i64x2 u64x2`: 16 bytes of
+lanes, operated on with SSE. Operators work lane by lane; a number is splat
+to every lane. Compares give a mask (`i32x4` for `f32x4`): -1 where true.
+
+| call | what |
+|---|---|
+| `f32x4 v = {1, 2, 3, 4}` · `f32x4 v = 1.0` · `f32x4{1, 2}` · `(f32x4)x` | lanes in order / every lane / a literal / a splat or a lane by lane conversion |
+| `v[i]` · `v.x .y .z .w` | a lane (an lvalue) |
+| `+ - * / %` · `& \| ^ ~ << >>` · `== != < <= > >=` | lane by lane (bits and shifts: integer lanes; shift by one integer) |
+| `min(a, b)` · `max(a, b)` · `abs(v)` · `sqrt(v)` | lane by lane |
+| `sum(v)` · `min(v)` · `max(v)` · `dot(a, b)` | over the lanes: a scalar |
+| `any(m)` · `all(m)` · `bitmask(m)` · `select(m, a, b)` | test a mask / its top bits as an int / pick a or b per lane |
+| `shuffle(v, 3, 2, 1, 0)` · `swizzle(bytes, idx)` | constant lane order / a 16 entry byte table lookup (`pshufb`) |
+| `*(f32x4 *)&a[i]` | load / store 16 bytes anywhere (unaligned is fine) |
+
+```c
+f32x4 a = {1, 2, 3, 4}
+let b = a * 2.0 + a                     // [3, 6, 9, 12]
+print(sum(b), b.max(), b[1])            // 30 12 6
+let m = a > 2.0                         // i32x4 [0, 0, -1, -1]
+print(any(m), select(m, a, 0.0))        // true [0, 0, 3, 4]
+for (int i = 0; i + 4 <= n; i += 4)     // four floats per step
+    *(f32x4 *)&y[i] = *(f32x4 *)&x[i] * k + *(f32x4 *)&y[i]
+```
+
+---
+
 ## Output
 
 | function | what |

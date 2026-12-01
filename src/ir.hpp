@@ -37,6 +37,7 @@ static void gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_p
     {
         expect(g, init, type);
         type_t * vt = gen_expr(g, init);
+        if (vec_type(type) && !vec_type(vt)) { emit_splat(g, vt, vec_type(type), pos); vt = type; } // f32x4 v = 1.0
         if (type->kind != TYPE_STRUCT && type->kind != TYPE_ARRAY) convert_or_error(g, vt, type, pos);
         else if (!type_equal(vt, type))
             error_at(pos, "cannot initialize '%s' from '%s'", type_to_string(type), type_to_string(vt));
@@ -65,6 +66,21 @@ static void gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_p
             addr_t at = target;
             at.offset += i;
             gen_init_target(g, type_prim(TYPE_BYTE), item->children[0], item->pos, at);
+        }
+    }
+    else if (vec_type(type)) // {1, 2, 3, 4}: lane by lane (missing lanes stay 0)
+    {
+        type_t * lt = simd_lane_type(vec_type(type));
+        int n = vec_type(type)->strct->simd_n;
+        if (init->children.count > n)
+            error_at(init->pos, "too many initializers (%d) for a %s", init->children.count, type_to_string(type));
+        for (int i = 0; i < init->children.count; i++)
+        {
+            ast_node_t * item = init->children[i];
+            if (item->name && item->name[0]) error_at(item->pos, "designated initializers only apply to structs");
+            addr_t at = target;
+            at.offset += i * type_size(lt);
+            gen_init_target(g, lt, item->children[0], item->pos, at);
         }
     }
     else if (type->kind == TYPE_STRUCT)
@@ -1356,7 +1372,7 @@ static void dump_ir(ir_t * ir)
         "call", "call_ptr", "ret", "ret_void",
         "syscall", "clone", "xchg", "atomic", "call_c", "push_rt",
         "inline_begin", "inline_end",
-        "fsqrt", "memcopy", "memfill", "jtable", "case",
+        "fsqrt", "memcopy", "memfill", "jtable", "case", "simd",
     };
     for (int f = 0; f < ir->funcs.count; f++)
     {
