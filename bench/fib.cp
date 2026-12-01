@@ -3,6 +3,6 @@ int fib(int n) => n < 2 ? n : fib(n - 1) + fib(n - 2)
 
 int main()
 {
-    print(fib(38))
+    println(fib(38))
     return 0
 }

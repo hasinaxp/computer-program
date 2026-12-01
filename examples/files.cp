@@ -10,13 +10,13 @@ int main()
     putstr(content)
     free(content)
 
-    print(read_file("/no/such/file"))                   // printing shows it: error: not found
+    println(read_file("/no/such/file"))                   // printing shows it: error: not found
     let fallback = read_file("/no/such/file").or_else("(none)")
-    print(fallback)
+    println(fallback)
     RESULT<char *> r = read_file("/no/such/file")
-    if (!r) print(f"could not read: {r.error()}")
+    if (!r) println(f"could not read: {r.error()}")
 
-    print(f"argc = {argc()}")
-    if (argc() > 1) print(f"first arg: {arg(1)}")
+    println(f"argc = {argc()}")
+    if (argc() > 1) println(f"first arg: {arg(1)}")
     return 0
 }

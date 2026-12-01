@@ -5,7 +5,7 @@
 //      let p = pipe.create()
 //      p.write("hello\n")
 //      p.close_write()
-//      print(p.read_all())          // hello
+//      println(p.read_all())          // hello
 //
 //  what is written to write_fd comes out of read_fd, in order. reading
 //  blocks until there is data, and gives the end of input (0 bytes, NONE,

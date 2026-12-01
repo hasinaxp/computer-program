@@ -15,12 +15,12 @@ extern "c" void c_free(void * p) as "free"
 
 int main()
 {
-    print(f"counter after the C constructor: {get_counter()}")
-    print(f"apply_op: {apply_op(0, 40, 2)} {apply_op(1, 6, 7)}, name_of: {name_of(1)} {name_of(5)}")
+    println(f"counter after the C constructor: {get_counter()}")
+    println(f"apply_op: {apply_op(0, 40, 2)} {apply_op(1, 6, 7)}, name_of: {name_of(1)} {name_of(5)}")
     shout("hello")
     let u = dup_upper("static linking")
-    print(u)
+    println(u)
     c_free(u)
-    print(f"twice_plus(20) = {twice_plus(20)}, counter now {get_counter()}, hyp(3, 4) = {hyp(3, 4)}")
+    println(f"twice_plus(20) = {twice_plus(20)}, counter now {get_counter()}, hyp(3, 4) = {hyp(3, 4)}")
     return 0
 }

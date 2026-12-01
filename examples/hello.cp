@@ -2,6 +2,6 @@
 int main()
 {
     let name = "world"
-    print(f"hello, {name}!")
+    println(f"hello, {name}!")
     return 0
 }

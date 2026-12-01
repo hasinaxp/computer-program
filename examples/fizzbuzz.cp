@@ -3,10 +3,10 @@ int main()
 {
     for (let i = 1; i <= 20; i++)
     {
-        if      (i % 15 == 0) print("fizzbuzz")
-        else if (i % 3 == 0)  print("fizz")
-        else if (i % 5 == 0)  print("buzz")
-        else                  print(i)
+        if      (i % 15 == 0) println("fizzbuzz")
+        else if (i % 3 == 0)  println("fizz")
+        else if (i % 5 == 0)  println("buzz")
+        else                  println(i)
     }
     return 0
 }

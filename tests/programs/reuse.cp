@@ -49,8 +49,8 @@ int main()
     int raw[5] = {1, 2, 3, 4, 5}
     vec v = {raw, 5}
     total = 50
-    print(sum(&v), twice(&v), sum_bumping(&v), sum(&v))
-    print(after_store(&v), v.len, scaled(raw, 5, 3), scaled(raw, 0, 0))
-    print(may_skip(null, 0), may_skip(&v, 4))
+    println(sum(&v), twice(&v), sum_bumping(&v), sum(&v))
+    println(after_store(&v), v.len, scaled(raw, 5, 3), scaled(raw, 0, 0))
+    println(may_skip(null, 0), may_skip(&v, 4))
     return 0
 }

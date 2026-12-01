@@ -3,7 +3,7 @@
 //
 //      import "process"
 //      let pid = process.spawn("ls", "-l")
-//      print(process.wait(pid))
+//      println(process.wait(pid))
 //
 //  linux: fork + execve, wait4 and kill straight through syscall(). windows
 //  has no fork, exec or signals: CreateProcessW, with the child's handle
@@ -53,7 +53,7 @@ RESULT<int> spawn(const char * path, ...args)
 //     let p = pipe.create()
 //     let pid = process.spawn_io(-1, p.write_fd, p.write_fd, "make")
 //     p.close_write()                  // our copy: else the read never ends
-//     print(p.read_all())
+//     println(p.read_all())
 RESULT<int> spawn_io(int fd_in, int fd_out, int fd_err, const char * path, ...args)
 {
     char ** argv = (char **)alloc(8 * (args.len + 2))

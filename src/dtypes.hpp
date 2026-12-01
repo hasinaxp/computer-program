@@ -227,6 +227,7 @@ struct ast_node_t
     const char *        c_sym;  //   and its symbol (`as "name"`, or its own name)
     bool                is_lambda;
     bool                fs_view;  // AST_FSTRING passed to a param that only reads it
+    bool                ref_call; // AST_CALL that returned a T&: an lvalue
     ast_node_t *        var_type; // AST_FOR_IN: the variable's type (AST_NOP op "let" / "let&" / "const let&" ...)
 };
 

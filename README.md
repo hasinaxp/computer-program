@@ -31,16 +31,16 @@ int main()
 {
     let counts = ds.hashmap<char *, int>{}
     for (let w in ds.split("the cat saw the dog", " ")) counts[w] += 1
-    print(counts.get("the", 0))                      // 2
+    println(counts.get("the", 0))                      // 2
 
     let shapes = ds.vector<shape_t>{}
     shapes.push(circle(1.0)); shapes.push(rect(2.0, 3.0))
-    for (let s in shapes) print(f"area {s.area():.2}")  // area 3.14, area 6.00
+    for (let s in shapes) println(f"area {s.area():.2}")  // area 3.14, area 6.00
 
-    print(vec2_t{1.0, 2.0} + vec2_t{3.0, 4.0})       // (4.0, 6.0)
+    println(vec2_t{1.0, 2.0} + vec2_t{3.0, 4.0})       // (4.0, 6.0)
 
     let n = parse_int(argc() > 1 ? arg(1) : "x").or_else(20)   // errors only when you care
-    print(f"fib({n}) = {fib(n)}")                    // fib(20) = 6765
+    println(f"fib({n}) = {fib(n)}")                    // fib(20) = 6765
 }
 ```
 
@@ -187,7 +187,7 @@ of the main file comes from stdin). Install:
 int main()
 {
     let name = "world"          // let infers the type
-    print(f"hello, {name}!")    // python style f-strings
+    println(f"hello, {name}!")    // python style f-strings
     return 0
 }
 ```
@@ -254,7 +254,7 @@ Tuples are first class anonymous structs:
 
 ```c
 let p = (3, 4)                       // tuple literal, inferred (int, int)
-print(f"{p._0}, {p._1}")             // elements are fields _0, _1, ...
+println(f"{p._0}, {p._1}")             // elements are fields _0, _1, ...
 (int, char *) tagged = (42, "hi")    // tuple types work anywhere a type does
 let a, b = swap_pair(p)              // destructure any tuple expression
 ```
@@ -264,7 +264,7 @@ let a, b = swap_pair(p)              // destructure any tuple expression
 ```c
 let fd = open(path)
 defer close(fd)          // runs at scope exit - on every path out
-defer print("done")      // registered later -> runs first (reverse order)
+defer println("done")      // registered later -> runs first (reverse order)
 ```
 
 `defer` fires at the end of its scope, before `return`, `break` and `continue`
@@ -273,7 +273,7 @@ leave it. (Not allowed to `return` from inside a defer.)
 ### for-in loops
 
 ```c
-for (let i in 0..n)  print(i)      // half open range
+for (let i in 0..n)  println(i)      // half open range
 for (let& x in arr)  x *= 2        // fixed arrays; x is a REFERENCE to the element
 for (let& x in v)    x *= 2        // anything with __iter__ / __next__ (ds.vector, ds.hashmap keys, strings)
 ```
@@ -283,7 +283,7 @@ for (let& x in v)    x *= 2        // anything with __iter__ / __next__ (ds.vect
 Like operator overloading, plain functions with reserved names hook a type
 into the syntax: `for (let x in c)` → `__iter__` / `__next__` (or `__len__` +
 `operator[]`), `x in c` → `__contains__`, `if (c)` / `!c` / `&&` →
-`__bool__` (or `__len__ != 0`), `len(c)` → `__len__`, `print(c)` / `f"{c}"` →
+`__bool__` (or `__len__ != 0`), `len(c)` → `__len__`, `println(c)` / `f"{c}"` →
 `__str__`, `hash(k)` → `__hash__`. They inline like any call.
 
 ```c
@@ -296,12 +296,12 @@ int *  operator[](bag_t & b, int i) => &b.items[i]
 bool   __contains__(bag_t & b, int x) { for (let y in b) if (y == x) return true; return false }
 char * __str__(bag_t & b) => f"bag of {b.n}"
 
-for (let e in range_t{0, 7, 0}) print(e)        // 0 2 4 6
+for (let e in range_t{0, 7, 0}) println(e)        // 0 2 4 6
 bag_t b = {{4, 8}, 2}
-print(8 in b, len(b), b, b ? "full" : "empty")   // true 2 bag of 2 full
+println(8 in b, len(b), b, b ? "full" : "empty")   // true 2 bag of 2 full
 let names = ds.vector<char *>{}          // import "ds"
 names.push("ada")
-print(names, "ada" in names)                 // ["ada"] true
+println(names, "ada" in names)                 // ["ada"] true
 ```
 
 ### Enums and default parameters
@@ -391,7 +391,7 @@ built-in meaning made for overloads. `!=`, `>`, `<=` and `>=` are derived from
 ```c
 float operator @ (vec2_t a, vec2_t b) => a.x * b.x + a.y * b.y   // dot product
 int * operator [] (ivec_t & v, int i) => &v.items[i]
-print(a @ b);  v[2] = 7;  a += b
+println(a @ b);  v[2] = 7;  a += b
 ```
 
 ### const
@@ -444,7 +444,7 @@ Functions overload by parameter types — that's how `print` and `to_str` handle
 every type, and how f-strings work under the hood:
 
 ```c
-print(42)  print(3.14)  print("hi")  print(true)
+println(42)  println(3.14)  println("hi")  println(true)
 f"x = {x}" // becomes concat("x = ", to_str(x)) via overload resolution
 ```
 
@@ -478,7 +478,7 @@ compiler places the frees and refuses the usual bugs:
 {
     let name = f"arthur {2 + 1}"   // heap string, freed when this block ends
     let data = int[10000]          // 10000 zeroed ints on the heap, freed at block end
-    print(f"{name} {data[0]}")     // a temporary f-string: on the stack, gone after the call
+    println(f"{name} {data[0]}")     // a temporary f-string: on the stack, gone after the call
     let p = alloc(64)              // manual memory...
     defer free(p)                  // ...freed at block end, with the same checks
 }
@@ -523,8 +523,8 @@ int main()
 {
     point_t a = {3.0, 4.0}
     geometry.point_t b = a + a               // operators are found by type
-    print(geometry.dist(a, b))               // 5.000000
-    print(a.norm())                          // methods: geometry.norm, found via a's type
+    println(geometry.dist(a, b))               // 5.000000
+    println(a.norm())                          // methods: geometry.norm, found via a's type
     geometry._sq(2.0)                        // error: '_sq' is private to module 'geometry'
 }
 ```
@@ -544,7 +544,7 @@ geo/solid/cube.cp      // geo.solid.cube.edges(): packages nest
 ```c
 import "geo"
 from "geo" import shapes, area     // a submodule, a re-exported name
-print(geo.solid.cube.edges())      // submodules load on first use
+println(geo.solid.cube.edges())      // submodules load on first use
 // inside the package: import "." (this package), ".shapes", ".." (the parent)
 // _names are private to the package, shared by its files
 ```
@@ -567,14 +567,14 @@ let text = read_file("config.txt")          // a string; a missing file stops th
 let port = parse_int(arg(1)) + 1            // so does "12x"
 let n = parse_int(s).or_else(0)             // ...or give a fallback
 RESULT<int> fd = open("data.bin", "r")      // ...or keep the error
-if (!fd) print(f"can't open: {fd.error()}") // can't open: not found
+if (!fd) println(f"can't open: {fd.error()}") // can't open: not found
 RESULT<int> sum(char * a, char * b) => OK(parse_int(a)? + parse_int(b)?)   // ...or pass it up
 ```
 
 ### The standard library (lib/std.cp)
 
 Always available, written in the language itself, readable code over raw
-syscalls: `print(a, b, ...) print<fd>(...) putstr eprint` · `len concat substr
+syscalls: `println(a, b, ...) println<fd>(...) putstr eprint` · `len concat substr
 str_eq starts_with index_of parse_int to_str hex` · `max min` (built in, any count,
 numbers only) `clamp swap abs` · `allocate alloc realloc free alloc_pages
 memcpy memmove memset memcmp mem_eq` · `open(path, "w") read write write<fd> flush close read_file
@@ -598,10 +598,10 @@ import "math"
 
 let f = math.big(1)
 for (let i in 1..31) f *= i
-print(f, f % 1000007, math.pow(math.big(2), 200) / f)   // exact, any size
-print(math.atan2(1.0, 1.0) * 180.0 / math.PI)            // 45.000000
+println(f, f % 1000007, math.pow(math.big(2), 200) / f)   // exact, any size
+println(math.atan2(1.0, 1.0) * 180.0 / math.PI)            // 45.000000
 math.seed(7u)
-print(math.rand_range(1, 7), math.random())              // a die, a float in [0, 1)
+println(math.rand_range(1, 7), math.random())              // a die, a float in [0, 1)
 ```
 
 ### Data structures and algorithms (lib/ds.cp)
@@ -620,22 +620,22 @@ defer free(line)
 let words = ds.split(line, " ")          // a ds.vector<char *>
 for (const let& w in words) counts[w] += 1
 words.free_all()                         // split's strings; the vector frees itself
-print(counts.get("the", 0))
+println(counts.get("the", 0))
 
 let seen = ds.set<char *>{}
-if (!seen.add("x")) print("again")        // add: true when new
+if (!seen.add("x")) println("again")        // add: true when new
 
 let parts = ds.split_view("k=v", "=")    // data_view<char>s into the string: no allocation
-print(parts[0], parts[1] == ds.view("v"))  // k true
+println(parts[0], parts[1] == ds.view("v"))  // k true
 
 let q = ds.deque<int>{}
 q.push_back(2); q.push_front(1)
-print(q, q.pop_back(), *q.front(), q[0]) // [1, 2] 2 1 1
+println(q, q.pop_back(), *q.front(), q[0]) // [1, 2] 2 1 1
 
 let v = ds.vector<float>{}
 v.push(2.5); v.push(-1.0)
 v.sort()                                 // or v.sort((float a, float b) => a > b)
-print(v[0], v.count, v.binary_search(2.5))
+println(v[0], v.count, v.binary_search(2.5))
 ```
 
 ### SIMD vectors
@@ -647,9 +647,9 @@ number is splat to every lane, and compares give masks:
 ```c
 f32x4 a = {1, 2, 3, 4}
 let b = a * 2.0 + a                      // [3, 6, 9, 12]: mulps, addps
-print(sum(b), b.x, b[3], min(a, 2.5))    // 30 3 12 [1, 2, 2.5, 2.5]
+println(sum(b), b.x, b[3], min(a, 2.5))    // 30 3 12 [1, 2, 2.5, 2.5]
 let m = a > 2.0                          // i32x4 [0, 0, -1, -1]
-print(any(m), bitmask(m), select(m, a, 0.0))   // true 12 [0, 0, 3, 4]
+println(any(m), bitmask(m), select(m, a, 0.0))   // true 12 [0, 0, 3, 4]
 
 for (int i = 0; i + 4 <= n; i += 4)      // y = k * x + y, four floats a step
 {
@@ -672,10 +672,10 @@ import "regex"
 
 let re = regex.compile("(\\w+)@(\\w+)\\.com")
 let m = re.search("mail bob@example.com today")
-if (m) print(m.group(1), m.group(2), m.start())             // bob example 5
-print(regex.compile("-?\\d+").find_all("x=10, y=-3"))         // ["10", "-3"]
-print(regex.replace("(\\w+)=(\\w+)", "a=1 b=2", "\\2=\\1"))    // 1=a 2=b
-for (let w in regex.compile("\\b\\w").matches("the fox")) print(w)   // t, f
+if (m) println(m.group(1), m.group(2), m.start())             // bob example 5
+println(regex.compile("-?\\d+").find_all("x=10, y=-3"))         // ["10", "-3"]
+println(regex.replace("(\\w+)=(\\w+)", "a=1 b=2", "\\2=\\1"))    // 1=a 2=b
+for (let w in regex.compile("\\b\\w").matches("the fox")) println(w)   // t, f
 ```
 
 ### Variadic functions
@@ -683,15 +683,15 @@ for (let w in regex.compile("\\b\\w").matches("the fox")) print(w)   // t, f
 ```c
 void log(char * tag, ...args)          // each extra argument keeps its own type
 {
-    print<2>(tag, args.len, "values:")
-    for (let v in args) print<2>("  ", v)  // unrolled per argument: v is int, then char*, ...
+    println<2>(tag, args.len, "values:")
+    for (let v in args) println<2>("  ", v)  // unrolled per argument: v is int, then char*, ...
 }
 int sum(...n) { int s = 0; for (let i in 0..n.len) s += n.values[i]; return s }
 
 log("start", 42, "ok", 2.5)
-print("total", sum(1, 2, 3), "max", max(4, 9.5, 1))   // total 6 max 9.500000
+println("total", sum(1, 2, 3), "max", max(4, 9.5, 1))   // total 6 max 9.500000
 int pid = process.spawn("ls", "-l")      // import "process"; a RESULT used as a plain int
-print("ls exited with", process.wait(pid))
+println("ls exited with", process.wait(pid))
 ```
 
 `alloc` returns zeroed memory, `realloc` grows or shrinks a block keeping its
@@ -703,7 +703,7 @@ you may `free`:
 
 ```c
 let s = f"item {i} = {i * 3}"
-print(s)
+println(s)
 free(s)
 ```
 
@@ -713,13 +713,13 @@ free(s)
 import "time"
 
 let d = time.now_utc()                   // time.datetime {year, month, day, ...}
-print(f"today is {d}")                   // "2026-09-18 12:30:00" via __str__
-print(time.weekday_name(time.day_of_week(time.time_unix())))
+println(f"today is {d}")                   // "2026-09-18 12:30:00" via __str__
+println(time.weekday_name(time.day_of_week(time.time_unix())))
 time.unix_from_datetime(d)  time.datetime_from_unix(u)   // exact civil calendar math
 
 let t = time.timer_start()
 work()
-print(f"took {t.elapsed_ms():.2} ms")    // monotonic nanosecond timers
+println(f"took {t.elapsed_ms():.2} ms")    // monotonic nanosecond timers
 ```
 
 UTC only (no timezone database). Works on both targets - the windows syscall
@@ -735,8 +735,8 @@ import "signal"
 let out = pipe.create()
 let pid = process.spawn_io(-1, out.write_fd, -1, "ls", "-l")   // the child's stdout
 out.close_write()
-print(out.read_all())
-print(process.output("git", "rev-parse", "HEAD"))            // or in one call
+println(out.read_all())
+println(process.output("git", "rev-parse", "HEAD"))            // or in one call
 
 signal.catch(signal.INT)                                     // Ctrl-C: stop cleanly
 while (!signal.caught(signal.INT)) work()
@@ -779,7 +779,7 @@ int main()
     thread.thread t[4]
     for (let i = 0; i < 4; i++) t[i] = thread.spawn(worker, i)
     for (let i = 0; i < 4; i++) thread.join(t[i])
-    print(f"counter = {counter}")   // 40000
+    println(f"counter = {counter}")   // 40000
 }
 ```
 
@@ -805,7 +805,7 @@ int main()
     int xs[4] = { 3, 1, 2, 0 }
     qsort(xs, 4u, 8u, by_value)                      // a .cp function as a C callback
     printf("%d %d %lu\n", xs[0], xs[3], compressBound(1000u))
-    print("print and printf share C's stdout buffer: their order holds")
+    println("print and printf share C's stdout buffer: their order holds")
 }
 ```
 

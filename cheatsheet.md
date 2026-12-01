@@ -64,9 +64,9 @@ to every lane. Compares give a mask (`i32x4` for `f32x4`): -1 where true.
 ```c
 f32x4 a = {1, 2, 3, 4}
 let b = a * 2.0 + a                     // [3, 6, 9, 12]
-print(sum(b), b.max(), b[1])            // 30 12 6
+println(sum(b), b.max(), b[1])            // 30 12 6
 let m = a > 2.0                         // i32x4 [0, 0, -1, -1]
-print(any(m), select(m, a, 0.0))        // true [0, 0, 3, 4]
+println(any(m), select(m, a, 0.0))        // true [0, 0, 3, 4]
 for (int i = 0; i + 4 <= n; i += 4)     // four floats per step
     *(f32x4 *)&y[i] = *(f32x4 *)&x[i] * k + *(f32x4 *)&y[i]
 ```
@@ -77,19 +77,21 @@ for (int i = 0; i + 4 <= n; i += 4)     // four floats per step
 
 | function | what |
 |---|---|
-| `print(a, b, ...)` | each value like an f-string hole, space separated, then `\n`. `print()`: an empty line |
-| `print<fd>(a, ...)` | the same to a file descriptor: `print<2>("oops", code)` |
-| `eprint(s)` | a line to stderr |
+| `print(a, b, ...)` | each value like an f-string hole, space separated, no newline |
+| `println(a, b, ...)` | the same, then `\n`. `println()`: an empty line |
+| `print<fd>` / `println<fd>(a, ...)` | the same to a file descriptor: `println<2>("oops", code)` |
+| `eprint(s)` / `eprintln(s)` | to stderr (`eprintln`: a line) |
 | `write(s)` / `write(buf, n)` | raw stdout: no newline, no formatting. `bytes<N>` works too |
 | `write<fd>(s)` / `write<fd>(buf, n)` | raw output to `fd` |
 | `putstr(s)` | a string to stdout, no newline |
 | `flush()` | push buffered stdout out now (also done at exit and before stderr output) |
+| `system(cmd)` | run a shell command and wait: its exit code (`system("ls -l")`) |
 
 ```c
-print("x =", 3, 2.5, true)       // x = 3 2.500000 true
-print(f"{name:-10}|{score:6.2}") // left aligned in 10, width 6 with 2 decimals
-write("no newline ")             // stays on the same line
-print<2>("error:", code)         // to stderr
+println("x =", 3, 2.5, true)       // x = 3 2.500000 true
+println(f"{name:-10}|{score:6.2}") // left aligned in 10, width 6 with 2 decimals
+print("no newline ")             // stays on the same line
+println<2>("error:", code)         // to stderr
 ```
 
 stdout is buffered when it is a file or a pipe and line by line on a terminal.
@@ -103,7 +105,7 @@ stdout is buffered when it is a file or a pipe and line by line on a terminal.
 ```c
 write("name? ")
 let name = read_line()           // the prompt shows first: stdout is flushed
-if (name) print(f"hi {name}")
+if (name) println(f"hi {name}")
 ```
 
 ---
@@ -163,9 +165,9 @@ search. Splitting and joining make vectors, so they live in `ds` (`ds.split`,
 ```c
 let line = "  a,b,c  "
 let t = trim(line)                       // "a,b,c"
-print(replace("aXbX", "X", "-"))         // a-b-
-if ("b," in t) print(index_of(t, "b"))   // 2
-print(to_upper("hey"))                   // HEY
+println(replace("aXbX", "X", "-"))         // a-b-
+if ("b," in t) println(index_of(t, "b"))   // 2
+println(to_upper("hey"))                   // HEY
 ```
 
 ---
@@ -223,7 +225,7 @@ assert(r >= 0, "never negative")
 ```c
 let t0 = time_ms()
 work()
-print(f"took {time_ms() - t0} ms")
+println(f"took {time_ms() - t0} ms")
 ```
 
 ---
@@ -240,12 +242,12 @@ let text = read_file("a.txt")             // char *: a missing file stops the pr
 int n = parse_int(s) + 1                  // arithmetic, passing, returning: the value
 write_file("b.txt", text)                 // ignored: an error still stops the program
 
-print(parse_int("x"))                     // error: invalid
+println(parse_int("x"))                     // error: invalid
 let v = parse_int("x").or_else(0)         // fallback
 RESULT<int> fd = open("c.txt", "r")       // a declared RESULT keeps the error
-if (!fd) print(f"failed: {fd.error()}")   // failed: not found
+if (!fd) println(f"failed: {fd.error()}")   // failed: not found
 if (fd.error() == NOT_FOUND) ...
-match (fd) { OK(f) => print(f"fd {f}"), ERR(e) => print(message(e)) }
+match (fd) { OK(f) => println(f"fd {f}"), ERR(e) => println(message(e)) }
 
 RESULT<int> add(char * a, char * b) => OK(parse_int(a)? + parse_int(b)?)  // ?: pass it up
 ```
@@ -310,9 +312,9 @@ child processes: `import "process"` (lib/process.cp)
 ```c
 import "process"
 
-for (let i in 1..argc()) print(arg(i))
+for (let i in 1..argc()) println(arg(i))
 let pid = process.spawn("ls", "-l", "/tmp")
-print("exit code", process.wait(pid))
+println("exit code", process.wait(pid))
 ```
 
 ---
@@ -353,9 +355,9 @@ executable by cpc. No `extern` library: a static program without libc.
 
 ```c
 let lib = load_dynamic_lib("./libadd.so")
-if (!lib) print(dynamic_error())
+if (!lib) println(dynamic_error())
 let add = (extern fn(int, int) -> int)load_dynamic_func(lib, "add")
-print(add(2, 3))                       // 5
+println(add(2, 3))                       // 5
 ```
 
 ---
@@ -405,14 +407,14 @@ Frees its memory when it goes out of scope; `let b = a` moves `a` (use
 | `math.abs(a)`, `a.clone()` | new values |
 | `a.to_int()` | the low 64 bits |
 | `a.is_zero()`, `a.sign()` (-1 / 0 / 1), `a.digits()` | |
-| `print(a)`, `f"{a}"`, `to_str(a)` | decimal |
+| `println(a)`, `f"{a}"`, `to_str(a)` | decimal |
 
 ```c
 let f = math.big(1)
 for (let i in 1..31) f *= i
-print(f, f.digits())                         // 265252859812191058636308480000000 33
+println(f, f.digits())                         // 265252859812191058636308480000000 33
 let p = math.pow(math.big(2), 200)
-print(p / f, p % 1000007, -f < 0)
+println(p / f, p % 1000007, -f < 0)
 ```
 
 ---
@@ -420,8 +422,8 @@ print(p / f, p % 1000007, -f < 0)
 ## import "ds": data structures and algorithms
 
 Not part of std. Every container frees its memory when it goes out of scope,
-and speaks the protocol: `for-in`, `len(c)`, `x in c`, `if (c)`, `print(c)`.
-`print(c)` only borrows it. Methods are UFCS: `v.push(1)` is `ds.push(v, 1)`.
+and speaks the protocol: `for-in`, `len(c)`, `x in c`, `if (c)`, `println(c)`.
+`println(c)` only borrows it. Methods are UFCS: `v.push(1)` is `ds.push(v, 1)`.
 
 ### Strings and vectors
 
@@ -436,7 +438,7 @@ import "ds"
 
 let parts = ds.split("a,b,c", ",")      // ["a", "b", "c"]
 defer parts.free_all()
-print(ds.join(parts, " | "))            // a | b | c
+println(ds.join(parts, " | "))            // a | b | c
 ```
 
 ### ds.vector<T>: growable array
@@ -459,7 +461,7 @@ moves it). Elements are plain bytes: strings inside are not freed with it
 | `v.reverse()` | in place |
 | `v.find(x)` | first index of `x`, or -1 |
 | `v.binary_search(x)` | `v` sorted by `<`: an index of `x`, or -1 |
-| `x in v`, `if (v)`, `print(v)`, `for (let& x in v)` | `[1, 2, 3]` when printed |
+| `x in v`, `if (v)`, `println(v)`, `for (let& x in v)` | `[1, 2, 3]` when printed |
 
 ```c
 let v = ds.vector<int>{}
@@ -467,7 +469,7 @@ for (let i in 0..5) v.push(i * i)
 v[0] = 7
 v.sort((int a, int b) => a > b)       // descending
 for (let& x in v) x += 1
-print(v, len(v), 9 in v)               // [17, 10, 8, 5, 2] 5 false
+println(v, len(v), 9 in v)               // [17, 10, 8, 5, 2] 5 false
 ```
 
 ### ds.hashmap<K, V>: hash map
@@ -484,14 +486,14 @@ String keys are copied in and freed with the map. Other key types need
 | `m.get(k, fallback)` | `V`, the fallback when missing |
 | `m.has(k)` / `k in m` | |
 | `m.remove(k)` | `true` when it was there |
-| `m.count` / `len(m)`, `if (m)`, `print(m)` | `{"a": 1, "b": 2}` when printed |
+| `m.count` / `len(m)`, `if (m)`, `println(m)` | `{"a": 1, "b": 2}` when printed |
 | `for (let k in m)` | the keys, in table order |
 
 ```c
 let counts = ds.hashmap<char *, int>{}
 for (const let& w in ds.split("a b a c a", " ")) counts[w] += 1
-print(counts["a"], counts.get("z", 0)) // 3 0
-for (let k in counts) print(k, counts[k])
+println(counts["a"], counts.get("z", 0)) // 3 0
+for (let k in counts) println(k, counts[k])
 ```
 
 ### ds.data_view<T>: a borrowed slice
@@ -505,13 +507,13 @@ resized (a growing vector moves its items). Writes through it change the owner.
 | `ds.view(p, n)` / `ds.view(v)` / `ds.view("text")` | `n` elements at `p` / a whole vector / a string (`data_view<char>`) |
 | `d.slice(lo, hi)` / `v.slice(lo, hi)` | elements `[lo, hi)`, as a view (panics out of range) |
 | `d[i]` | element `i` (a reference; bounds checked) |
-| `d.count` / `len(d)`, `x in d`, `if (d)`, `for (let& x in d)`, `print(d)` | |
+| `d.count` / `len(d)`, `x in d`, `if (d)`, `for (let& x in d)`, `println(d)` | |
 | `d == e` / `d != e` | same elements |
 | `d.find(x)` / `d.binary_search(x)` | an index, or -1 |
 | `d.starts_with(e)` / `d.ends_with(e)` | `e` a view |
 | `d.sort()` / `d.sort(less)` / `d.reverse()` | in place, in the owner |
 | `d.to_vector()` | an owning copy |
-| `to_str(d)` | `data_view<char>`: a fresh string; `print(d)` prints the text |
+| `to_str(d)` | `data_view<char>`: a fresh string; `println(d)` prints the text |
 | `ds.split_view(s, sep)` | `ds.vector<data_view<char>>` of views into `s` (a string or a view): nothing to free per part |
 
 ```c
@@ -519,14 +521,14 @@ let v = ds.vector<int>{}
 for (let i in 0..6) v.push(6 - i)          // [6, 5, 4, 3, 2, 1]
 let mid = v.slice(1, 5)
 mid.sort()                                 // sorts v's middle in place
-print(v, mid, mid[0])                      // [6, 2, 3, 4, 5, 1] [2, 3, 4, 5] 2
+println(v, mid, mid[0])                      // [6, 2, 3, 4, 5, 1] [2, 3, 4, 5] 2
 
 int arr[4] = {1, 2, 3, 4}
-print(ds.view(arr, 4).ends_with(ds.view(arr + 2, 2)))   // true
+println(ds.view(arr, 4).ends_with(ds.view(arr + 2, 2)))   // true
 
 for (let f in ds.split_view("name=ada;age=36", ";")) {
     let kv = ds.split_view(f, "=")         // a view splits too
-    print(kv[0], kv[1])                    // name ada, then age 36
+    println(kv[0], kv[1])                    // name ada, then age 36
 }
 ```
 
@@ -543,16 +545,16 @@ Same key rules as `ds.hashmap`: strings are copied in and freed with the set.
 | `a.union_with(b)` / `a.intersect_with(b)` / `a.subtract(b)` | change `a` in place |
 | `a.is_subset(b)` | every element of `a` is in `b` |
 | `s.clear()` | |
-| `s.count` / `len(s)`, `if (s)`, `for (let x in s)`, `print(s)` | `{1, 2, 3}` when printed, table order |
+| `s.count` / `len(s)`, `if (s)`, `for (let x in s)`, `println(s)` | `{1, 2, 3}` when printed, table order |
 
 ```c
 let seen = ds.set<char *>{}
 for (const let& w in ds.split("a b a c", " "))
-    if (!seen.add(w)) print("repeat:", w)   // repeat: a
+    if (!seen.add(w)) println("repeat:", w)   // repeat: a
 let other = ds.set<char *>{}
 other.add("a"); other.add("z")
 seen.intersect_with(other)
-print(seen)                                 // {"a"}
+println(seen)                                 // {"a"}
 ```
 
 ### ds.deque<T>: double-ended queue
@@ -568,7 +570,7 @@ Elements are plain bytes, as in `ds.vector`.
 | `d.front()` / `d.back()` | a `T*` to the first / last value |
 | `d[i]` | element `i` from the front (a reference; bounds checked) |
 | `d.clear()` | |
-| `d.count` / `len(d)`, `x in d`, `for (let& x in d)`, `print(d)` | |
+| `d.count` / `len(d)`, `x in d`, `for (let& x in d)`, `println(d)` | |
 
 ```c
 let q = ds.deque<int>{}               // a bfs queue
@@ -578,7 +580,7 @@ while (q) {
     if (n < 8) { q.push_back(n * 2); q.push_back(n * 2 + 1) }
 }
 q.push_back(2); q.push_front(1)
-print(q, q[1], *q.back())             // [1, 2] 2 2
+println(q, q[1], *q.back())             // [1, 2] 2 2
 ```
 
 ---
@@ -593,7 +595,7 @@ exponential: at most pattern × text steps.
 |---|---|
 | `regex.compile(pat)` | a `regex.pattern`; a bad pattern stops the program |
 | `regex.is_valid(pat)` | check a pattern from a user first |
-| `re.search(s)` / `re.search(s, from)` | a `regex.found`: `if (m)` `m.group(i)` `m.start(i)` `m.end(i)` `print(m)` |
+| `re.search(s)` / `re.search(s, from)` | a `regex.found`: `if (m)` `m.group(i)` `m.start(i)` `m.end(i)` `println(m)` |
 | `re.test(s)` / `re.full(s)` | matches somewhere / matches all of `s` |
 | `for (let m in re.matches(s))` | every match |
 | `re.find_all(s)` / `re.count(s)` | matched texts (`free_all`) / how many |
@@ -606,9 +608,9 @@ import "regex"
 
 let email = regex.compile("(\\w+)@(\\w+)\\.com")
 let m = email.search("mail bob@example.com")
-if (m) print(m.group(1), m.start())               // bob 5
-print(regex.replace("\\s+", "a   b  c", " "))        // a b c
-print(regex.compile("[,;]\\s*").split("a, b;c"))     // ["a", "b", "c"]
+if (m) println(m.group(1), m.start())               // bob 5
+println(regex.replace("\\s+", "a   b  c", " "))        // a b c
+println(regex.compile("[,;]\\s*").split("a, b;c"))     // ["a", "b", "c"]
 ```
 
 ## import "thread"
@@ -641,7 +643,7 @@ int main()
     thread.thread ts[4]
     for (let i in 0..4) ts[i] = thread.spawn(worker, i)
     for (let& t in ts) thread.join(t)
-    print(counter)                     // 4000
+    println(counter)                     // 4000
     return 0
 }
 ```
@@ -671,7 +673,7 @@ let fd = net.tcp_listen(0)
 let c = net.tcp_connect("127.0.0.1", net.sock_port(fd))
 let s = net.tcp_accept(fd)
 net.send_str(c, "ping")
-print(net.recv_str(s))                 // ping
+println(net.recv_str(s))                 // ping
 close(c); close(s); close(fd)
 ```
 
@@ -692,9 +694,9 @@ import "process"
 let out = pipe.create()
 let pid = process.spawn_io(-1, out.write_fd, -1, "ls", "-l")
 out.close_write()                        // our copy: else read_all never ends
-print(out.read_all())
+println(out.read_all())
 process.wait(pid)
-print(process.output("ls", "-l"))        // the same in one call
+println(process.output("ls", "-l"))        // the same in one call
 ```
 
 ## import "signal"
@@ -731,7 +733,7 @@ Wall clock time is UTC.
 | `time.datetime_from_unix(secs)` / `time.unix_from_datetime(dt)` | convert |
 | `time.day_of_week(secs)` | 0 = sunday ... 6 = saturday |
 | `time.weekday_name(dow)` | `"sunday"` ... |
-| `print(dt)` / `f"{dt}"` | `2026-09-18 12:30:00` |
+| `println(dt)` / `f"{dt}"` | `2026-09-18 12:30:00` |
 | `time.timer_start()` | a `timer` |
 | `elapsed_ns(t)` / `elapsed_ms(t)` / `elapsed_s(t)` / `restart(t)` | |
 
@@ -739,8 +741,8 @@ Wall clock time is UTC.
 import "time"
 
 let now = time.now_utc()
-print(now, time.weekday_name(time.day_of_week(time.time_unix())))
+println(now, time.weekday_name(time.day_of_week(time.time_unix())))
 let t = time.timer_start()
 work()
-print(f"{t.elapsed_ms():.3} ms")
+println(f"{t.elapsed_ms():.3} ms")
 ```

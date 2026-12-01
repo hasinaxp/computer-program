@@ -905,6 +905,22 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
 
             if (!expr) error_at(node->pos, "non-void function must return a value");
 
+            if (g.ret->kind == TYPE_REF) // return the address of an lvalue that outlives the call
+            {
+                if (local_t * l = stack_addr_root(g, synth_op(AST_UNOP, "&", expr->pos, expr)))
+                    error_at(expr->pos, "returning a reference to '%s' leaves it dangling: it lives on "
+                             "this function's stack (take it by reference, or return it by value)", l->name);
+                type_t * t = gen_addr(g, expr);
+                if (t->is_const && !g.ret->inner->is_const)
+                    error_at(expr->pos, "this is read only: return it as 'const %s&'", type_to_string(g.ret->inner));
+                if (!type_equal(unconst(t), unconst(g.ret->inner)))
+                    error_at(node->pos, "returning '%s' from a function returning '%s'",
+                             type_to_string(t), type_to_string(g.ret));
+                gen_defers(g, 0);
+                emit(g, IR_RET);
+                return;
+            }
+
             if (g.ret->kind == TYPE_STRUCT)
             {
                 if (g.is_lambda) error_at(node->pos, "lambdas cannot return structs");

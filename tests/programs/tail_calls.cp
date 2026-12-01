@@ -30,8 +30,8 @@ int keep_frame(int n)                     // &x escapes: no tail call here
 
 int main()
 {
-    print(sum_to(50000, 0), is_even(30001), is_odd(30001), gcd(1071, 462))
+    println(sum_to(50000, 0), is_even(30001), is_odd(30001), gcd(1071, 462))
     let p = fib_pair(90, 0, 1)
-    print(p.a, p.b, keep_frame(0))
+    println(p.a, p.b, keep_frame(0))
     return 0
 }

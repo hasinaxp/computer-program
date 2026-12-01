@@ -1,14 +1,14 @@
 // _on_destroy: values that clean up after themselves, exactly once
 
 struct res { int id }
-void _on_destroy(res & r) { print(f"  destroy {r.id}") }
+void _on_destroy(res & r) { println(f"  destroy {r.id}") }
 make(int id) => res{id}
 
 struct pair { res a; res b; int n }        // no _on_destroy of its own: its fields have one
 struct plain { int x }                     // untouched by any of this
 
 int peek(res & r) => r.id                  // by reference: nothing moves
-void take(res r) { print(f"  took {r.id}") }   // by value: the callee destroys it
+void take(res r) { println(f"  took {r.id}") }   // by value: the callee destroys it
 res pass(res r) => r                       // moved straight back out
 
 int early(int k)
@@ -21,51 +21,51 @@ int early(int k)
 
 int main()
 {
-    print("scope:")
+    println("scope:")
     {
         res a = make(1)
         res b = make(2)                    // destroyed in reverse: 2, then 1
     }
-    print("move:")
+    println("move:")
     {
         res a = make(3)
         let b = a                          // a hands its value to b: destroyed once
         take(b)                            // ... and b hands it to take
     }
-    print("return:")
-    print(early(1), early(0))
-    print("assign:")
+    println("return:")
+    println(early(1), early(0))
+    println("assign:")
     {
         res a = make(5)
         a = make(6)                        // 5 is destroyed first
         res c = pass(make(7))
-        print(c.id)
+        println(c.id)
     }
-    print("discarded:")
+    println("discarded:")
     make(8)                                // a temporary nobody keeps: destroyed right away
-    print("fields:")
+    println("fields:")
     {
         pair p = {make(20), make(21), 3}
         plain q = {1}
-        print(p.n + q.x)
+        println(p.n + q.x)
     }
-    print("loop:")
+    println("loop:")
     for (let i in 0..3)
     {
         res r = make(30 + i)
         if (i == 1) continue
         if (i == 2) break
     }
-    print("conditional:")
+    println("conditional:")
     for (let i in 0..2)
     {
         res r = make(40 + i)
         if (i == 0) take(r)                // moved on one path: destroyed only on the other
     }
-    print("array:")
+    println("array:")
     {
         res rs[3] = {make(50), make(51), make(52)}
     }
-    print("end")
+    println("end")
     return 0
 }

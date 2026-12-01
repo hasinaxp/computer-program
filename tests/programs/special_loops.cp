@@ -13,12 +13,12 @@ int main()
         if (x == 4) break
         for (let y in v) if (y < x) s += 1
     }
-    print(s, total(v), first_big(v))
+    println(s, total(v), first_big(v))
     let n = 0
     let in = 2
     n = in
     in = 7
-    print(n, in)
-    for (let p in ds.split("a b c", " ")) print(p)
+    println(n, in)
+    for (let p in ds.split("a b c", " ")) println(p)
     return 0
 }

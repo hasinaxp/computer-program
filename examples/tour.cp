@@ -11,34 +11,34 @@ void bump(int & x, int by) { x += by }   // references
 
 int main()
 {
-    print(concat(GREETING, f": the answer is {answer}"))   // macro + hoisted globals
-    print(f"fib(20) = {fib(20)}")
+    println(concat(GREETING, f": the answer is {answer}"))   // macro + hoisted globals
+    println(f"fib(20) = {fib(20)}")
 
     // references mutate the caller's variable
     let v = 10
     bump(v, 32)
-    print(f"bumped to {v}")
+    println(f"bumped to {v}")
 
     // pointers and pointer arithmetic
     let p = &table[0]
     p++
     *p = 20
-    print(f"table = {table[0]} {table[1]} {table[2]} {table[3]}")
-    print(f"p - table = {p - &table[0]}")
+    println(f"table = {table[0]} {table[1]} {table[2]} {table[3]}")
+    println(f"p - table = {p - &table[0]}")
 
     // uint is unsigned in division, shifts and comparisons
     uint u = 0 - 1u
-    print(f"uint wraps: {u / 2u > 100u}")
+    println(f"uint wraps: {u / 2u > 100u}")
 
     // compound assignment, ++/--, casts
     let x = 7
     x <<= 2
     x--
-    print(f"x = {x}, as char = {(char)(x + 70)}, as float = {(float)x / 2.0}")
+    println(f"x = {x}, as char = {(char)(x + 70)}, as float = {(float)x / 2.0}")
 
     // hex + bitwise
     let mask = 0xF0 | 0x0F
-    print(f"mask = {mask}, ~0 = {~0}")
+    println(f"mask = {mask}, ~0 = {~0}")
 
     // break / continue / nested loops
     let found = 0
@@ -50,15 +50,15 @@ int main()
         if (!prime) continue
         found++
     }
-    print(f"primes below 100: {found}")
+    println(f"primes below 100: {found}")
 
     // a lambda kept in a struct field
     calc_t c = {.name = "doubler", .apply = (int a) => a * 2}
-    print(f"{c.name}(21) = {c.apply(21)}")
+    println(f"{c.name}(21) = {c.apply(21)}")
 
     // strings are just char*: index, compare, slice
     let s = concat("com", "puter")
-    print(f"s = {s}, s[3] = {(char)s[3]}, mid = {substr(s, 3, 3)}")
+    println(f"s = {s}, s[3] = {(char)s[3]}, mid = {substr(s, 3, 3)}")
     return 0
 }
 

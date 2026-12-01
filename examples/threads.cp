@@ -20,6 +20,6 @@ int main()
     thread.thread threads[4]
     for (let i = 0; i < 4; i++) threads[i] = thread.spawn(worker, i)
     for (let i = 0; i < 4; i++) thread.join(threads[i])
-    print(f"counter = {counter}")   // 40000, every run
+    println(f"counter = {counter}")   // 40000, every run
     return 0
 }

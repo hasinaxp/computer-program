@@ -7,8 +7,8 @@ int trigger() => boom(null)
 
 int main()
 {
-    print("before the crash")
+    println("before the crash")
     trigger()
-    print("never printed")
+    println("never printed")
     return 0
 }

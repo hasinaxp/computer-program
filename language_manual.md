@@ -141,9 +141,9 @@ int main()
     let a = geometry.point(3.0, 4.0)
     point_t b = {6.0, 8.0}
     geometry.point_t c = a + b     // operator+ is found by type: no prefix
-    print(c)                       // (9.0, 12.0): __str__ too
-    print(a.norm())                // 5.000000: UFCS also searches a's struct's module
-    print(dist(a, b))              // the from-import
+    println(c)                       // (9.0, 12.0): __str__ too
+    println(a.norm())                // 5.000000: UFCS also searches a's struct's module
+    println(dist(a, b))              // the from-import
     let s = geometry.circle(1.0)   // union members, enum members: geometry.<name>
     let u = geometry.UNIT          // defines too
     geometry._sq(2.0)              // error: '_sq' is private to module 'geometry'
@@ -172,7 +172,7 @@ int main()
   Overloads from all of these join; on a tie the nearer one wins, so a
   module's private `_sq` never clashes with another file's `_sq`.
 - **Found by type, no prefix needed:** operators and special functions stay
-  global, so `a + b`, `for (let x in v)`, `print(v)`, `len(v)` work on a module's
+  global, so `a + b`, `for (let x in v)`, `println(v)`, `len(v)` work on a module's
   types anywhere. A UFCS call `p.norm()` also searches the module that declares
   `p`'s struct; a plain call `norm(p)` does not.
 - **`match`** arms name union members bare or qualified:
@@ -231,11 +231,11 @@ from "geo/solid" import volume
 
 int main()
 {
-    print(geo.describe(), geo.VERSION)              // geo v2 2
-    print(geo.area(geo.circle(1.0)))                // 3.000000: re-exported
-    print(sh.area(sh.square(3.0)))                  // 9.000000
-    print(geo.lines.length(3.0, 4.0))               // 10.000000: loaded on first use
-    print(geo.solid.cube.edges())                   // 12
+    println(geo.describe(), geo.VERSION)              // geo v2 2
+    println(geo.area(geo.circle(1.0)))                // 3.000000: re-exported
+    println(sh.area(sh.square(3.0)))                  // 9.000000
+    println(geo.lines.length(3.0, 4.0))               // 10.000000: loaded on first use
+    println(geo.solid.cube.edges())                   // 12
     geo.shapes.shape_t s = geo.square(2.0)          // types: the full path works too
     geo._scale                                      // error: '_scale' is private to module 'geo'
 }
@@ -286,8 +286,8 @@ define BUF_SIZE 4096     // every later BUF_SIZE token becomes 4096
 define GREETING "hello"  // any tokens up to the end of the line
 
 char buf[BUF_SIZE]
-print(GREETING)          // hello
-print(f"{BUF_SIZE}")     // error: unknown identifier (no macros in f-string holes)
+println(GREETING)          // hello
+println(f"{BUF_SIZE}")     // error: unknown identifier (no macros in f-string holes)
 ```
 
 ## 3. Program structure
@@ -365,7 +365,7 @@ return                        // `return` then a newline: returns nothing ...
 | `uint16` `uint32` | 2 4 | = size | unsigned; held zero extended (`byte` is the unsigned 8-bit one) |
 | `float32` | 4 | 4 | IEEE-754 single; held as a double, every result rounded to single |
 | `T*` | 8 | 8 | address |
-| `T&` | 8 | 8 | address, automatically dereferenced; only for parameters and for-in variables |
+| `T&` | 8 | 8 | address, automatically dereferenced; only for parameters, results and for-in variables |
 | `T[n]` | n·size(T) | align(T) | contiguous elements |
 | `bytes<N>` | N | 1 | N raw bytes, a value (see below) |
 | `fn(A, B) -> R` | 8 | 8 | a function value (a record, 11.3) |
@@ -388,16 +388,16 @@ already follow:
 ```c
 struct pixel { uint16 r; uint16 g; uint16 b; byte a }   // 8 bytes, as in C
 int32 a = 2000000000
-print(a + a)              // 4000000000: an int, no overflow on the way
+println(a + a)              // 4000000000: an int, no overflow on the way
 int32 b = a + a           // stored: wraps to -294967296
 int8 small = 127
 small++                   // -128
 uint32 u = -1             // 4294967295
 float32 f = 0.1
 float32 g = 0.2
-print(f + g == (float32)0.3) // true: single precision, as C's 0.1f + 0.2f == 0.3f
-print(f + g == 0.3)       // false: 0.3 is a double, so the comparison is in double
-print((float)f == 0.1)    // false: f holds the single nearest 0.1
+println(f + g == (float32)0.3) // true: single precision, as C's 0.1f + 0.2f == 0.3f
+println(f + g == 0.3)       // false: 0.3 is a double, so the comparison is in double
+println((float)f == 0.1)    // false: f holds the single nearest 0.1
 ```
 
 **Struct layout:**
@@ -440,7 +440,7 @@ int b = a + 2                                  // same type: mixes freely with i
 int apply(binop_t f, int x, int y) => f(x, y)
 vec3_t v = {1, 2, 2}
 let ids = id_t[16]                             // heap arrays work through the alias
-print(sizeof(vec3_t))                          // 24
+println(sizeof(vec3_t))                          // 24
 ```
 
 **`char` vs `byte`:** both are one unsigned byte and convert freely, like
@@ -451,9 +451,9 @@ prints as 0..255, and `byte*` is just memory).
 ```c
 char c = 'A'
 byte b = 200
-print(c)            // A
-print(b)            // 200
-print((byte)c)      // 65
+println(c)            // A
+println(b)            // 200
+println((byte)c)      // 65
 byte w = 300        // stores the low 8 bits: 44
 ```
 
@@ -480,11 +480,11 @@ struct entry_t { bytes<KEY> key; int value }   // sizeof(entry_t) == 16
 bytes<4> ip = {192, 168, 1, 20}
 bytes<4> copy = ip               // a real copy
 copy[3] = 21
-print(copy == ip)                // false: bytewise compare
-print(ip[0])                     // 192: b[i] is a byte
+println(copy == ip)                // false: bytewise compare
+println(ip[0])                     // 192: b[i] is a byte
 
 bytes<16> name = "bob"           // zero padded
-print(name)                      // bob: a const char* view
+println(name)                      // bob: a const char* view
 memcpy(name, "alice", 5)         // a char* view: writes into name
 
 int checksum(bytes<4> b) { int s = 0; for (let x in b) s += x; return s }  // by value
@@ -493,10 +493,10 @@ bytes<2> bad = "abc"             // error: the string is 3 bytes: it doesn't fit
 
 ```c
 struct header_t { char tag; int size; bool live }
-print(sizeof(header_t))      // 24: tag at 0, size at 8 (aligned), live at 16, rounded up
+println(sizeof(header_t))      // 24: tag at 0, size at 8 (aligned), live at 16, rounded up
 
 (int, char *) pair = (1, "one")   // a tuple: an anonymous struct with fields _0, _1
-print(pair._1)                    // one
+println(pair._1)                    // one
 
 template<T> struct box_t { T value }
 box_t<int> a = {5}                // box_t<int> and box_t<float> are different types
@@ -528,13 +528,13 @@ f32x4 one = 1.0                  // a number: every lane
 let b = a * 2.0 + a              // [3, 6, 9, 12]
 b -= one                         // compound assignment: [2, 5, 8, 11]
 let c = f32x4{4, 3, 2, 1}        // a literal, like a struct's
-print(b, b.x, b[3], sizeof(f32x4))   // [2.000000, 5.000000, 8.000000, 11.000000] 2.000000 11.000000 16
+println(b, b.x, b[3], sizeof(f32x4))   // [2.000000, 5.000000, 8.000000, 11.000000] 2.000000 11.000000 16
 b[0] = 7                         // v[i] is lane i, an lvalue; checked like an array index
 b.w = 0                          // up to 4 lanes are also fields x y z w
 
 i32x4 i = {1, -2, 3, -4}
-print(i * i, i << 2, i >> 1, i & 3, ~i, -i)   // shifts: every lane by one integer count
-print(i / 2, i % 3)              // integer division: lane by lane (no SSE instruction)
+println(i * i, i << 2, i >> 1, i & 3, ~i, -i)   // shifts: every lane by one integer count
+println(i / 2, i % 3)              // integer division: lane by lane (no SSE instruction)
 ```
 
 **Comparisons** give a **mask**: the signed integer vector of the same lane
@@ -545,8 +545,8 @@ true. A mask is not a truth value: test it with `any` / `all`, or use it with
 ```c
 f32x4 a = {1, 2, 3, 4}
 let m = a > 2.0                  // i32x4 [0, 0, -1, -1]
-print(any(m), all(m), bitmask(m))   // true false 12  (bitmask: lane i's top bit in bit i)
-print(select(m, a, 0.0))         // [0, 0, 3, 4]: a where m is set, else 0
+println(any(m), all(m), bitmask(m))   // true false 12  (bitmask: lane i's top bit in bit i)
+println(select(m, a, 0.0))         // [0, 0, 3, 4]: a where m is set, else 0
 let big = m & (a < 4.0)          // combine masks with & | ^ ~
 if (a > 2.0) ...                 // error: i32x4 is lane by lane, not one truth value
 ```
@@ -563,15 +563,15 @@ if (a > 2.0) ...                 // error: i32x4 is lane by lane, not one truth 
 | `select(m, a, b)` | `a`'s lanes where mask `m` is set, `b`'s elsewhere (bit by bit) |
 | `shuffle(v, 3, 2, 1, 0)` | lane `i` is `v`'s lane `args[i]`: one constant per lane (`pshufd` for 32 / 64 bit lanes) |
 | `swizzle(v, idx)` | bytes (`u8x16` / `i8x16`): lane `i` is `v[idx[i] & 15]`, 0 where `idx[i] >= 128` (`pshufb`: a 16 entry table lookup) |
-| `to_str(v)` / `print(v)` | `[1, 2, 3, 4]` |
+| `to_str(v)` / `println(v)` | `[1, 2, 3, 4]` |
 
 ```c
 f32x4 v = {3, 1, 4, 1}
-print(sum(v), min(v), max(v), dot(v, v))     // 9 1 4 27
-print(shuffle(v, 3, 2, 1, 0), v.sqrt())     // [1, 4, 1, 3] [1.732051, 1, 2, 1]
+println(sum(v), min(v), max(v), dot(v, v))     // 9 1 4 27
+println(shuffle(v, 3, 2, 1, 0), v.sqrt())     // [1, 4, 1, 3] [1.732051, 1, 2, 1]
 u8x16 hex = {'0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'}
 u8x16 nib = {1, 15, 0, 10}
-print(swizzle(hex, nib))          // [49, 102, 48, 97, 48, ...]: "1f0a0..."
+println(swizzle(hex, nib))          // [49, 102, 48, 97, 48, ...]: "1f0a0..."
 ```
 
 **Conversions**: `(T)v` between vectors with the same number of lanes
@@ -582,7 +582,7 @@ type, go through a pointer.
 
 ```c
 f32x4 n = {-1.5, 2.7, -0.2, 9.9}
-print((i32x4)n)                  // [-1, 2, 0, 9]: toward zero
+println((i32x4)n)                  // [-1, 2, 0, 9]: toward zero
 let bits = *(u32x4 *)&n          // the same bytes, as u32x4
 let h = (i16x8)7                 // every lane 7
 let w = (f64x2)i64x2{3, -4}      // [3, -4]
@@ -697,8 +697,8 @@ Integer-to-integer conversions:
 - `int` ↔ `uint`: bits unchanged;
 - a value that already fits (`int16` → `int32`, `byte` → `int16`) costs nothing.
 
-Overloads prefer `int` for a sized int: `print(int32)` picks `print(int)`
-over `print(uint)` or `print(char)`, as C's integer promotion would.
+Overloads prefer `int` for a sized int: `println(int32)` picks `println(int)`
+over `println(uint)` or `println(char)`, as C's integer promotion would.
 
 `float` → integer is **not** implicit. You need a cast.
 
@@ -734,15 +734,15 @@ int n = 2.5              // error: cannot convert 'float' to 'int' (use a cast)
 (x86 `cvttsd2si` behavior).
 
 ```c
-print((int)3.99)         // 3: truncates toward zero
-print((int)-3.99)        // -3
-print((char)-1)          // 255 as a char, printed as that byte
-print((int)(char)-1)     // 255
-print((bool)42)          // true
-print((uint)-1)          // 18446744073709551615
-print((int)(0.0 / 0.0))  // -9223372036854775808: NaN has no integer value
+println((int)3.99)         // 3: truncates toward zero
+println((int)-3.99)        // -3
+println((char)-1)          // 255 as a char, printed as that byte
+println((int)(char)-1)     // 255
+println((bool)42)          // true
+println((uint)-1)          // 18446744073709551615
+println((int)(0.0 / 0.0))  // -9223372036854775808: NaN has no integer value
 let f = (fn(int) -> int)address   // integers, pointers and functions: bits unchanged
-print((int8)300, (uint16)70000, (int32)-1.9)  // 44 4464 -1
+println((int8)300, (uint16)70000, (int32)-1.9)  // 44 4464 -1
 ```
 
 ## 6. Expressions
@@ -767,9 +767,9 @@ Unary `+` does nothing. `(name)` is a parenthesized expression. `(name*)`,
 `(int)`, `(fn(...) -> R)` are casts. `(a, b)` is a tuple literal.
 
 ```c
-print(1 + 2 * 3 << 1)    // 14: ((1 + (2 * 3)) << 1)
-print(5 & 4 == 4)        // 1: == binds tighter than & (as in C): 5 & (4 == 4)
-print(-2 * -3)           // 6: unary minus binds tighter than *
+println(1 + 2 * 3 << 1)    // 14: ((1 + (2 * 3)) << 1)
+println(5 & 4 == 4)        // 1: == binds tighter than & (as in C): 5 & (4 == 4)
+println(-2 * -3)           // 6: unary minus binds tighter than *
 let x = flag ? 1 : 2     // the ternary binds looser than everything but assignment
 a = b = 0                // assignment is right associative: a = (b = 0)
 ```
@@ -802,8 +802,8 @@ int next() { counter++; return counter }
 
 int a[4]
 a[next()] = next()           // the right side first: a[2] = 1
-print(f"{next()} {next()}")  // holes left to right: "3 4"
-print(next() - next())       // left operand first: 5 - 6 = -1
+println(f"{next()} {next()}")  // holes left to right: "3 4"
+println(next() - next())       // left operand first: 5 - 6 = -1
 ```
 
 ### 6.3 Arithmetic
@@ -843,18 +843,18 @@ exploitation).
 - `p + q` is an error.
 
 ```c
-print(-7 / 2)                // -3: truncates toward zero
-print(-7 % 2)                // -1: the sign follows the dividend
-print(1 << 65)               // 2: the shift count is taken mod 64
-print(-16 >> 2)              // -4: arithmetic shift on int
-print((uint)16 >> 2u)        // 4: logical shift on uint
-print(9223372036854775807 + 1)   // -9223372036854775808: wraps, never traps
-print(7 / 0)                 // SIGFPE: crash trace, exit code 136
+println(-7 / 2)                // -3: truncates toward zero
+println(-7 % 2)                // -1: the sign follows the dividend
+println(1 << 65)               // 2: the shift count is taken mod 64
+println(-16 >> 2)              // -4: arithmetic shift on int
+println((uint)16 >> 2u)        // 4: logical shift on uint
+println(9223372036854775807 + 1)   // -9223372036854775808: wraps, never traps
+println(7 / 0)                 // SIGFPE: crash trace, exit code 136
 
 int a[8]
 int * p = a
 int * q = p + 3              // three elements on: 24 bytes
-print(q - p)                 // 3
+println(q - p)                 // 3
 ```
 
 ### 6.4 Comparisons and truth
@@ -872,14 +872,14 @@ print(q - p)                 // 3
   value.
 
 ```c
-print(-1 > 0u)               // true: compared as uint
+println(-1 > 0u)               // true: compared as uint
 let nan = 0.0 / 0.0
-print(nan == nan)            // false
-print(nan != nan)            // true
-print(nan < 1.0)             // false
-if (nan) print("NaN is truthy")   // printed: a float is true iff != 0.0
-print(!5)                    // false
-print(3 && 4)                // true (1), never the operand's value
+println(nan == nan)            // false
+println(nan != nan)            // true
+println(nan < 1.0)             // false
+if (nan) println("NaN is truthy")   // printed: a float is true iff != 0.0
+println(!5)                    // false
+println(3 && 4)                // true (1), never the operand's value
 ```
 
 ### 6.5 Ternary
@@ -949,7 +949,7 @@ int n = 10
 n += 2.7                // computed in float, truncated back: 12
 char * s = "hello"
 s += 1                  // pointers: += and -= only, scaled by the element size
-print(s)                // ello
+println(s)                // ello
 let v = (n = 3) * 2     // an assignment's value is the stored value: 6
 ```
 
@@ -1003,9 +1003,9 @@ bool   operator < (vec2_t a, vec2_t b) => a.x * a.x + a.y * a.y < b.x * b.x + b.
 vec2_t a = {1, 2}, b = {3, 4}
 let c = a + 2.0 * b        // operator+(a, operator*(2.0, b)): {7, 10}
 let d = -a                 // {-1, -2}
-print(a @ b)               // 11
-print(a != b)              // true: !(a == b), derived
-print(a >= b)              // false: !(a < b), derived
+println(a @ b)               // 11
+println(a != b)              // true: !(a == b), derived
+println(a >= b)              // false: !(a < b), derived
 a += b                     // no operator+= declared: a = a + b
 
 // a container: [] returns a pointer, so v[i] is assignable
@@ -1019,7 +1019,7 @@ ivec_t v = {}
 v += 10                    // operator+=(v, 10): push
 v[0] = 25                  // *operator[](v, 0) = 25
 v[0] += 5                  // 30
-print(v(2))                // operator()(v, 2): 60
+println(v(2))                // operator()(v, 2): 60
 
 int first(const ivec_t & v) => v[0]   // const overload: v[0] = 1 here is an error
 ```
@@ -1030,7 +1030,7 @@ An f-string evaluates its holes left to right. **Where the string lives
 depends on how it is used, and you never have to guess:**
 
 - **Passed straight to a function that only reads it, it is a temporary.**
-  `print(f"...")`, `len(f"...")`, `str_eq(f"...", s)` and `log(f"...")` all
+  `println(f"...")`, `len(f"...")`, `str_eq(f"...", s)` and `log(f"...")` all
   qualify. It is built in a stack buffer and released automatically when
   the call returns. There is nothing to free, and nothing allocated unless
   the text passes 80 bytes (then a spill buffer is used and freed right
@@ -1082,18 +1082,18 @@ from. Without std (`--no-std`) the old lowering remains:
 
 ```c
 let name = "ada", n = 3, price = 2.5
-print(f"{name} bought {n} at {price:.2}")       // ada bought 3 at 2.50
-print(f"[{n:5}] [{n:-5}] [{n:05}] [{name:.2}]")  // [    3] [3    ] [00003] [ad]
-print(f"{n > 2} {price}")                        // true 2.500000
-print(f"{(n > 2 ? 1 : 0)}")                      // a ternary in a hole needs parens
-print(f"total: {
+println(f"{name} bought {n} at {price:.2}")       // ada bought 3 at 2.50
+println(f"[{n:5}] [{n:-5}] [{n:05}] [{name:.2}]")  // [    3] [3    ] [00003] [ad]
+println(f"{n > 2} {price}")                        // true 2.500000
+println(f"{(n > 2 ? 1 : 0)}")                      // a ternary in a hole needs parens
+println(f"total: {
     n * price:.2
 }")                                              // total: 7.50 (holes may span lines)
 
 struct pt_t { int x; int y }
 char * to_str(pt_t p) => f"({p.x}, {p.y})"
 pt_t p = {1, 2}
-print(f"p = {p}")          // p = (1, 2): through your to_str
+println(f"p = {p}")          // p = (1, 2): through your to_str
 let s = f"{n} items"       // named: freed when this block ends
 ```
 
@@ -1109,7 +1109,7 @@ int vowels(char * s) {                   // only reads s: callers pass temporari
 }
 
 for (let i in 0..1000000) {
-    print(f"row {i}")                    // temporary: no alloc, nothing to free
+    println(f"row {i}")                    // temporary: no alloc, nothing to free
     let v = vowels(f"name {i}")          // temporary too
 }
 remember(f"kept {42}")                   // heap: remember keeps it (and must free it)
@@ -1121,9 +1121,9 @@ let msg = f"total {n}"                   // named: freed at the end of the block
 `sizeof(T)` is a compile-time `int` constant equal to the size in section 4.
 
 ```c
-print(sizeof(int))                        // 8
-print(sizeof(char *))                     // 8
-print(sizeof(pt_t))                       // 16
+println(sizeof(int))                        // 8
+println(sizeof(char *))                     // 8
+println(sizeof(pt_t))                       // 16
 let nums = (int *)alloc(100 * sizeof(int))
 ```
 
@@ -1164,8 +1164,8 @@ declaration is required, because it says how each element is taken:
 int xs[3] = {1, 2, 3}
 for (let x in xs) x *= 10          // xs unchanged: x is a copy
 for (let& x in xs) x *= 10         // xs is {10, 20, 30}
-for (const let& s in names) print(s)
-for (float f in xs) print(f / 4.0) // each int converted
+for (const let& s in names) println(s)
+for (float f in xs) println(f / 4.0) // each int converted
 for (i in xs) ...                  // error: for-in needs the variable's type
 ```
 
@@ -1280,11 +1280,11 @@ for (let i = 0; i < 10; i++)
 {
     if (i % 2) continue       // continue runs i++
     if (i > 6) break
-    print(i)                  // 0 2 4 6
+    println(i)                  // 0 2 4 6
 }
 for (;;) { if (done()) break }   // an empty condition loops forever
 
-for (let i in 0..5) print(i)     // 0 1 2 3 4: the end is evaluated once
+for (let i in 0..5) println(i)     // 0 1 2 3 4: the end is evaluated once
 int xs[4] = {1, 2, 3, 4}
 for (let& x in xs) x *= 10        // x is a reference: xs is {10, 20, 30, 40}
 ```
@@ -1295,11 +1295,11 @@ for (let& x in xs) x *= 10        // x is a reference: xs is {10, 20, 30, 40}
 switch (code)
 {
     case 1:
-    case 2:     print("one or two")   // falls through like C
+    case 2:     println("one or two")   // falls through like C
                 break
-    case limit + 1: print("labels are expressions, tested in order")
+    case limit + 1: println("labels are expressions, tested in order")
                 break
-    default:    print("other")
+    default:    println("other")
 }
 
 switch (command)                      // a char * scrutinee: compared by content
@@ -1343,7 +1343,7 @@ bool copy_file(char * from, char * to)
 }
 
 int x = 1
-defer print(x)          // means this x, wherever the defer runs
+defer println(x)          // means this x, wherever the defer runs
 {
     int x = 2
     return 0            // prints 1
@@ -1401,7 +1401,27 @@ int sum(int a[], int n) => n > 0 ? a[0] + sum(a + 1, n - 1) : 0  // int a[] is i
 let n = 5
 grow(n)                                // n == 10
 grow(5)                                // error: no matching function (a reference needs an lvalue)
-print(add(1))                          // 11
+println(add(1))                          // 11
+```
+
+A function can **return a reference** (`T&` or `const T&`): the call is the
+lvalue it returned, so it can be assigned, updated, or passed on to a `T&`
+parameter; read as a value it is a copy. The result must outlive the call: a
+reference parameter's data, a pointer's target, or a global. Returning a local
+or a by-value parameter is an error, and so is returning read only data as a
+plain `T&`.
+
+```c
+struct grid_t { int w; int h; int * data }
+int & at(grid_t & m, int x, int y) => m.data[y * m.w + x]
+const int & peek(const grid_t & m, int x, int y) => m.data[y * m.w + x]
+
+m.at(1, 2) = 5                         // writes into m.data
+m.at(1, 2) += 1                        // 6
+grow(m.at(1, 2))                       // binds to the int & parameter: 12
+let v = m.at(1, 2)                     // a copy
+m.peek(1, 2) = 0                       // error: read only
+int & bad(int x) => x                  // error: x lives on bad's stack
 ```
 
 Defaults and named arguments:
@@ -1413,13 +1433,13 @@ char * greet(char * name, char * greeting = "hello", bool loud = false) =>
     loud ? f"{greeting}, {name}!" : f"{greeting} {name}"
 int area(pt_t p = {3, 4}, int scale = 1) => p.x * p.y * scale
 
-print(greet("ada"))                                // hello ada
-print(greet("ada", loud = true))                   // hello, ada!  (skips greeting)
-print(greet(loud = true, name = "bob", greeting = "hi"))  // hi, bob!  (any order)
-print(area())                                      // 12: the {3, 4} default
-print(area(scale = 2))                             // 24
+println(greet("ada"))                                // hello ada
+println(greet("ada", loud = true))                   // hello, ada!  (skips greeting)
+println(greet(loud = true, name = "bob", greeting = "hi"))  // hi, bob!  (any order)
+println(area())                                      // 12: the {3, 4} default
+println(area(scale = 2))                             // 24
 pt_t q = {5, 6}
-print(q.area(scale = 10))                          // 300: works with UFCS too
+println(q.area(scale = 10))                          // 300: works with UFCS too
 
 greet("ada", lod = true)     // error: cannot call 'greet': no parameter named 'lod'
 greet(loud = true, "ada")    // error: a positional argument cannot follow a named one
@@ -1450,9 +1470,9 @@ required/total parameter counts fit the call. Each argument costs:
   error.
 
 ```c
-void show(int x)    { print(f"int {x}") }
-void show(float x)  { print(f"float {x}") }
-void show(char * s) { print(f"str {s}") }
+void show(int x)    { println(f"int {x}") }
+void show(float x)  { println(f"float {x}") }
+void show(char * s) { println(f"str {s}") }
 
 show(3)          // int 3:   exact match, cost 0
 show(2.5)        // float 2.500000
@@ -1482,7 +1502,7 @@ c.bump()          // bump(c)
 c.bump(5)         // bump(c, 5)
 counter_t * p = &c
 p->bump()         // bump(*p): the pointer binds to the reference
-print(c.n)        // 7
+println(c.n)        // 7
 ```
 
 ### 8.4 Templates
@@ -1502,7 +1522,7 @@ template<T> T largest(T * a, int n)
     return best
 }
 int xs[3] = {4, 9, 2}
-print(largest(xs, 3))        // 9: T = int, from int[3] against T *
+println(largest(xs, 3))        // 9: T = int, from int[3] against T *
 
 template<T> struct vec_t { T * items; int count; int cap }
 
@@ -1550,18 +1570,18 @@ let w = vec_t<int>{}         // a template struct value: its arguments written o
 ```c
 int twice(int x) => x * 2
 let f = twice                           // fn(int) -> int
-print(f(21))                            // 42
+println(f(21))                            // 42
 
 let add = (int a, int b) => a + b       // a lambda (no captures)
 fn(int, int) -> int op = add
-print(op(2, 3))                         // 5
+println(op(2, 3))                         // 5
 
 void each(int * a, int n, fn(int) -> void visit) { for (let i in 0..n) visit(a[i]) }
-each(xs, 3, (int v) => print(v))        // 4 9 2
+each(xs, 3, (int v) => println(v))        // 4 9 2
 
 struct button_t { char * label; fn(int) -> int on_click }
 button_t b = {"ok", twice}
-print(b.on_click(4))                    // 8: a field of function type is called
+println(b.on_click(4))                    // 8: a field of function type is called
 ```
 
 ### 8.6 Variadic functions: `...args`
@@ -1583,10 +1603,10 @@ lost, and there are no `va_start` / `va_arg` / format strings to get wrong.
 - **Passing:** extra arguments pass **by value**. Arrays decay to pointers and
   `const` drops (they are copies). Writing to `v` changes the copy, not the
   caller's variable. A struct with `_on_destroy` is the exception: it is lent
-  by reference, so `print(v)` leaves `v` usable (and `args.values` can't be
+  by reference, so `println(v)` leaves `v` usable (and `args.values` can't be
   made into an array of them).
 - **Overloads:** a variadic overload is the last resort. Any non-variadic
-  overload that fits wins, so `print(x)` still uses the fast single-value
+  overload that fits wins, so `println(x)` still uses the fast single-value
   `print`.
 - **Not allowed:** named arguments, default parameters next to `...`, taking
   the function's address, and `...` in lambdas. A function without a body
@@ -1606,8 +1626,8 @@ sum()                                 // 0
 
 void describe(char * label, ...args)  // mixed types: unrolled per argument
 {
-    print(label, args.len)
-    for (let v in args) print("  ", v)    // v is int, then float, then char*, ...
+    println(label, args.len)
+    for (let v in args) println("  ", v)    // v is int, then float, then char*, ...
 }
 describe("mixed", 1, 2.5, "three", true)
 
@@ -1618,18 +1638,18 @@ float avg(float first, ...rest)
     return s / (rest.len + 1)
 }
 
-void show(...a) { print(a.values[0], a[1]) }    // constant indexes: any types
-void bad(...a) { int i = 1; print(a.values[i]) } // error when called with mixed types
+void show(...a) { println(a.values[0], a[1]) }    // constant indexes: any types
+void bad(...a) { int i = 1; println(a.values[i]) } // error when called with mixed types
 ```
 
 **Value template arguments: `f<V>(...)`.** A function can declare leading
-*value* parameters in angle brackets: `void print<int fd>(...args)`. It is
-called as `print<2>("x")`. The value (an integer literal or a named constant /
-variable) is passed as the first argument of a function named `print<>`, so
-it never collides with plain `print(...)` overloads.
+*value* parameters in angle brackets: `void println<int fd>(...args)`. It is
+called as `println<2>("x")`. The value (an integer literal or a named constant /
+variable) is passed as the first argument of a function named `println<>`, so
+it never collides with plain `println(...)` overloads.
 
 ```c
-void log<int level>(...args) { if (level >= 2) print<2>("warn:", args.values[0]) }
+void log<int level>(...args) { if (level >= 2) println<2>("warn:", args.values[0]) }
 log<3>("disk almost full")
 ```
 
@@ -1641,11 +1661,14 @@ These are available in every program without an import. Most are plain
 
 | function | meaning |
 |---|---|
-| `print(a, b, ...)` | python style: each value formatted like an f-string hole (your `to_str` for structs), space separated, newline. `print()` prints an empty line |
-| `print<fd>(a, b, ...)` | the same, to file descriptor `fd` (`print<2>` = stderr) |
+| `print(a, b, ...)` | python style: each value formatted like an f-string hole (your `to_str` for structs), space separated. No newline |
+| `println(a, b, ...)` | the same, then a newline. `println()` prints an empty line |
+| `print<fd>(...)` / `println<fd>(...)` | the same, to file descriptor `fd` (`println<2>` = stderr) |
+| `eprint(s)` / `eprintln(s)` | a string to stderr (with a newline) |
 | `write(s)` / `write(buf, n)` | raw output to stdout: no newline, no formatting. `bytes<N>` works too |
 | `write<fd>(s)` / `write<fd>(buf, n)` | raw output to `fd`. `write(fd, buf, n)` is the bare syscall form |
 | `flush()` | push buffered stdout out now (also automatic at exit, before stderr, on a crash) |
+| `system(cmd)` | run a shell command (`sh -c`; windows `cmd /c`) and wait, like C's: its exit code, 128 + n when signal n ended it, -1 when the shell can't start. Output so far is flushed first |
 | `open(path, mode)` | fopen style: `"r" "w" "a" "r+" "w+" "a+"`, new files `rw-r--r--`. `RESULT<int>`: the fd (8.10; `INVALID` for a bad mode). The raw `open(path)` / `open(path, flags, perm)` return an fd or a negative errno |
 | `close(fd)` | close an fd |
 | `temp_dir()` | the directory for temporary files, a fresh string without a trailing separator: `$TMPDIR` or `/tmp` on Linux, the user's temp folder on Windows |
@@ -1678,13 +1701,13 @@ rest of the math is a module: `import "math"` (lib/math.cp) for
 ```c
 import "math"
 
-print(math.sin(math.PI / 6.0), math.pow(2.0, 10), math.hypot(3.0, 4.0))  // 0.500000 1024.000000 5.000000
+println(math.sin(math.PI / 6.0), math.pow(2.0, 10), math.hypot(3.0, 4.0))  // 0.500000 1024.000000 5.000000
 math.seed(42u)                               // repeatable runs
 let die = math.rand_range(1, 7)              // 1..6
 let f = math.big(1)
 for (let i in 1..31) f = f * i               // f *= i works too
-print(f, f.digits())                         // 265252859812191058636308480000000 33
-print(math.pow(math.big(2), 100) % 1000007)  // temporaries are fine: a + b * c
+println(f, f.digits())                         // 265252859812191058636308480000000 33
+println(math.pow(math.big(2), 100) % 1000007)  // temporaries are fine: a + b * c
 ```
 
 `import "process"` (lib/process.cp) runs and controls child processes:
@@ -1709,7 +1732,7 @@ int pid = process.spawn("ls", "-l", "/tmp")
 int code = process.wait(pid)             // 0
 pid = process.spawn("sleep", "10")
 process.terminate(pid)
-print(process.wait(pid))                 // 143: 128 + SIGTERM
+println(process.wait(pid))                 // 143: 128 + SIGTERM
 
 char * head = process.output("git", "rev-parse", "HEAD")   // its stdout
 ```
@@ -1742,7 +1765,7 @@ import "process"
 let p = pipe.create()                    // within one program
 p.write("one\ntwo\n")
 p.close_write()
-print(p.read_line(), p.read_all())       // one two
+println(p.read_line(), p.read_all())       // one two
 p.close()
 
 let in = pipe.create()                   // feed a child and read what it says
@@ -1752,7 +1775,7 @@ in.close_read()                          // the child has its own copies now
 out.close_write()                        // else read_all never sees the end
 in.write("shout\n")
 in.close_write()                         // tr sees the end of its input
-print(out.read_all())                    // SHOUT
+println(out.read_all())                    // SHOUT
 process.wait(pid)
 ```
 
@@ -1797,7 +1820,7 @@ while (!signal.caught(signal.TERM)) serve_one()
 signal.wait(signal.USR1)                 // sleep until someone sends USR1
 signal.ignore(signal.PIPE)               // a closed pipe / socket: ERR(CLOSED), not death
 signal.send(pid, signal.TERM)
-print(signal.name(signal.TERM))          // SIGTERM
+println(signal.name(signal.TERM))          // SIGTERM
 ```
 
 Windows has no signals. A console's Ctrl-C arrives as `INT`, Ctrl-Break as
@@ -1836,7 +1859,7 @@ engine keeps a visited set over a backtracking instruction list (RE2's
 | function | notes |
 |---|---|
 | `regex.compile(pat)` → `regex.pattern` | a bad pattern stops the program with what is wrong; `regex.is_valid(pat)` checks first; frees itself |
-| `re.search(s)` / `re.search(s, from)` → `regex.found` | the leftmost match: `if (m)`, `m.group(i)` (a fresh string, `""` for a group that didn't take part), `m.start(i)` `m.end(i)` (-1 for none), `m.count` (groups + 1), `print(m)` |
+| `re.search(s)` / `re.search(s, from)` → `regex.found` | the leftmost match: `if (m)`, `m.group(i)` (a fresh string, `""` for a group that didn't take part), `m.start(i)` `m.end(i)` (-1 for none), `m.count` (groups + 1), `println(m)` |
 | `re.test(s)` · `re.full(s)` | a match anywhere · the whole string matches |
 | `re.matches(s)` | every match, for `for (let m in ...)` |
 | `re.find_all(s)` · `re.count(s)` | the matched texts (a `ds.vector<char *>`, `free_all`) · how many |
@@ -1849,16 +1872,16 @@ import "regex"
 
 let re = regex.compile("(\\w+)@(\\w+)\\.com")
 let m = re.search("mail bob@example.com today")
-if (m) print(m.group(1), m.group(2), m.start(), m.end())   // bob example 5 20
-print(regex.compile("-?\\d+").find_all("x=10, y=-3"))       // ["10", "-3"]
-print(regex.replace("(\\w+)=(\\w+)", "a=1 b=2", "\\2=\\1"))  // 1=a 2=b
-for (let w in regex.compile("\\b\\w").matches("the quick fox")) print(w.start(), w)   // 0 t, 4 q, 10 f
+if (m) println(m.group(1), m.group(2), m.start(), m.end())   // bob example 5 20
+println(regex.compile("-?\\d+").find_all("x=10, y=-3"))       // ["10", "-3"]
+println(regex.replace("(\\w+)=(\\w+)", "a=1 b=2", "\\2=\\1"))  // 1=a 2=b
+for (let w in regex.compile("\\b\\w").matches("the quick fox")) println(w.start(), w)   // 0 t, 4 q, 10 f
 regex.compile("a(b")                                       // panic: regex: missing ) at 3 in 'a(b'
 ```
 
 ```c
-print("x =", x, "pt =", p, 2.5)          // x = 3 pt = (1, 2) 2.500000
-print<2>("error:", code)                 // to stderr
+println("x =", x, "pt =", p, 2.5)          // x = 3 pt = (1, 2) 2.500000
+println<2>("error:", code)                 // to stderr
 
 let fd = open("log.txt", "a")
 write<fd>("one line\n")
@@ -1867,7 +1890,7 @@ close(fd)
 write("progress: 50%\r")                 // raw, no newline
 flush()
 
-print(max(3, 9.5, 4), min(5u, 2u))       // 9.500000 2
+println(max(3, 9.5, 4), min(5u, 2u))       // 9.500000 2
 uint t0 = now()
 
 
@@ -1876,7 +1899,7 @@ uint t0 = now()
 | builtin | meaning |
 |---|---|
 | `min(...)`, `max(...)` on numbers | see 8.7 |
-| `__sb_hole(builder, v)` | append `v` to a string builder exactly as the f-string hole `{v}` does (backs `print(a, b, ...)`) |
+| `__sb_hole(builder, v)` | append `v` to a string builder exactly as the f-string hole `{v}` does (backs `println(a, b, ...)`) |
 | `syscall(n, a1..a6)` | raw Linux syscall; returns `int` (negative errno on failure). Arguments must be integers or pointers. On Windows, it goes through the shim (11.6). |
 | `__clone(flags, stack_top, ctid, fn, arg)` | create a kernel thread; returns the child tid, or -1 on Windows (where `spawn` uses `CreateThread`). The child runs `fn(arg)` and then `exit` (thread only). |
 | `__windows()` | `true` when compiling for Windows: a constant, so the other branch costs nothing |
@@ -1913,7 +1936,7 @@ virtual and a call that the optimizer inlines costs what the body costs.
 | `x in c` | `__contains__(c, x)` | at the precedence of `<`. `c` is evaluated first. Not on a new line (that starts a statement). |
 | `if (c)`, `while (c)`, `!c`, `c && d`, `c ? a : b` | `__bool__(c)`, else `__len__(c) != 0` | `&&` / `\|\|` short circuit. A declared `operator&&` / `operator!` wins. A struct with neither is an error. |
 | `len(c)` | `__len__(c)` | |
-| `print(c)`, `f"{c}"`, `to_str(c)` | `__str__(c)` | returns a fresh string. Before `__str__`, a `to_str` overload of your own does the same. |
+| `println(c)`, `f"{c}"`, `to_str(c)` | `__str__(c)` | returns a fresh string. Before `__str__`, a `to_str` overload of your own does the same. |
 | `hash(k)` | `__hash__(k)` | `ds.hashmap` keys use it (with `==` or `key_eq`) |
 | `iter(c)`, `next(it)` | `__iter__(c)`, `__next__(it)` | manual iteration |
 
@@ -1938,15 +1961,15 @@ int * __next__(countdown_t & c) { if (c.at <= 0) return null; c.cur = c.at; c.at
 
 deck_t d = {{5, 3, 9}, 3}
 for (let& c in d) c *= 10          // c is a reference: d.cards is {50, 30, 90, ...}
-print(30 in d, len(d), d)     // true 3 deck of 3
-if (d) print("not empty")     // __len__(d) != 0
-for (let v in countdown_t{3, 0}) print(v)   // 3 2 1
+println(30 in d, len(d), d)     // true 3 deck of 3
+if (d) println("not empty")     // __len__(d) != 0
+for (let v in countdown_t{3, 0}) println(v)   // 3 2 1
 
 let v = ds.vector<int>{}
 v.push(1); v.push(4)
 for (let& x in v) x += 1           // [2, 5]
-print(v, 5 in v, len(v))      // [2, 5] true 2
-for (let ch in "hello") if (ch == 'l') print("l")
+println(v, 5 in v, len(v))      // [2, 5] true 2
+for (let ch in "hello") if (ch == 'l') println("l")
 ```
 
 ### 8.10 Errors: `RESULT`, `OPTION`, `ERROR`
@@ -1987,7 +2010,7 @@ An `ERR` (or `NONE`) at any of these points stops the program with
 | `or_else(r, fallback)` | the value, or `fallback` on an `ERR` / `NONE` |
 | `unwrap(r)` | the value, or stop the program |
 | `match (r) { OK(v) => ..., ERR(e) => ... }` | both cases |
-| `print(r)` / `f"{r}"` | the value, `error: not found`, or `none` |
+| `println(r)` / `f"{r}"` | the value, `error: not found`, or `none` |
 | `message(e)` | the error in words, a static string: `"not found"` |
 | `os_error(n)` | a negative errno as an `ERROR`: -2 is `NOT_FOUND`, an unlisted one is `OS(n)` |
 | `os_result(n)` | a raw call's result: `OK(n)`, or `ERR(os_error(n))` when it is negative |
@@ -2008,10 +2031,10 @@ let text = read_file("config.txt")         // the string; a missing file stops t
 let port = parse_int(arg(1)) + 1           // so does a bad number
 write_file("out.txt", text)                // ignored: an error still stops the program
 
-print(parse_int("12x"))                    // error: invalid
+println(parse_int("12x"))                    // error: invalid
 let n = parse_int("12x").or_else(0)        // 0
 RESULT<int> fd = open("data.bin", "r")
-if (!fd) print(f"can't open: {fd.error()}")
+if (!fd) println(f"can't open: {fd.error()}")
 else if (fd.error() == NOT_FOUND) ...
 
 RESULT<int> total(char * a, char * b)      // ?: pass the error up
@@ -2057,7 +2080,7 @@ int main()
     printf("%d %s %.3f\n", 42, "from C", cos(0))
     int xs[5] = { 4, 1, 3, 0, 2 }
     qsort(xs, 5u, 8u, by_value)                // a .cp function where C expects one: a callback
-    print(xs[0], xs[4], c_strlen("abc"), compressBound(1000u))
+    println(xs[0], xs[4], c_strlen("abc"), compressBound(1000u))
     return 0
 }
 ```
@@ -2145,7 +2168,7 @@ qsort(xs, 4u, 8u, desc)                                                  // a na
 qsort(xs, 4u, 8u, (const void * a, const void * b) => (int32)(*(int *)a - *(int *)b)) // a lambda
 extern fn(const void *, const void *) -> int32 cmp = desc               // stored, then passed
 let c = (extern fn(int32) -> int32)load_dynamic_func(lib, "abs")        // from an address
-print(c(-5))                                                             // called from .cp: 5
+println(c(-5))                                                             // called from .cp: 5
 ```
 
 A callback's parameters must take what C passes: the same types, or a wider
@@ -2159,9 +2182,9 @@ address to cast to its type:
 
 ```c
 let lib = load_dynamic_lib("./plugin.so")
-if (!lib) { print(dynamic_error()); return 1 }
+if (!lib) { println(dynamic_error()); return 1 }
 let add = (extern fn(int, int) -> int)load_dynamic_func(lib, "add")
-print(add(20, 22))                          // 42
+println(add(20, 22))                          // 42
 ```
 
 A program that uses them links libdl (so it is dynamic). Libraries a program
@@ -2181,7 +2204,7 @@ extern "./vendor/libfast.a" {               // cc -c fast.c && ar rcs libfast.a 
 }
 int32 a[3] = { 1, 2, 3 }
 int32 b[3] = { 4, 5, 6 }
-print(dot3(a, b))                           // 32
+println(dot3(a, b))                           // 32
 ```
 
 Objects can be built with any of the usual code models (PIE, `-fPIC`,
@@ -2315,10 +2338,10 @@ free(null)                // fine
 free("literal")           // panic: free: not a block from alloc (exit 134)
 
 let s = to_str(42)        // every string std returns is yours to free
-print(s)
+println(s)
 free(s)
 
-for (let i = 0; i < 1000000; i++) print(i)   // to a file or pipe: ~250 writes, not a million
+for (let i = 0; i < 1000000; i++) println(i)   // to a file or pipe: ~250 writes, not a million
 ```
 
 ### 9.5 Ownership: scoped heap memory and compile-time checks
@@ -2427,7 +2450,7 @@ int main() {
         data[9999] = i
         pts[3].y = 7
         if (i == 5) continue                // still freed: every exit runs it
-        print(f"{name} {total(data, 10000)}")
+        println(f"{name} {total(data, 10000)}")
     }
 
     let buf = alloc(64)                     // manual
@@ -2435,7 +2458,7 @@ int main() {
     buf = realloc(buf, 4096)                // fine: the defer frees the new block
 
     let l = label(3)                        // a heap string the caller owns
-    print(l)
+    println(l)
     free(l)                                 // manual, since label() made it
 
     let s = f"x"
@@ -2489,9 +2512,9 @@ int sum(const int * p, int n) { int s = 0; for (let i in 0..n) s += p[i]; return
 void scale(vec2_t & v, float k) { v.x *= k; v.y *= k }
 
 int buf[4] = {1, 2, 3, 4}
-print(sum(buf, 4))           // int* -> const int*: fine
+println(sum(buf, 4))           // int* -> const int*: fine
 const char * name = "cp"
-print(name)                  // std's string functions take const char*
+println(name)                  // std's string functions take const char*
 char * p = name              // error: cannot convert 'const char*' to 'char*'
 char * q = (char *)name      // an explicit cast is the escape hatch
 origin.scale(2.0)            // error: no matching function 'scale(const vec2_t*)'
@@ -2607,7 +2630,7 @@ in both builds (see 11.4).
 ```c
 int main(int argc, char ** argv)    // or int main() / void main()
 {
-    for (let i in 0..argc) print(argv[i])
+    for (let i in 0..argc) println(argv[i])
     if (argc < 2) exit(2)           // exit code 2 (stdout is flushed first)
     return 0                        // the exit code
 }
@@ -2620,8 +2643,8 @@ int down(int n) => n == 0 ? 0 : 1 + down(n - 1)
 
 int main()
 {
-    print("before")
-    print(down(100000000))
+    println("before")
+    println(down(100000000))
     return 0
 }
 ```
@@ -2963,7 +2986,7 @@ fn clamp0  (frame 0, arg words 1)
 
 Current behavior. Keep it unless you change it on purpose.
 
-- **Q1** — Char literals are `int`: `let c = 'a'; print(c)` prints `97`.
+- **Q1** — Char literals are `int`: `let c = 'a'; println(c)` prints `97`.
   Assigning one to a `char` variable converts as usual.
 - **Q2** — `(bool)` of a float doesn't normalize. `(bool)2.5` gives `F2I` = 2,
   and is stored as the byte 2. It is still truthy, but `== true` compares 2
@@ -2978,13 +3001,13 @@ Current behavior. Keep it unless you change it on purpose.
 
 ```c
 let c = 'a'
-print(c)                  // 97 (Q1)
+println(c)                  // 97 (Q1)
 char d = 'a'
-print(d)                  // a
+println(d)                  // a
 
 let b = (bool)2.5         // Q2: stored as the byte 2
-if (b) print("truthy")    // printed
-print(b == true)          // false: 2 != 1
+if (b) println("truthy")    // printed
+println(b == true)          // false: 2 != 1
 
 char x = 200, y = 100
 let z = x + y             // Q6: int 300, not a wrapped char
@@ -3076,8 +3099,8 @@ grows linearly with the size of an expression.
 
      ```c
      int fib(int n) => n < 2 ? n : fib(n - 1) + fib(n - 2)
-     print(fib(20))     // compiles to print(6765)
-     print(fib(38))     // too long: runs at run time
+     println(fib(20))     // compiles to println(6765)
+     println(fib(38))     // too long: runs at run time
      ```
    - `fold`, `forward`, `propagate` and `evaluate` run in a loop until none
      changes anything.
@@ -3090,7 +3113,7 @@ grows linearly with the size of an expression.
 
      int main() {
          int x = 10 + 20 * 3                    // 70
-         if (DEBUG) { print("debug on") }       // removed entirely
+         if (DEBUG) { println("debug on") }       // removed entirely
          return pick(x > 50, x / 7, x * 1000) + 1
      }
      // main compiles to:  mov eax, 11; ret

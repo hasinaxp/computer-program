@@ -14,7 +14,7 @@
   "switch": { "prefix": "switch", "body": ["switch (${1:value})", "{", "\tcase ${2:0}:", "\t\t$0", "\t\tbreak", "\tdefault:", "\t\tbreak", "}"] },
   "defer": { "prefix": "defer", "body": ["defer ${0:free(p)}"] },
   "lambda": { "prefix": "lambda", "body": ["(${1:int a}) => ${0:a}"] },
-  "print f-string": { "prefix": "pf", "body": ["print(f\"${1:x} = {${2:x}}\")"] },
+  "print f-string": { "prefix": "pf", "body": ["println(f\"${1:x} = {${2:x}}\")"] },
   "import": { "prefix": "import", "body": ["import \"${1:module}\""] },
   "from": { "prefix": "from", "body": ["from \"${1:module}\" import ${2:name}"] }
 }

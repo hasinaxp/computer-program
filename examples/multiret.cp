@@ -23,9 +23,9 @@ int main()
     int data[6] = {31, 4, 15, 92, 6, 53}
 
     let lo, hi = minmax(data, 6)
-    print(f"min {lo}, max {hi}")
+    println(f"min {lo}, max {hi}")
 
     let count, total, mean = summary(data, 6)
-    print(f"count {count}, total {total}, mean {mean}")
+    println(f"count {count}, total {total}, mean {mean}")
     return 0
 }

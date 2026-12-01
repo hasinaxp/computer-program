@@ -26,25 +26,25 @@ int side(int v) { g = g * 10 + v; return v }
 int main()
 {
     int a = 1, b = 2, c = 3
-    print(sub3(a, b, c))
-    print(sub3(c, a, b))                      // a permutation: a move cycle
-    print(sub3(b, c, a))
-    print(rot(a, b, c, a + b, b + c, c + a))
-    print(rot(c, b, a, c, b, a))
-    print(seven(1, 2, 3, 4, 5, 6, 7))         // too many words: pushed
-    print(f"{fmix(1.5, 3, 0.25):.3}")
-    print(apply(sub3, 10))                    // address taken: pushed convention
-    print(sub3(10, 11, 12))                   // ... for direct calls too
-    print(depth(1000, 0))
-    print(psum(mkpair(3, 4), sub3(a, b, c)))
-    print(sub3(side(1), side(2), side(3)))    // arguments evaluate left to right
-    print(g)
-    print(sub3(sub3(1, 2, 3), sub3(4, 5, 6), sub3(c, b, a)) + sub3(a, a, a))
-    print(perm(1, 1, 2, 3))
-    print(perm(2, 1, 2, 3))
-    print(perm(7, 1, 2, 3))
-    print(swap6(5, 1, 2, 3, 4, 5))
-    print(f"{fdown(9, 3.0, 1.0):.4}")
-    print(many(3, 1, 2, 3, 4, 5, 6))
+    println(sub3(a, b, c))
+    println(sub3(c, a, b))                      // a permutation: a move cycle
+    println(sub3(b, c, a))
+    println(rot(a, b, c, a + b, b + c, c + a))
+    println(rot(c, b, a, c, b, a))
+    println(seven(1, 2, 3, 4, 5, 6, 7))         // too many words: pushed
+    println(f"{fmix(1.5, 3, 0.25):.3}")
+    println(apply(sub3, 10))                    // address taken: pushed convention
+    println(sub3(10, 11, 12))                   // ... for direct calls too
+    println(depth(1000, 0))
+    println(psum(mkpair(3, 4), sub3(a, b, c)))
+    println(sub3(side(1), side(2), side(3)))    // arguments evaluate left to right
+    println(g)
+    println(sub3(sub3(1, 2, 3), sub3(4, 5, 6), sub3(c, b, a)) + sub3(a, a, a))
+    println(perm(1, 1, 2, 3))
+    println(perm(2, 1, 2, 3))
+    println(perm(7, 1, 2, 3))
+    println(swap6(5, 1, 2, 3, 4, 5))
+    println(f"{fdown(9, 3.0, 1.0):.4}")
+    println(many(3, 1, 2, 3, 4, 5, 6))
     return 0
 }

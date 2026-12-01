@@ -25,6 +25,6 @@ int main()
         p = p + scale(v, 0.001)
         acc += dot(p, v) * 0.000001
     }
-    print(f"{(int)acc} {(int)p.x}")
+    println(f"{(int)acc} {(int)p.x}")
     return 0
 }

@@ -1435,8 +1435,18 @@ static type_t * gen_addr(genfn_t & g, ast_node_t * node)
         default: break;
     }
     // fall back: struct rvalues (call results, ternaries) already live at an
-    // address, so taking "the address" is just evaluating them.
-    type_t * t = gen_expr(g, node);
+    // address, so taking "the address" is just evaluating them. a call
+    // returning T& gives the address it returned.
+    type_t * t;
+    if (node->kind == AST_CALL)
+    {
+        g.ref_addr = 1;
+        t = gen_expr_now(g, node);
+        bool ref = g.ref_addr == 2;
+        g.ref_addr = 0;
+        if (ref) return t;
+    }
+    else t = gen_expr(g, node);
     if (needs_drop(*g.sema, t))
         error_at(node->pos, "this temporary has _on_destroy, so it can't be used in place: store it in a variable first");
     if (t->kind == TYPE_STRUCT) return t;
@@ -1986,7 +1996,16 @@ static type_t * gen_expr_now(genfn_t & g, ast_node_t * node)
             return load_value(g, t);
         }
 
-        case AST_CALL:    return gen_call(g, node);
+        case AST_CALL:
+        {
+            bool addr = g.ref_addr == 1;
+            g.ref_addr = 0;
+            type_t * t = gen_call(g, node);
+            if (t->kind != TYPE_REF) return t;  // T&: the call returned an address
+            node->ref_call = true;
+            if (addr) { g.ref_addr = 2; return t->inner; }
+            return load_value(g, t->inner);
+        }
         case AST_BINOP:   return gen_binop(g, node);
         case AST_ASSIGN:  return gen_assign(g, node);
         case AST_LAMBDA:  return gen_lambda(g, node);

@@ -21,43 +21,43 @@ int main()
 {
     deck_t d = {{5, 3, 9}, 3}
     for (let& c in d) c *= 10                    // __len__ + operator[]: c is a reference
-    print(d.cards[0], d.cards[1], d.cards[2], len(d), 30 in d, 31 in d, d)
-    print(f"{d}! empty? {!d}")
-    if (d) print("non-empty deck")
+    println(d.cards[0], d.cards[1], d.cards[2], len(d), 30 in d, 31 in d, d)
+    println(f"{d}! empty? {!d}")
+    if (d) println("non-empty deck")
 
     let cd = countdown_t{3, 0}
-    for (let v in cd) print(v)                  // an iterator itself: __next__ only
+    for (let v in cd) println(v)                  // an iterator itself: __next__ only
 
     flag_t f = {true}, g = {false}
-    print(f && !g, f || g, !f, f ? "on" : "off")
+    println(f && !g, f || g, !f, f ? "on" : "off")
     while (f) f.on = false
 
     let v = ds.vector<int>{}
     for (let i in 0..5) v.push(i * i)
     for (let& x in v) x += 1
-    print(v, len(v), 9 in v, 10 in v, v ? "full" : "empty")
+    println(v, len(v), 9 in v, 10 in v, v ? "full" : "empty")
     let w = ds.vector<char *>{}
     w.push("a"); w.push("b")
-    print(w, "b" in w)
+    println(w, "b" in w)
     let e = ds.vector<float>{}
-    if (!e) print("e is empty", e)
+    if (!e) println("e is empty", e)
 
     let m = ds.hashmap<char *, int>{}
     m["one"] = 1
     m["two"] = 2
     let keys = 0
     for (let k in m) keys += m[k]
-    print(keys, len(m), "one" in m, "six" in m, m.count == 2)
+    println(keys, len(m), "one" in m, "six" in m, m.count == 2)
     let pm = ds.hashmap<pt_t, char *>{}
     pm.set(pt_t{1, 2}, "a")
-    print(pt_t{1, 2} in pm, pt_t{2, 1} in pm, hash(pt_t{0, 7}), hash(42) == hash(42))
+    println(pt_t{1, 2} in pm, pt_t{2, 1} in pm, hash(pt_t{0, 7}), hash(42) == hash(42))
 
     let s = "hello"
     let n = 0
     for (let ch in s) if (ch == 'l') n++
-    print(n, "ell" in s, 'z' in s, 'h' in s)
+    println(n, "ell" in s, 'z' in s, 'h' in s)
     let in_ = 3                              // `in` is still usable as a name
     let iter = 5
-    print(in_ + iter)
+    println(in_ + iter)
     return 0
 }

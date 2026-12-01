@@ -1,26 +1,25 @@
-SIMD: built in vector types on SSE
+reference returns: T& / const T& results
 
-- f32x4 f64x2 i8x16 u8x16 i16x8 u16x8 i32x4 u32x4 i64x2 u64x2: 16 byte values
-  riding on the struct machinery (copies, params, returns, fields, arrays,
-  ds.vector), lanes as v[i] and (up to 4 lanes) .x .y .z .w.
-- operators lane by lane: + - * / % & | ^ ~ << >> and compares (a mask: the
-  signed integer vector of the same lane width, -1 where true); a number on
-  either side is splat to every lane (a constant splat is 16 bytes of data).
-  v = 1.0, f32x4 v = 1.0, (f32x4)x splat; (i32x4)f converts lane by lane.
-- builtins (also as methods): min max (lane by lane, or over the lanes) sum
-  dot abs sqrt any all bitmask select shuffle swizzle; print / to_str give
-  "[1, 2, 3, 4]" (std's __simd_str).
-- new IR op IR_SIMD [dst, x, y] -> dst (src/simd.hpp front end,
-  src/simd_x64.hpp encoder for both backends: movups in, sse op, movups out;
-  sse2 + sse4.1/4.2 + ssse3). what sse lacks (64 / 8 bit multiply, integer
-  division, unsigned compares, 8 bit shifts, ...) is generated lane by lane.
-- the x86 encoder takes three byte opcodes (0F 38 xx); 16 byte struct copies
-  move through an xmm register.
-- fix (optimizing backend): storing into a register promoted local could
-  clobber the value being stored while moving the old value's views out
-  (print(max(v), min(v)) printed a wrong min).
-- `if (mask)` explains itself: test a vector with any(m) / all(m).
-- tests: tests/programs/simd.cp, tests/errors/simd_truth.cp.
-- docs: manual "Vectors (SIMD)" + the IR_SIMD row, cheatsheet table, README
-  section and benchmark note (an f32x4 saxpy is 14x the scalar loop);
-  vscode-cp knows the type names.
+- a function can return T& or const T&: `int & at(grid_t & m, int x, int y)
+  => m.data[...]`. the call is the lvalue it returned: assignable
+  (m.at(x, y) = 2, += ...), passable to a T& parameter, a copy when read.
+- return checks: a local or by-value parameter is refused (dangling); read
+  only data returned as plain T& asks for const T&. a const T& result is read
+  only (no writes, no binding to a non-const T&).
+- how: gen_addr of a call asks the call to keep the returned address
+  (genfn_t.ref_addr); as a value the address is loaded through. ast_node_t
+  .ref_call marks such calls as lvalues for overload resolution.
+- tests: tests/programs/ref_return.cp, tests/errors/ref_return_const.cp,
+  tests/errors/ref_return_local.cp.
+- docs: manual functions section (returning a reference) + the T& type row.
+
+print / println, system()
+
+- print no longer ends with a newline; println does (print / println, the
+  variadic forms, print<fd> / println<fd>, eprint / eprintln). every
+  existing call in tests, examples, bench, lib and docs moved to println.
+- system(cmd) in std, like C's: sh -c (windows cmd /c) via process.spawn,
+  waits, gives the exit code (128 + signal, -1 when the shell can't start).
+  std imports "process" for it.
+- tests: tests/programs/print_system.cp.
+- docs: manual core functions table, cheatsheet output table.

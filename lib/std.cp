@@ -1113,34 +1113,50 @@ void putstr(const char * s)
     else write(1, s, len(s))
 }
 
-// the line goes out in one piece
-void __sb_line(__sb_t & b, int fd)
+// the text goes out in one piece (println: with its newline)
+void __sb_out(__sb_t & b, int fd, bool nl)
 {
-    __sb_char(b, '\n')
+    if (nl) __sb_char(b, '\n')
     if (fd == 1 && __out_buffered) __out_put(b.buf, b.len)
     else write(fd, b.buf, b.len)
     __sb_drop(b)
 }
 
-void print(const char * s)  { __sb_t b = {0}; __sb_add(b, s); __sb_line(b, 1) }
-void print(int v)     { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
-void print(uint v)    { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
-void print(float v)   { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
-void print(bool v)    { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
-void print(char c)    { __sb_t b = {0}; __sb_add(b, c); __sb_line(b, 1) }
-void print(byte v)    { __sb_t b = {0}; __sb_add(b, v); __sb_line(b, 1) }
+// print(x): no newline. println(x): then a newline
+void print(const char * s)    { __sb_t b = {0}; __sb_add(b, s); __sb_out(b, 1, false) }
+void print(int v)             { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, false) }
+void print(uint v)            { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, false) }
+void print(float v)           { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, false) }
+void print(bool v)            { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, false) }
+void print(char c)            { __sb_t b = {0}; __sb_add(b, c); __sb_out(b, 1, false) }
+void print(byte v)            { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, false) }
+void println(const char * s)  { __sb_t b = {0}; __sb_add(b, s); __sb_out(b, 1, true) }
+void println(int v)           { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, true) }
+void println(uint v)          { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, true) }
+void println(float v)         { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, true) }
+void println(bool v)          { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, true) }
+void println(char c)          { __sb_t b = {0}; __sb_add(b, c); __sb_out(b, 1, true) }
+void println(byte v)          { __sb_t b = {0}; __sb_add(b, v); __sb_out(b, 1, true) }
 
-void eprint(const char * s) { __sb_t b = {0}; __sb_add(b, s); __sb_line(b, 2) }
+void eprint(const char * s)   { __sb_t b = {0}; __sb_add(b, s); __sb_out(b, 2, false) }
+void eprintln(const char * s) { __sb_t b = {0}; __sb_add(b, s); __sb_out(b, 2, true) }
 
 // print(a, b, c): python style. each value formatted like an f-string hole
-// ({v}: to_str for your own types), separated by spaces, then a newline.
-// print() alone prints an empty line.
+// ({v}: to_str for your own types), separated by spaces. println adds a
+// newline; println() alone prints an empty line.
 void print(...args)
 {
     __sb_t b = {0}
     bool first = true
     for (let& v in args) { if (!first) __sb_char(b, ' '); first = false; __sb_hole(b, v) }
-    __sb_line(b, 1)
+    __sb_out(b, 1, false)
+}
+void println(...args)
+{
+    __sb_t b = {0}
+    bool first = true
+    for (let& v in args) { if (!first) __sb_char(b, ' '); first = false; __sb_hole(b, v) }
+    __sb_out(b, 1, true)
 }
 
 // print<2>("oops", code): the same, to file descriptor fd
@@ -1149,7 +1165,14 @@ void print<int fd>(...args)
     __sb_t b = {0}
     bool first = true
     for (let& v in args) { if (!first) __sb_char(b, ' '); first = false; __sb_hole(b, v) }
-    __sb_line(b, fd)
+    __sb_out(b, fd, false)
+}
+void println<int fd>(...args)
+{
+    __sb_t b = {0}
+    bool first = true
+    for (let& v in args) { if (!first) __sb_char(b, ' '); first = false; __sb_hole(b, v) }
+    __sb_out(b, fd, true)
 }
 
 // raw output, no newline, no formatting: write(s) / write(buf, n) to stdout,
@@ -1191,7 +1214,7 @@ void assert(bool cond, const char * msg)
 {
     if (!cond)
     {
-        eprint(concat("assertion failed: ", msg))
+        eprintln(concat("assertion failed: ", msg))
         exit(1)
     }
 }
@@ -1436,7 +1459,7 @@ template<T> void __repr_add(__sb_t & b, T x) { let s = to_str(x); __sb_add(b, s)
 // typed C function pointer:
 //     let lib = load_dynamic_lib("./plugin.so")
 //     let add = (extern fn(int, int) -> int)load_dynamic_func(lib, "add")
-//     print(add(20, 22))
+//     println(add(20, 22))
 // linux: the system's dlopen (so the program links the C runtime); windows:
 // LoadLibrary. libraries the program always needs are better named in an
 // extern block: the loader binds those before main.
@@ -1507,7 +1530,7 @@ void * load_dynamic_func(dynlib & lib, const char * name)
 
 void __panic(const char * msg)   // also used by --safe bounds / null checks
 {
-    eprint(concat("panic: ", msg))
+    eprintln(concat("panic: ", msg))
     exit(134)
 }
 
@@ -1526,8 +1549,8 @@ void __print_frames(int addr, bool first)
         if (addr >= start && addr < *(int *)(entry + 8))
         {
             let name = (char *)(*(int *)(entry + 16))
-            if (first) eprint(f"  at {name}")
-            else       eprint(f"  by {name}")
+            if (first) eprintln(f"  at {name}")
+            else       eprintln(f"  by {name}")
             first = false
         }
     }
@@ -1604,7 +1627,7 @@ void __crash_report(const char * what, int rip, int rbp, int sig)
     __out_lock = 0
     __heap_lock = 0
     __out_flush()                   // what the program printed comes first
-    eprint(f"\n== {what} ==")
+    eprintln(f"\n== {what} ==")
 
     __print_frames(rip, true)
 
@@ -1690,3 +1713,21 @@ void __runtime_init()   // called by the runtime before main
 }
 
 void __runtime_fini() { __out_sync() }   // called by the runtime after main returns
+
+// ---- system ---------------------------------------------------------------------
+
+import "process"
+
+// system("ls -l | wc -l"): run a shell command (sh -c; windows: cmd /c) and
+// wait for it, like C's. its exit code, 128 + n when signal n ended it, or -1
+// when the shell can't be started
+int system(const char * cmd)
+{
+    RESULT<int> pid = OK(0)
+    if (__windows()) pid = process.spawn("cmd", "/c", cmd)
+    else pid = process.spawn("/bin/sh", "-c", cmd)
+    if (!pid) return -1
+    RESULT<int> code = process.wait(unwrap(pid))
+    if (!code) return -1
+    return unwrap(code)
+}

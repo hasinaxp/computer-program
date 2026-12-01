@@ -40,6 +40,6 @@ int main()
     quicksort(a, 0, n - 1)
     let bad = 0
     for (let i = 1; i < n; i++) if (a[i - 1] > a[i]) bad++
-    print(f"{bad} {a[0]} {a[n / 2]} {a[n - 1]}")
+    println(f"{bad} {a[0]} {a[n / 2]} {a[n - 1]}")
     return 0
 }

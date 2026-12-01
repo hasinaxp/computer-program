@@ -30,7 +30,7 @@ int main()
         if (i % 100 == 0) d = twice(d)
         if (len2(p) > 1e12) p = swapxy(p)
     }
-    print(f"p = {p.x:.3} {p.y:.3}  d = {d.x:.3} {d.y:.3}")
+    println(f"p = {p.x:.3} {p.y:.3}  d = {d.x:.3} {d.y:.3}")
 
     v2 q = p
     q.x = -q.x
@@ -38,44 +38,44 @@ int main()
     v2 t = q
     q = p
     p = t
-    print(f"swap {p.x:.3} {q.x:.3}")
+    println(f"swap {p.x:.3} {q.x:.3}")
 
     int counter = 5
     mixed m = {7, 1.5, &counter}
     let r1 = bump(m)
     let r2 = m.bump()
-    print(f"mixed {m.id} {m.w:.2} {counter} {r1} {r2}")
+    println(f"mixed {m.id} {m.w:.2} {counter} {r1} {r2}")
 
     outer o = {.a = {1.0, 2.0}, .b = {3.0, 4.0}, .n = 9}
     o.a = add(o.a, o.b)
     o.b = o.a
     o.n += 1
-    print(f"outer {o.a.x:.1} {o.a.y:.1} {o.b.x:.1} {o.n}")
+    println(f"outer {o.a.x:.1} {o.a.y:.1} {o.b.x:.1} {o.n}")
 
     small sm = {'x', true, 41}
     sm.k++
     small sm2 = sm
     sm2.c = 'y'
-    print(f"small {sm.c} {sm.f} {sm.k} {sm2.c} {sm2.k}")
+    println(f"small {sm.c} {sm.f} {sm.k} {sm2.c} {sm2.k}")
 
     let k, v = pairish(20)
-    print(f"tuple {k} {v.x:.1} {v.y:.1}")
+    println(f"tuple {k} {v.x:.1} {v.y:.1}")
     let tt = (3, 4.5)
-    print(f"tuple lit {tt._0} {tt._1:.1}")
+    println(f"tuple lit {tt._0} {tt._1:.1}")
 
     arr_s as = {{1, 2, 3, 4}}
     as.a[2] = 30
-    print(f"arr {sum_arr(as)}")
+    println(f"arr {sum_arr(as)}")
 
     v2 esc = {1.0, 1.0}
     touch(&esc)
-    print(f"escaped {esc.x:.1}")
+    println(f"escaped {esc.x:.1}")
 
     g_vec = add(g_vec, g_vec)
-    print(f"global {g_vec.x:.1} {g_vec.y:.1}")
+    println(f"global {g_vec.x:.1} {g_vec.y:.1}")
 
     v2 acc = {0.0, 0.0}
-    for (let i = 0; i < 10; i++) { v2 step = {(float)i, 1.0}; acc = add(acc, step); print(f"{acc.x:.0}") }
-    print(f"acc {acc.x:.1} {acc.y:.1}")
+    for (let i = 0; i < 10; i++) { v2 step = {(float)i, 1.0}; acc = add(acc, step); println(f"{acc.x:.0}") }
+    println(f"acc {acc.x:.1} {acc.y:.1}")
     return 0
 }

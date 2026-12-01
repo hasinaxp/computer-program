@@ -8,7 +8,7 @@ void server(int listen_fd)
 {
     let client = net.tcp_accept(listen_fd)
     let msg = net.recv_str(client)
-    print(f"server got: {msg}")
+    println(f"server got: {msg}")
     net.send_str(client, "pong")
     close(client)
 }
@@ -21,10 +21,10 @@ int main()
     let t = thread.spawn(server, fd)
 
     RESULT<int> conn = net.tcp_connect("127.0.0.1", port)
-    if (!conn) { print(f"could not connect: {conn.error()}"); return 1 }
+    if (!conn) { println(f"could not connect: {conn.error()}"); return 1 }
     int c = conn
     net.send_str(c, "ping")
-    print(f"client got: {net.recv_str(c)}")
+    println(f"client got: {net.recv_str(c)}")
     close(c)
 
     thread.join(t)

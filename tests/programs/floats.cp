@@ -3,7 +3,7 @@ float mix(float a, int k, float b) => a * k + b
 float, float pair(float a) { return a + 1.0, a - 1.0 }
 float g = 1.5
 
-void show(char * label, float v) { print(f"{label} = {v:.6}") }
+void show(char * label, float v) { println(f"{label} = {v:.6}") }
 
 int main()
 {
@@ -11,11 +11,11 @@ int main()
     float nan = zero / zero
     float inf = 1.0 / zero
     float nz = -zero
-    print(f"{nan == nan} {nan != nan} {nan < 1.0} {nan > 1.0} {nan <= nan} {nan >= nan} {1.0 < nan}")
-    print(f"{inf > 1e300} {-inf < -1e300} {(int)inf} {(int)nan} {(int)-2.9} {(int)2.9}")
-    print(f"{1.0 / nz < 0.0} {nz == zero} {!nz} {!nan} {!1.0}")
-    if (nan) print("nan is truthy")
-    if (!zero) print("zero is falsy")
+    println(f"{nan == nan} {nan != nan} {nan < 1.0} {nan > 1.0} {nan <= nan} {nan >= nan} {1.0 < nan}")
+    println(f"{inf > 1e300} {-inf < -1e300} {(int)inf} {(int)nan} {(int)-2.9} {(int)2.9}")
+    println(f"{1.0 / nz < 0.0} {nz == zero} {!nz} {!nan} {!1.0}")
+    if (nan) println("nan is truthy")
+    if (!zero) println("zero is falsy")
 
     float acc = 0.0
     float step = 0.25
@@ -53,12 +53,12 @@ int main()
     float r = (float)n / 2.0 + n
     show("r", r)
     show("u2f", (float)18446744073709551615u)
-    print((int)(r * 100.0))
+    println((int)(r * 100.0))
     float m = 1.0
     m *= 3
     m /= 4
     show("m", m)
     let big = 1e308 * 10.0
-    print(f"{big > 1e308}")
+    println(f"{big > 1e308}")
     return 0
 }

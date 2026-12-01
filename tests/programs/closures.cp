@@ -22,17 +22,17 @@ int main()
     int biggest = 0
     each(xs, 5, (int v) => total += v)
     each(xs, 5, (int v) => { if (v > biggest) biggest = v })
-    print(total, biggest)
+    println(total, biggest)
 
     acc a = {0, 0}
     each(xs, 5, (int v) => { a.sum += v; a.count++ })
-    print(a.sum, a.count, scaled_total(a, 10))
+    println(a.sum, a.count, scaled_total(a, 10))
 
     int base = 100
     let add_base = (int x) => x + base     // a closure in a local
-    print(apply(add_base, 1), add_base(2))
+    println(apply(add_base, 1), add_base(2))
     base = 200                             // captured by reference: sees the change
-    print(add_base(3), apply(twice, 21), apply((int x) => x - 1, 8))
+    println(add_base(3), apply(twice, 21), apply((int x) => x - 1, 8))
 
     int n = 0
     for (let i in 0..3)
@@ -41,6 +41,6 @@ int main()
         each(xs, 2, (int v) => { n += v + step })
     }
     let outer = (int x) => apply((int y) => y + base + x, 1)   // nested closures
-    print(n, outer(5))
+    println(n, outer(5))
     return 0
 }

@@ -27,7 +27,7 @@ int no_default(uint u)
         case 13u: r = 4; break
         case 14u:
         {
-            defer print("left 14")
+            defer println("left 14")
             r = 6
             break
         }
@@ -62,12 +62,12 @@ int sparse(int x) // too sparse for a table: compares
 
 int main()
 {
-    for (let i in -4..7) print(f"{i} -> {classify(i)}")
-    print(classify(-9223372036854775807 - 1), classify(9223372036854775807))
-    for (let k in 8..16) print(f"u{k} -> {no_default((uint)k)}")
-    print(no_default((uint)-1), no_default(18446744073709551615u))
-    print(letter('a'), letter('c'), letter('d'), letter('f'), letter('g'), letter('A'))
-    print(sparse(100), sparse(5), sparse(1000000))
-    print(classify(2)) // a constant argument after inlining: no table at all
+    for (let i in -4..7) println(f"{i} -> {classify(i)}")
+    println(classify(-9223372036854775807 - 1), classify(9223372036854775807))
+    for (let k in 8..16) println(f"u{k} -> {no_default((uint)k)}")
+    println(no_default((uint)-1), no_default(18446744073709551615u))
+    println(letter('a'), letter('c'), letter('d'), letter('f'), letter('g'), letter('A'))
+    println(sparse(100), sparse(5), sparse(1000000))
+    println(classify(2)) // a constant argument after inlining: no table at all
     return 0
 }

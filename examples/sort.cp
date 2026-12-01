@@ -10,7 +10,7 @@ void sort(int * a, int n, fn(int, int) -> bool before)
 void show(int * a, int n)
 {
     for (let i = 0; i < n; i++) putstr(f"{a[i]} ")
-    print("")
+    println("")
 }
 
 int main()

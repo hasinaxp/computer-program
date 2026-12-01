@@ -55,15 +55,15 @@ int weigh(int a, int b, int c, int d, int e, int f, int g, int h) => a + 2*b + 3
 
 int main()
 {
-    print(f"sum10 {sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)} fsum10 {fsum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10.5)}")
-    print(f"mix {mix(3, 2.5, 1.5, -4, 0.125, 65535, 8)}")
-    print(f"half {half(5)} neg8 {neg8(-128)} {neg8(5)} mul16 {mul16(300, 300)} big32 {big32()} minus1 {minus1()}")
-    print(f"is_even {is_even(10)} {is_even(7)}")
+    println(f"sum10 {sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)} fsum10 {fsum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10.5)}")
+    println(f"mix {mix(3, 2.5, 1.5, -4, 0.125, 65535, 8)}")
+    println(f"half {half(5)} neg8 {neg8(-128)} {neg8(5)} mul16 {mul16(300, 300)} big32 {big32()} minus1 {minus1()}")
+    println(f"is_even {is_even(10)} {is_even(7)}")
 
-    print(f"two_ints {two_ints_sum(two_ints{ 4, 2 })} dot {two_doubles_dot(two_doubles{ 1, 2 }, two_doubles{ 3, 4 })}")
-    print(f"mixed {mixed_val(mixed{ 40, 0.5 })} vec3f {vec3f_len2(vec3f{ 1, 2, 3 })}")
-    print(f"rgb {rgb_pack(rgb{ 'A', 'B', 'C' })} odd7 {odd7_sum(odd7{ 100000, -5, 'x' })} big {big_sum(big{ 1, 2, 3, 0.25 })}")
-    print(f"late_struct {late_struct(1, 2, 3, 4, 5, two_ints{ 6, 7 })}")
+    println(f"two_ints {two_ints_sum(two_ints{ 4, 2 })} dot {two_doubles_dot(two_doubles{ 1, 2 }, two_doubles{ 3, 4 })}")
+    println(f"mixed {mixed_val(mixed{ 40, 0.5 })} vec3f {vec3f_len2(vec3f{ 1, 2, 3 })}")
+    println(f"rgb {rgb_pack(rgb{ 'A', 'B', 'C' })} odd7 {odd7_sum(odd7{ 100000, -5, 'x' })} big {big_sum(big{ 1, 2, 3, 0.25 })}")
+    println(f"late_struct {late_struct(1, 2, 3, 4, 5, two_ints{ 6, 7 })}")
 
     let t = make_two_ints(-3, 9)
     let d = make_two_doubles(1.5, -2)
@@ -71,18 +71,18 @@ int main()
     let v = make_vec3f(0.5, 1.5, -2.25)
     let c = make_rgb(1, 2, 255)
     let b = make_big(10)
-    print(f"made {t.a} {t.b} / {d.x} {d.y} / {m.id} {m.w} / {v.x} {v.y} {v.z} / {(int)c.r} {(int)c.g} {(int)c.b} / {b.a} {b.b} {b.c} {b.d}")
+    println(f"made {t.a} {t.b} / {d.x} {d.y} / {m.id} {m.w} / {v.x} {v.y} {v.z} / {(int)c.r} {(int)c.g} {(int)c.b} / {b.a} {b.b} {b.c} {b.d}")
 
-    print(f"vsum {vsum(4, 10, 20, 30, 40)} vfsum {vfsum(3, 0.5, 1.25, 2.0)}")
+    println(f"vsum {vsum(4, 10, 20, 30, 40)} vfsum {vfsum(3, 0.5, 1.25, 2.0)}")
     let small = (int8)-1
-    print(f"varargs promote: {vsum(2, small, (int16)300)}")
+    println(f"varargs promote: {vsum(2, small, (int16)300)}")
 
-    print(f"callbacks: {apply(sub, 10, 3)} {apply_f(scale, 6)} {apply_struct(peek, 5)}")
+    println(f"callbacks: {apply(sub, 10, 3)} {apply_f(scale, 6)} {apply_struct(peek, 5)}")
     let p = apply_ret(pair, 1.25)
-    print(f"struct result through a callback: {p.x} {p.y}; eight arguments: {apply_many(weigh)}")
-    print(f"lambda: {apply((int a, int b) => a * b, 6, 7)}")
+    println(f"struct result through a callback: {p.x} {p.y}; eight arguments: {apply_many(weigh)}")
+    println(f"lambda: {apply((int a, int b) => a * b, 6, 7)}")
 
     extern fn(int, int) -> int f = sub
-    print(f"through a variable: {apply(f, 1, 2)}, called from .cp: {f(9, 4)}")
+    println(f"through a variable: {apply(f, 1, 2)}, called from .cp: {f(9, 4)}")
     return 0
 }

@@ -5,6 +5,6 @@ int main()
     int a[1000]
     for (let r = 0; r < 200000; r++)
         for (let i = 0; i < 1000; i++) { a[i] = a[i] + i; sum += a[i] & 7 }
-    print(sum)
+    println(sum)
     return 0
 }

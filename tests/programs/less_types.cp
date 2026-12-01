@@ -11,7 +11,7 @@ label(int n)                               // a block body: the first return dec
     if (n < 0) return "negative"
     return "not negative"
 }
-log(char * s) { print(s) }                 // no return: void
+log(char * s) { println(s) }                 // no return: void
 
 pt flip(pt p) { return {p.y, p.x} }        // {...} built straight into the result
 int dot(pt a, pt b) => a.x * b.x + a.y * b.y
@@ -20,10 +20,10 @@ int main()
 {
     let p = pt{3, 4}
     let q = mid(p, pt{.x = 7, .y = 8})
-    print(square(9), half(5.0), q.x, q.y, label(-3), label(2))
+    println(square(9), half(5.0), q.x, q.y, label(-3), label(2))
     log("hi")
-    print(dot({1, 2}, {3, 4}), flip({5, 6}).x, pt{1, 2}.y)
+    println(dot({1, 2}, {3, 4}), flip({5, 6}).x, pt{1, 2}.y)
     let r = flip(p)
-    print(r.x, r.y)
+    println(r.x, r.y)
     return 0
 }

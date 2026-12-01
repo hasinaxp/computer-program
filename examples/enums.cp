@@ -16,25 +16,25 @@ char * describe(int day, char * suffix = "!")   // default parameter value
 
 int main()
 {
-    print(describe(monday))
-    print(describe(friday, "!!!"))
-    print(describe(sunday))
-    print(f"saturday = {saturday}, sunday = {sunday}")
+    println(describe(monday))
+    println(describe(friday, "!!!"))
+    println(describe(sunday))
+    println(f"saturday = {saturday}, sunday = {sunday}")
 
     // for-in over a range (half open: monday..friday is mon, tue, wed, thu)
     let total = 0
     for (let d in monday..friday) total += d
-    print(f"sum mon..thu = {total}")
+    println(f"sum mon..thu = {total}")
 
     // for-in over an array: the loop variable is a reference
     float temps[4] = {21.5, 23.0, 19.25, 22.75}
     for (let& t in temps) t *= 2.0
     for (let t in temps) putstr(f"{t:8.2}")   // width 8, 2 decimals
-    print("")
+    println("")
 
     // more format specs
-    print(f"[{123:6}] [{123:-6}] [{7:04}] [{3.14159:.3}] [{-42:06}]")
+    println(f"[{123:6}] [{123:-6}] [{7:04}] [{3.14159:.3}] [{-42:06}]")
     let word = "computer"
-    print(f"[{word:12}] [{word:.3}]")
+    println(f"[{word:12}] [{word:.3}]")
     return 0
 }

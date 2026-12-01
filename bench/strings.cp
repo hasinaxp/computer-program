@@ -7,6 +7,6 @@ int main()
         let s = f"item {i} = {i * 3}"
         total += len(s)     // s is freed when the loop body ends
     }
-    print(total)
+    println(total)
     return 0
 }

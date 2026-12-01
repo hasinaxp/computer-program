@@ -2,7 +2,7 @@
 //  signal.cp - signals: run code on Ctrl-C, stop cleanly on SIGTERM, ...
 //
 //      import "signal"
-//      void on_int(int sig) { print("bye") ; exit(130) }
+//      void on_int(int sig) { println("bye") ; exit(130) }
 //      signal.register(signal.INT, on_int)    // a function the kernel calls
 //      signal.catch(signal.TERM)               // or just count them: no handler code
 //      while (!signal.caught(signal.TERM)) work()

@@ -362,6 +362,7 @@ struct genfn_t // per-function generation state
     type_t *          ret;       // null => inferring (lambda)
     bool              is_lambda;
     bool              in_return; // generating a return: its moves end with that path
+    int               ref_addr;  // gen_addr of a call: 1 asks to keep a returned T&'s address, 2 = kept
     bool              infer_ret;  // the first `return` decides the result type (see infer_return)
     list_t<int>       break_labels;
     list_t<int>       continue_labels;
@@ -1829,6 +1830,7 @@ static bool is_lvalue_node(genfn_t & g, ast_node_t * node)
         case AST_IDENT:  return find_local(g, node->name) || find_global(*g.sema, node->name);
         case AST_MEMBER: case AST_ARROW: case AST_INDEX: return true;
         case AST_UNOP:   return str_eq(node->op, "*");
+        case AST_CALL:   infer_type(g, node); return node->ref_call; // f() returning T&
         default:         return false;
     }
 }

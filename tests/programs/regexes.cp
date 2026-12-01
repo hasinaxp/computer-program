@@ -4,10 +4,10 @@ import "regex"
 void show(const char * pat, const char * s)
 {
     let m = regex.compile(pat).search(s)
-    if (!m) { print(f"{pat} | {s} -> none"); return }
+    if (!m) { println(f"{pat} | {s} -> none"); return }
     putstr(f"{pat} | {s} -> {m.start()}..{m.end()} {m}")
     for (let g in 1..m.count) putstr(f" [{m.start(g)},{m.end(g)}]")
-    print("")
+    println("")
 }
 
 int main()
@@ -37,13 +37,13 @@ int main()
     show("\\t\\n", "a\t\nb")
 
     let num = regex.compile("-?\\d+")
-    print(num.find_all("x=10, y=-3, z=42"), num.count("1 2 3 4"))
-    print(num.full("-12"), num.full("-12a"), regex.compile("a|ab").full("ab"))
-    print(regex.replace("(\\w+)=(\\w+)", "a=1 b=2", "\\2=\\1"), regex.replace("x*", "abc", "-"))
-    print(regex.compile("[,;]\\s*").split("a, b;c,  d"), regex.compile("\\s+").split(" lead"))
-    for (let m in regex.compile("\\b\\w").matches("the quick fox")) print(m.start(), m)
-    print(regex.is_valid("a(b"), regex.is_valid("[a-"), regex.is_valid("*a"), regex.is_valid("(a)[b]{1,2}?"))
-    print(regex.test("^\\d{3}-\\d{4}$", "555-1234"), regex.test("^\\d{3}-\\d{4}$", "555-12345"))
+    println(num.find_all("x=10, y=-3, z=42"), num.count("1 2 3 4"))
+    println(num.full("-12"), num.full("-12a"), regex.compile("a|ab").full("ab"))
+    println(regex.replace("(\\w+)=(\\w+)", "a=1 b=2", "\\2=\\1"), regex.replace("x*", "abc", "-"))
+    println(regex.compile("[,;]\\s*").split("a, b;c,  d"), regex.compile("\\s+").split(" lead"))
+    for (let m in regex.compile("\\b\\w").matches("the quick fox")) println(m.start(), m)
+    println(regex.is_valid("a(b"), regex.is_valid("[a-"), regex.is_valid("*a"), regex.is_valid("(a)[b]{1,2}?"))
+    println(regex.test("^\\d{3}-\\d{4}$", "555-1234"), regex.test("^\\d{3}-\\d{4}$", "555-12345"))
     regex.compile("a(b")
     return 0
 }

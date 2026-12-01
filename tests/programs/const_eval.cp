@@ -23,7 +23,7 @@ struct pt { int x; int y }
 pt mid(int a, int b) { pt p = {a / 2, b / 2}; return p }
 int dist(int a, int b) { pt p = mid(a, b); return p.x * p.x + p.y * p.y }
 
-int noisy(int x) { print(f"noisy {x}"); return x }   // a side effect: runs at run time
+int noisy(int x) { println(f"noisy {x}"); return x }   // a side effect: runs at run time
 int div0(int a, int b) => a / b
 int counter = 0
 int bump() { counter = counter + 1; return counter } // touches a global: run time
@@ -41,10 +41,10 @@ int pick(int mode)
 
 int main()
 {
-    print(fib(20), pow_int(3, 13), table_sum(20), dist(10, 20))
-    print(fib(32))                         // too long to run at compile time
-    print(noisy(7), bump(), bump(), counter)
-    print(pick(0), pick(3), pick(argc()))
-    if (argc() > 5) print(div0(1, 0))        // never runs: must not be folded into a crash
+    println(fib(20), pow_int(3, 13), table_sum(20), dist(10, 20))
+    println(fib(32))                         // too long to run at compile time
+    println(noisy(7), bump(), bump(), counter)
+    println(pick(0), pick(3), pick(argc()))
+    if (argc() > 5) println(div0(1, 0))        // never runs: must not be folded into a crash
     return 0
 }

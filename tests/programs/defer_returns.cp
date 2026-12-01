@@ -5,13 +5,13 @@ int noret(int v) { if (v) return 5; return 0 }
 int main()
 {
     let c = 'a'
-    print(c)
+    println(c)
     let p = mk()
-    print(p.x)
+    println(p.x)
     let x, y = two()
-    print(x)
-    print(noret(0))
+    println(x)
+    println(noret(0))
     int q = 9223372036854775807
-    print(q + 1)
+    println(q + 1)
     return 0
 }

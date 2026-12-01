@@ -2,38 +2,38 @@
 
 int process(bool early)
 {
-    print("open resource")
-    defer print("close resource")   // guaranteed, whatever path we leave by
-    defer print("flush buffers")    // registered later -> runs first
+    println("open resource")
+    defer println("close resource")   // guaranteed, whatever path we leave by
+    defer println("flush buffers")    // registered later -> runs first
 
     if (early)
     {
-        print("  early return!")
+        println("  early return!")
         return 1
     }
-    print("  normal path")
+    println("  normal path")
     return 0
 }
 
 int main()
 {
     process(false)
-    print("---")
+    println("---")
     process(true)
-    print("---")
+    println("---")
 
     for (let i in 0..3)
     {
-        defer print(f"  end of iteration {i}")   // per iteration scope
-        print(f"iteration {i}")
-        if (i == 2) { print("  breaking"); break }   // defers still run
+        defer println(f"  end of iteration {i}")   // per iteration scope
+        println(f"iteration {i}")
+        if (i == 2) { println("  breaking"); break }   // defers still run
     }
 
-    print("---")
+    println("---")
     let fd = open("/tmp/cp_defer.txt", 577, 420)   // creat | wronly | trunc
     defer close(fd)
-    defer print("file closed")
+    defer println("file closed")
     write(fd, "hi\n", 3)
-    print(f"wrote {3} bytes")
+    println(f"wrote {3} bytes")
     return 0
 }

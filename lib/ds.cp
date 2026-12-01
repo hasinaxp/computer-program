@@ -8,13 +8,13 @@
 //  slice of contiguous elements; data_view<char> is a string view), algorithms (sort, reverse, find, binary_search) and
 //  the string helpers that produce vectors (split, join, free_all). each type
 //  frees its memory when it goes out of scope and speaks the python style
-//  protocol: for-in, len(), `x in c`, if (c), print(c) / f"{c}".
+//  protocol: for-in, len(), `x in c`, if (c), println(c) / f"{c}".
 //  not part of std: a program that never imports ds doesn't carry it.
 // ============================================================================
 
 // ---- vector<T>: a growable array ----------------------------------------------------
 //     let v = ds.vector<int>{}    v.push(3)    v[0] = 4    v.count    v.pop()
-//     for (let& x in v) x *= 2         `3 in v`     len(v)     if (v)     print(v)
+//     for (let& x in v) x *= 2         `3 in v`     len(v)     if (v)     println(v)
 // it frees its buffer when it goes out of scope (it has _on_destroy, so a copy
 // out of a local moves it). elements are copied in and out as plain bytes:
 // they are not destroyed with it (free strings with free_all).
@@ -126,7 +126,7 @@ template<T> int binary_search(vector<T> & v, T x) => binary_search(view(v), x)
 // ---- data_view<T>: a borrowed slice ---------------------------------------------------
 //     let d = ds.view(v)    ds.view(ptr, n)    ds.view("text")    v.slice(1, 3)    d.slice(lo, hi)
 //     d[i]    d.count    d == e    d.find(x)    d.starts_with(e)    d.ends_with(e)    d.sort()
-//     for (let& x in d) ...    `x in d`    len(d)    if (d)    print(d)    d.to_vector()
+//     for (let& x in d) ...    `x in d`    len(d)    if (d)    println(d)    d.to_vector()
 // {items, count} over memory something else owns: copying it copies the pointer,
 // nothing is freed with it. it is valid while its owner is alive and not resized
 // (a vector that grows moves its items). writes through it change the owner.
@@ -221,7 +221,7 @@ char * join(vector<char *> & parts, const char * sep)
 // ---- hashmap<K, V> ---------------------------------------------------------------
 //     let m = ds.hashmap<char *, int>{}    m.set("a", 1)    m["b"] += 2    m.get("a") (a V*,
 //     null when missing)    m.has("a")    m.remove("a")    m.count
-//     for (let k in m) print(k, m[k])     `k in m`    len(m)    if (m)    print(m)
+//     for (let k in m) println(k, m[k])     `k in m`    len(m)    if (m)    println(m)
 // string keys are copied in (and freed with the map). other key types work when
 // they have `uint __hash__(K)` and `==` (or `bool key_eq(K, K)`).
 
@@ -316,7 +316,7 @@ template<K, V> bool remove(hashmap<K, V> & m, K key)
 
 // ---- set<T>: a hash set -----------------------------------------------------------------
 //     let s = ds.set<int>{}    s.add(3) (true when new)    s.has(3)    s.remove(3)    s.count
-//     for (let x in s) ...    `3 in s`    len(s)    if (s)    print(s)
+//     for (let x in s) ...    `3 in s`    len(s)    if (s)    println(s)
 //     a.union_with(b)    a.intersect_with(b)    a.subtract(b)    a.is_subset(b)
 // same rules as hashmap: string keys are copied in (and freed with the set); other
 // types need `uint __hash__(T)` and `==` (or `bool key_eq(T, T)`).

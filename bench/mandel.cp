@@ -21,6 +21,6 @@ int main()
             }
             count += it
         }
-    print(count)
+    println(count)
     return 0
 }

@@ -60,15 +60,15 @@ int main()
     let c0 = thread.spawn(consumer, 0)
     let c1 = thread.spawn(consumer, 1)
     thread.join(p); thread.join(c0); thread.join(c1)
-    print(f"consumed {consumed} in {eaten[0] + eaten[1]} items")     // 500500 in 1000
+    println(f"consumed {consumed} in {eaten[0] + eaten[1]} items")     // 500500 in 1000
 
     // try_lock: fails while held, works when free
     thread.lock(m)
     let t = thread.spawn(try_it, 0)
     thread.join(t)
-    print(f"try_lock while held: {got_it}")                          // false
+    println(f"try_lock while held: {got_it}")                          // false
     thread.unlock(m)
-    print(f"try_lock when free: {thread.try_lock(m)}")               // true
+    println(f"try_lock when free: {thread.try_lock(m)}")               // true
     thread.unlock(m)
 
     // id: every thread its own
@@ -76,7 +76,7 @@ int main()
     for (let i = 0; i < 3; i++) w[i] = thread.spawn(record_id, i)
     for (let i = 0; i < 3; i++) thread.join(w[i])
     let me = thread.id()
-    print(f"ids distinct: {ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2] && ids[0] != me && me > 0}")
+    println(f"ids distinct: {ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2] && ids[0] != me && me > 0}")
 
     // detach: right away (it may still run), and after it ended
     for (let i = 0; i < 8; i++) { let d = thread.spawn(count, i); thread.detach(d) }
@@ -86,5 +86,5 @@ int main()
     thread.detach(late)
     for (let i = 0; i < 4; i++) { let d = thread.spawn(count, i); thread.detach(d) } // reuses what the detached gave back
     while (__atomic_load(&ran) < 13) thread.yield()
-    print(f"detached threads ran: {__atomic_load(&ran)}")            // 13
+    println(f"detached threads ran: {__atomic_load(&ran)}")            // 13
 }

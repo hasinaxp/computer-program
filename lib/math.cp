@@ -230,7 +230,7 @@ float uniform(float lo, float hi) => lo + (hi - lo) * random()            // [lo
 // ---- bigint: arbitrary precision integers ------------------------------------------
 //     let a = math.big(2)    let b = math.big("123456789012345678901234567890")
 //     a + b   a - b   a * b   a / b   a % b   -a   (either side may be an int)
-//     == != < <= > >=    a += b    print(a)    f"{a}"    math.pow(a, 100)
+//     == != < <= > >=    a += b    println(a)    f"{a}"    math.pow(a, 100)
 //     a.clone()    a.to_int()    a.is_zero()    a.sign()    a.digits()    math.abs(a)
 //     math.divmod(a, b, q, r)
 // sign and magnitude, base 10^9 limbs (printing is cheap). frees its limbs when

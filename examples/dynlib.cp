@@ -11,13 +11,13 @@ int main()
     let lib = load_dynamic_lib(path)
     if (!lib)
     {
-        print(f"could not load {path}: {dynamic_error()}")
+        println(f"could not load {path}: {dynamic_error()}")
         return 1
     }
 
     let add = (extern fn(int, int) -> int)load_dynamic_func(lib, "add")
     let mul = (extern fn(int, int) -> int)load_dynamic_func(lib, "mul")
-    print(f"add(20, 22) = {add(20, 22)}")
-    print(f"mul(6, 7)   = {mul(6, 7)}")
+    println(f"add(20, 22) = {add(20, 22)}")
+    println(f"mul(6, 7)   = {mul(6, 7)}")
     return 0
 }

@@ -14,7 +14,7 @@ int main()
     let b = alloc(40)
     let nonzero = 0
     for (let i = 0; i < 40; i++) if (b[i] != '\0') nonzero++
-    print(f"reused: {old == (int)b}  nonzero bytes: {nonzero}")
+    println(f"reused: {old == (int)b}  nonzero bytes: {nonzero}")
 
     // every size class and the big path
     let total = 0
@@ -26,12 +26,12 @@ int main()
         total += n
         free(p)
     }
-    print(f"classes ok: {total}")
+    println(f"classes ok: {total}")
 
     let big = (int *)alloc(1 << 22)
     big[0] = 7
     big[(1 << 19) - 1] = 9
-    print(f"big: {big[0] + big[(1 << 19) - 1]}")
+    println(f"big: {big[0] + big[(1 << 19) - 1]}")
     free((char *)big)
 
     // std strings are fresh blocks: freeing them is fine
@@ -41,7 +41,7 @@ int main()
     let s4 = concat(s1, s3)
     let s5 = to_str("copy")
     let s6 = to_str(true)
-    print(f"{s1} {s2} {s3} {s4} {s5} {s6}")
+    println(f"{s1} {s2} {s3} {s4} {s5} {s6}")
     free(s1); free(s2); free(s3); free(s4); free(s5); free(s6)
 
     // a steady loop of f-strings, freed as it goes: memory stays flat
@@ -51,16 +51,16 @@ int main()
         let s = f"item {i:6} = {i * 2.5:.1} {i % 2 == 0} {(char)('a' + i % 26)}"
         sum += len(s)       // s is freed at the end of each iteration
     }
-    print(f"f-strings: {sum}")
+    println(f"f-strings: {sum}")
 
     point_t pt = {3, -4}
     let empty = ""
-    print(f"user type: {pt}")
-    print(f"empty: [{empty}] [{empty:3}] [{empty:-2}]")
+    println(f"user type: {pt}")
+    println(f"empty: [{empty}] [{empty:3}] [{empty:-2}]")
 
     free(null)
     let lit = "not from alloc"   // a literal written directly is a compile error
     free(lit)                     // through a variable: caught at run time
-    print("never printed")
+    println("never printed")
     return 0
 }

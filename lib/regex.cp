@@ -4,7 +4,7 @@
 //      import "regex"
 //      let re = regex.compile("(\\w+)@(\\w+)\\.com")
 //      let m = re.search("mail bob@example.com today")
-//      if (m) print(m.group(1), m.start(), m.end())      // bob 5 20
+//      if (m) println(m.group(1), m.start(), m.end())      // bob 5 20
 //
 //  the syntax is python's re (the common part):
 //      .  [abc]  [^a-z]  \d \w \s \D \W \S  \b \B  ^  $
@@ -25,7 +25,7 @@ struct _set { char bits[32] }
 // a compiled regex: compile() once, match many times. frees itself.
 struct pattern { ds.vector<_inst> prog; ds.vector<_set> sets; int groups }
 
-// one match: if (m), m.group(i), m.start(i), m.end(i), print(m)
+// one match: if (m), m.group(i), m.start(i), m.end(i), println(m)
 struct found
 {
     const char * text  // the string searched (borrowed)
@@ -407,7 +407,7 @@ bool full(pattern & p, const char * s)   // does the whole string match?
     return _next(mt, 0, m, true)
 }
 
-// every match, left to right: for (let m in re.matches(s)) print(m.start())
+// every match, left to right: for (let m in re.matches(s)) println(m.start())
 // it keeps its own copy of the pattern: regex.compile("x").matches(s) is fine
 struct match_iter { pattern own; _matcher mt; found cur; int from }
 match_iter matches(pattern & p, const char * s)

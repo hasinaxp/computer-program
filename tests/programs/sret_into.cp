@@ -21,10 +21,10 @@ int main()
     let fp = scale
     v3 g = fp(e, 3)                          // through a function value
     v3 h = e.scale(-1)                       // ufcs
-    print(sum(a), sum(b), sum(c), sum(d), sum(e), sum(g), sum(h))
+    println(sum(a), sum(b), sum(c), sum(d), sum(e), sum(g), sum(h))
     a = swap_xz(a)                           // reassigned: no in-place build, a stays whole
-    print(a.x, a.y, a.z)
+    println(a.x, a.y, a.z)
     a = mk(a.z, a.x, a.y) + a
-    print(a.x, a.y, a.z)
+    println(a.x, a.y, a.z)
     return 0
 }

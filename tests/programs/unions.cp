@@ -21,7 +21,7 @@ result<int> parse_digit(char c)
 
 result<int> two_digits(char * s)           // `?`: the error goes straight back
 {
-    defer print("  (two_digits done)")
+    defer println("  (two_digits done)")
     int a = parse_digit(s[0])?
     int b = parse_digit(s[1])?
     return ok(a * 10 + b)
@@ -54,26 +54,26 @@ describe(result<int> r) => match (r) { ok(v) => v, err(m) => -1 }
 int main()
 {
     shape shapes[4] = {circle(1.0), rect(2.0, 3.0), tri(4.0, 5.0), empty}
-    for (let s in shapes) print(area(s))
+    for (let s in shapes) println(area(s))
     shape c = circle(1.5)
     grow(c)
     shape r = rect(1.0, 1.0)
     grow(r)
-    print(area(c), area(r))
+    println(area(c), area(r))
 
-    print(describe(two_digits("42")), describe(two_digits("4x")))
+    println(describe(two_digits("42")), describe(two_digits("4x")))
     match (ratio("10"))
     {
-        ok(v)  => print(f"ratio {v}")
-        err(m) => print(f"error: {m}")
+        ok(v)  => println(f"ratio {v}")
+        err(m) => println(f"error: {m}")
     }
     match (ratio("x1"))
     {
-        ok(v)  => print(f"ratio {v}")
-        err(m) => print(f"error: {m}")
+        ok(v)  => println(f"ratio {v}")
+        err(m) => println(f"error: {m}")
     }
     int xs[4] = {5, 8, 13, 21}
     let at = find(xs, 4, 13)
-    print(match (at) { some(i) => i, none => -1 }, match (find(xs, 4, 7)) { some(i) => i, else => -1 })
+    println(match (at) { some(i) => i, none => -1 }, match (find(xs, 4, 7)) { some(i) => i, else => -1 })
     return 0
 }

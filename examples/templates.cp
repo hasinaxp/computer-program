@@ -31,17 +31,17 @@ int main()
 {
     stack_t<int> s = {0}
     for (let i = 1; i <= 5; i++) s.push(i * i)    // ufcs + template inference
-    print(f"popped {s.pop()} then {s.pop()}, {s.count} left")
+    println(f"popped {s.pop()} then {s.pop()}, {s.count} left")
 
     stack_t<char *> words = {0}                   // same template, new type
     words.push("beta")
     words.push("alpha")
-    print(words.pop())
-    print(words.pop())
+    println(words.pop())
+    println(words.pop())
 
     // max/min from std are templates too - and uint is a built in type
     uint big = 18446744073709551615u
-    print(f"max(3, 7) = {max(3, 7)}, min(2.5, 1.5) = {min(2.5, 1.5)}")
-    print(f"largest uint = {big}")
+    println(f"max(3, 7) = {max(3, 7)}, min(2.5, 1.5) = {min(2.5, 1.5)}")
+    println(f"largest uint = {big}")
     return 0
 }

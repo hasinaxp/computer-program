@@ -9,17 +9,17 @@ int main()
     vec2_t b = {1.0, 2.0}             // positional
 
     let c = a + b                     // operator overloading
-    print(f"c = ({c.x}, {c.y})")
+    println(f"c = ({c.x}, {c.y})")
 
-    print(f"|a| = {a.length()}")      // ufcs: any func(vec2_t&) is a method
+    println(f"|a| = {a.length()}")      // ufcs: any func(vec2_t&) is a method
 
     a.scale(2.0)                      // mutates a through the reference
-    print(f"a = ({a.x}, {a.y})")
+    println(f"a = ({a.x}, {a.y})")
 
     let p = &b
-    print(f"|b| = {p->length()}")     // ufcs through a pointer
+    println(f"|b| = {p->length()}")     // ufcs through a pointer
 
-    print(f"a == a is {a == a}")
+    println(f"a == a is {a == a}")
     return 0
 }
 
