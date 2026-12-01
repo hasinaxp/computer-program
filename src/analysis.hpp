@@ -44,6 +44,7 @@ enum { FL_FREED = 1, FL_MAYBE = 2, FL_HELD = 3 };
 struct flow_state_t
 {
     list_t<int> v;    // per variable id
+    list_t<int> b;    // per variable id: its borrow, (1 + source id) << 2 | 1 'S' / 2 'H' (0: none)
     bool        dead; // no path reaches here (after return / break / continue / exit)
 };
 
@@ -68,12 +69,25 @@ struct flow_t
     list_t<src_pos_t>   held_at; // per variable id: the alloc it holds
     bool                is_main;
     int                 base;    // names.count after the parameters
+    list_t<char>        kind;    // per variable id: 'P' a pointer, 'V' a value, 'R' a & parameter, 0 unknown
+    list_t<const char*> why;     // per variable id: how its borrow went bad
+    list_t<int>         walking; // ids a for-in is walking
 };
+
+template<typename T> static T & flow_at(list_t<T> & l, int id) { while (l.count <= id) push(l, T()); return l[id]; }
+static int  flow_src(flow_t & f, int id)  { return id < f.cur.b.count ? (f.cur.b[id] >> 2) - 1 : -1; } // -1: none
+static char flow_mode(flow_t & f, int id) { int m = id < f.cur.b.count ? f.cur.b[id] & 3 : 0; return m == 1 ? 'S' : m == 2 ? 'H' : 0; }
+static void flow_set_src(flow_t & f, int id, int src, char mode)
+{
+    flow_at(f.cur.b, id) = src < 0 ? 0 : (src + 1) << 2 | (mode == 'S' ? 1 : 2);
+}
 
 static void flow_copy(flow_state_t & to, const flow_state_t & from)
 {
     to.v.count = 0;
     for (int i = 0; i < from.v.count; i++) push(to.v, from.v.items[i]);
+    to.b.count = 0;
+    for (int i = 0; i < from.b.count; i++) push(to.b, from.b.items[i]);
     to.dead = from.dead;
 }
 
@@ -104,6 +118,8 @@ static void flow_merge(flow_state_t & into, const flow_state_t & from)
         }
         else flow_set(into, i, ((a ? a : b) & ~3) | FL_MAYBE);
     }
+    for (int i = 0; i < into.b.count; i++) // a borrow from different places on two paths: not followed
+        if (i >= from.b.count || into.b[i] != from.b.items[i]) into.b[i] = 0;
 }
 
 static bool flow_same(const flow_state_t & a, const flow_state_t & b)
@@ -112,10 +128,13 @@ static bool flow_same(const flow_state_t & a, const flow_state_t & b)
     int n = a.v.count > b.v.count ? a.v.count : b.v.count;
     for (int i = 0; i < n; i++)
         if ((i < a.v.count ? a.v.items[i] : 0) != (i < b.v.count ? b.v.items[i] : 0)) return false;
+    n = a.b.count > b.b.count ? a.b.count : b.b.count;
+    for (int i = 0; i < n; i++)
+        if ((i < a.b.count ? a.b.items[i] : 0) != (i < b.b.count ? b.b.items[i] : 0)) return false;
     return true;
 }
 
-static void flow_free_state(flow_state_t & s) { free(s.v.items); s.v = {}; }
+static void flow_free_state(flow_state_t & s) { free(s.v.items); s.v = {}; free(s.b.items); s.b = {}; }
 
 static int flow_lookup(flow_t & f, const char * name)
 {
@@ -151,6 +170,8 @@ static void flow_ident(flow_t & f, ast_node_t * n, bool freeing, bool loan = fal
     if (s && f.report)
     {
         bool maybe = (s & 3) == FL_MAYBE;
+        if (id < f.why.count && f.why[id])
+            error_at(n->pos, maybe ? "'%s' may be dangling (on some path): %s" : "'%s' is dangling: %s", n->name, f.why[id]);
         if (freeing)
             error_at(n->pos, maybe ? "double free: '%s' may already be freed (on line %d, on some path; "
                                      "set it to null after that free)"
@@ -273,6 +294,418 @@ static int flow_null_test(flow_t & f, ast_node_t * c, bool * in_then)
     return v ? flow_lookup(f, v->name) : -1;
 }
 
+// ---- borrows: pointers and views into a variable's storage --------------------
+//
+// a local *borrows* from v when it is set to &v, &v.f, &v[i], or to what a
+// call returns that points into its argument v: ds.view(v), v.slice(1, 3),
+// d.front(), m.get(k) (found from the callee's body: it returns a pointer or
+// a view built from that parameter). the borrow dangles when v's storage goes:
+//   - v is passed to a call that may move its storage: one that reallocates
+//     or frees a pointer field of it, or reassigns it, or passes it on to one
+//     that does (push, insert, reserve, a hashmap's set - not clear, pop, sort)
+//   - v is freed (free / realloc) when the borrow is a copy of its pointer
+//   - v's block ends while the borrow is still in scope
+// and using it after that, on any path, is an error. like the free tracking,
+// it is all decided from the tree: nothing runs at run time.
+
+// the name a call calls, and *shift = 1 for x.f(...) (x is argument 0)
+static const char * call_name(sema_t & sema, ast_node_t * call, int * shift)
+{
+    ast_node_t * c = call->children[0];
+    *shift = 0;
+    if (c->kind == AST_IDENT) return c->name;
+    if ((c->kind == AST_MEMBER || c->kind == AST_ARROW) && c->children.count)
+    {
+        ast_node_t * r = c->children[0];
+        if (r->kind == AST_IDENT)
+        {
+            const char * q = str_format("%s.%s", r->name, c->name); // ds.view(v): a module's function
+            if (strmap_find(sema.func_by_name, q)) return q;
+        }
+        *shift = 1;
+        return c->name;
+    }
+    return 0;
+}
+
+static int call_nargs(ast_node_t * call, int shift) { return call->children.count - 1 + shift; }
+
+static ast_node_t * call_arg(ast_node_t * call, int shift, int k)
+{
+    if (shift && k == 0) return call->children[0]->children[0];
+    ast_node_t * a = call->children[k + 1 - shift];
+    return a->kind == AST_NAMED_ARG ? 0 : a;
+}
+
+static bool same_base_name(const char * a, const char * b)
+{
+    a = bare_name(a); b = bare_name(b);
+    while (*a && *a == *b && *a != '<') { a++; b++; }
+    return (*a == 0 || *a == '<') && (*b == 0 || *b == '<');
+}
+
+static ast_node_t * strip_ref_const(ast_node_t * t)
+{
+    while (t && (t->kind == AST_TYPE_CONST || t->kind == AST_TYPE_REF)) t = t->children[0];
+    return t;
+}
+
+// the struct a type node names (through &, const and one *), or 0
+static ast_node_t * struct_of_type(sema_t & sema, ast_node_t * t)
+{
+    t = strip_ref_const(t);
+    if (t && t->kind == AST_TYPE_PTR) t = strip_ref_const(t->children[0]);
+    if (!t || t->kind != AST_TYPE_NAME) return 0;
+    for (int i = 0; i < sema.struct_srcs.count; i++)
+        if (sema.struct_srcs[i]->name && same_base_name(sema.struct_srcs[i]->name, t->name)) return sema.struct_srcs[i];
+    return 0;
+}
+
+static bool field_is_ptr(ast_node_t * st, const char * name)
+{
+    for (int i = 0; i < st->children.count; i++)
+    {
+        ast_node_t * fd = st->children[i];
+        if (fd->kind == AST_FIELD && fd->name && str_eq(fd->name, name) && fd->children.count)
+            return strip_ref_const(fd->children[0])->kind == AST_TYPE_PTR;
+    }
+    return false;
+}
+
+// a pointer, or a struct that holds pointers and owns nothing (no _on_destroy): data_view
+static bool is_view_type(sema_t & sema, ast_node_t * t)
+{
+    t = strip_ref_const(t);
+    if (!t) return false;
+    if (t->kind == AST_TYPE_PTR) return true;
+    ast_node_t * st = t->kind == AST_TYPE_NAME ? struct_of_type(sema, t) : 0;
+    if (!st) return false;
+    bool ptr = false;
+    for (int i = 0; i < st->children.count; i++)
+        if (st->children[i]->kind == AST_FIELD && field_is_ptr(st, st->children[i]->name)) ptr = true;
+    if (!ptr) return false;
+    for (int i = 0; i < sema.func_srcs.count; i++)
+    {
+        ast_node_t * fn = sema.func_srcs[i];
+        if (!fn->name || !str_eq(bare_name(fn->name), "_on_destroy")) continue;
+        ast_node_t * ps = func_params_node(fn);
+        if (ps->children.count && ps->children[0]->children.count
+            && struct_of_type(sema, ps->children[0]->children[0]) == st) return false; // owns its storage
+    }
+    return true;
+}
+
+// does some function `name` (with a body and a k-th parameter) pass test(fn, k)?
+// memoized per name and test
+template<typename F> static bool any_overload(sema_t & sema, strmap_t & memo, const char * name, int k, F test)
+{
+    const char * key = str_format("%s#%d", name, k);
+    if (int * m = strmap_find(memo, key)) return *m;
+    strmap_put(memo, key, 0); // recursion: no
+    const char * b = bare_name(name);
+    bool qualified = b != name, r = false;
+    for (int i = 0; i < sema.func_srcs.count && !r; i++)
+    {
+        ast_node_t * fn = sema.func_srcs[i];
+        if (fn->kind != AST_FUNC || !fn->name || fn->children.count < 3) continue;
+        if (qualified ? !str_eq(fn->name, name) : !str_eq(bare_name(fn->name), b)) continue;
+        if (k < func_params_node(fn)->children.count && test(fn, k)) r = true;
+    }
+    strmap_put(memo, key, r);
+    return r;
+}
+
+static strmap_t g_moves_memo, g_borrow_memo;
+static bool returns_borrow_of(sema_t & sema, const char * name, int k);
+
+// the variable (is_var) whose storage e points into, or whose pointer e copies.
+// *how: 'I' its value (p, p + 1), 'A' an address in it (&v[i]; *deref: through
+// [] or ->), 'M' a field's value (v.items, only when `members`), 'C' a call's
+// result that points into it
+template<typename V> static ast_node_t * borrow_of(sema_t & sema, ast_node_t * e, V is_var,
+                                                   char * how, bool * deref, bool members)
+{
+    *deref = false;
+    for (;;)
+    {
+        while (e->kind == AST_CAST && e->children[0]->kind == AST_TYPE_PTR) e = e->children[1];
+        switch (e->kind)
+        {
+            case AST_IDENT: *how = 'I'; return is_var(e->name) ? e : 0;
+            case AST_UNOP:
+            {
+                if (!str_eq(e->op, "&")) return 0;
+                ast_node_t * x = e->children[0];
+                while (x->kind == AST_MEMBER || x->kind == AST_ARROW || x->kind == AST_INDEX)
+                {
+                    if (x->kind != AST_MEMBER) *deref = true;
+                    x = x->children[0];
+                }
+                *how = 'A';
+                return x->kind == AST_IDENT && is_var(x->name) ? x : 0;
+            }
+            case AST_MEMBER: case AST_ARROW:
+            {
+                if (!members) return 0;
+                ast_node_t * x = e;
+                while (x->kind == AST_MEMBER || x->kind == AST_ARROW) x = x->children[0];
+                *how = 'M';
+                return x->kind == AST_IDENT && is_var(x->name) ? x : 0;
+            }
+            case AST_BINOP:
+                if (!str_eq(e->op, "+") && !str_eq(e->op, "-")) return 0;
+                if (ast_node_t * r = borrow_of(sema, e->children[0], is_var, how, deref, members)) return r;
+                e = e->children[1];
+                continue;
+            case AST_TERNARY:
+                if (ast_node_t * r = borrow_of(sema, e->children[1], is_var, how, deref, members)) return r;
+                e = e->children[2];
+                continue;
+            case AST_CAST: // data_view<T>{v.items, n}
+                if (e->children[1]->kind != AST_INIT_LIST) return 0;
+                e = e->children[1];
+                continue;
+            case AST_INIT_LIST: case AST_TUPLE_LIT:
+                for (int i = 0; i < e->children.count; i++)
+                {
+                    ast_node_t * c = e->children[i];
+                    if (c->kind == AST_INIT_ITEM) c = c->children[0];
+                    if (ast_node_t * r = borrow_of(sema, c, is_var, how, deref, members)) return r;
+                }
+                return 0;
+            case AST_CALL:
+            {
+                int shift;
+                const char * name = call_name(sema, e, &shift);
+                if (!name) return 0;
+                for (int k = 0; k < call_nargs(e, shift); k++)
+                {
+                    ast_node_t * a = call_arg(e, shift, k);
+                    char h; bool d;
+                    ast_node_t * r = a ? borrow_of(sema, a, is_var, &h, &d, members) : 0;
+                    if (r && returns_borrow_of(sema, name, k)) { *how = 'C'; return r; }
+                }
+                return 0;
+            }
+            default: return 0;
+        }
+    }
+}
+
+static void collect_kind(ast_node_t * n, int kind, list_t<ast_node_t*> & out)
+{
+    if (n->kind == AST_LAMBDA || n->is_lambda) return;
+    if (n->kind == kind) push(out, n);
+    for (int i = 0; i < n->children.count; i++) collect_kind(n->children[i], kind, out);
+}
+
+// does fn return a pointer or view into its k-th parameter (or a copy of it)?
+static bool returns_borrow(sema_t & sema, ast_node_t * fn, int k)
+{
+    if (!is_view_type(sema, fn->children[0])) return false;
+    list_t<const char*> vars = {};
+    push(vars, func_params_node(fn)->children[k]->name);
+    auto is_var = [&](const char * n) { return name_in(vars, n); };
+    list_t<ast_node_t*> decls = {}, rets = {};
+    collect_kind(func_body_node(fn), AST_VAR, decls);
+    collect_kind(func_body_node(fn), AST_RETURN, rets);
+    char how; bool deref;
+    for (int pass = 0; pass < 3; pass++) // let d = view(v); return d
+        for (int i = 0; i < decls.count; i++)
+        {
+            ast_node_t * init = decls[i]->children.count ? decls[i]->children[decls[i]->children.count - 1] : 0;
+            if (init && !is_type_node(init) && !name_in(vars, decls[i]->name)
+                && borrow_of(sema, init, is_var, &how, &deref, true)) push(vars, decls[i]->name);
+        }
+    bool r = false;
+    for (int i = 0; i < rets.count && !r; i++)
+        for (int j = 0; j < rets[i]->children.count && !r; j++)
+            r = borrow_of(sema, rets[i]->children[j], is_var, &how, &deref, true) != 0;
+    free(vars.items); free(decls.items); free(rets.items);
+    return r;
+}
+
+static bool returns_borrow_of(sema_t & sema, const char * name, int k)
+{
+    return any_overload(sema, g_borrow_memo, name, k, [&](ast_node_t * fn, int kk) { return returns_borrow(sema, fn, kk); });
+}
+
+static bool is_free_name(const char * name)
+{
+    return str_eq(bare_name(name), "free") || str_eq(bare_name(name), "realloc");
+}
+
+static bool moves_param(sema_t & sema, ast_node_t * fn, int k);
+
+static bool call_moves(sema_t & sema, const char * name, int k)
+{
+    if (is_free_name(name)) return k == 0;
+    return any_overload(sema, g_moves_memo, name, k, [&](ast_node_t * fn, int kk) { return moves_param(sema, fn, kk); });
+}
+
+// the variable argument a is (v, &v, (T *)v; for free also v.items), or 0
+static ast_node_t * call_arg_var(ast_node_t * a, bool freeing)
+{
+    while (a->kind == AST_CAST) a = a->children[1];
+    if (a->kind == AST_UNOP && str_eq(a->op, "&")) a = a->children[0];
+    if (freeing) while (a->kind == AST_MEMBER || a->kind == AST_ARROW) a = a->children[0];
+    return a->kind == AST_IDENT ? a : 0;
+}
+
+static bool body_moves(sema_t & sema, ast_node_t * n, const char * p, ast_node_t * st)
+{
+    if (n->kind == AST_LAMBDA || n->is_lambda) return false;
+    if (n->kind == AST_ASSIGN)
+    {
+        ast_node_t * l = n->children[0];
+        if (l->kind == AST_IDENT && str_eq(l->name, p)) return true;              // v = ...
+        if ((l->kind == AST_MEMBER || l->kind == AST_ARROW) && l->children[0]->kind == AST_IDENT
+            && str_eq(l->children[0]->name, p) && st && field_is_ptr(st, l->name)) return true; // v.items = ...
+    }
+    if (n->kind == AST_CALL)
+    {
+        int shift;
+        const char * name = call_name(sema, n, &shift);
+        for (int k = 0; name && k < call_nargs(n, shift); k++)
+        {
+            ast_node_t * a = call_arg(n, shift, k);
+            ast_node_t * v = a ? call_arg_var(a, is_free_name(name)) : 0;
+            if (v && str_eq(v->name, p) && call_moves(sema, name, k)) return true;
+        }
+    }
+    for (int i = 0; i < n->children.count; i++)
+        if (body_moves(sema, n->children[i], p, st)) return true;
+    return false;
+}
+
+// may fn move the storage its k-th parameter (a non-const & or *) refers to?
+static bool moves_param(sema_t & sema, ast_node_t * fn, int k)
+{
+    ast_node_t * param = func_params_node(fn)->children[k];
+    ast_node_t * t = param->children.count ? param->children[0] : 0;
+    if (!t || (t->kind != AST_TYPE_REF && t->kind != AST_TYPE_PTR)) return false;
+    if (t->children[0]->kind == AST_TYPE_CONST) return false;
+    return body_moves(sema, func_body_node(fn), param->name, struct_of_type(sema, t));
+}
+
+// what a declared variable is, from its type or initializer
+static char flow_kind_of(flow_t & f, ast_node_t * type, ast_node_t * init)
+{
+    while (type && type->kind == AST_TYPE_CONST) type = type->children[0];
+    if (type && is_type_node(type))
+        return type->kind == AST_TYPE_PTR ? 'P' : type->kind == AST_TYPE_REF ? 'R' : type->kind == AST_TYPE_FUNC ? 0 : 'V';
+    if (!init) return 0;
+    switch (init->kind)
+    {
+        case AST_FSTRING: case AST_NEW_ARRAY: return 'V'; // owns a block freed when its scope ends
+        case AST_STR_LIT: case AST_NULL_LIT: return 'P';
+        case AST_INIT_LIST: case AST_TUPLE_LIT: case AST_INT_LIT: case AST_FLOAT_LIT: case AST_BOOL_LIT: return 'V';
+        case AST_CAST: return init->children[0]->kind == AST_TYPE_PTR ? 'P' : 'V';
+        case AST_UNOP: return str_eq(init->op, "&") ? 'P' : 0;
+        case AST_IDENT: { int id = flow_lookup(f, init->name); return id >= 0 ? flow_at(f.kind, id) : 0; }
+        case AST_CALL:
+        {
+            if (flow_is_alloc(f, init)) return 'P';
+            int shift;
+            const char * name = call_name(*f.sema, init, &shift);
+            if (!name) return 0;
+            char k = 0;
+            for (int i = 0; i < f.sema->func_srcs.count; i++)
+            {
+                ast_node_t * fn = f.sema->func_srcs[i];
+                if (!fn->name || !str_eq(bare_name(fn->name), bare_name(name))) continue;
+                ast_node_t * rt = strip_ref_const(fn->children[0]);
+                if (!rt || name_in(fn->template_params, rt->name ? rt->name : "")) return 0; // T: anything
+                char c = rt->kind == AST_TYPE_PTR ? 'P' : rt->kind == AST_TYPE_NAME ? 'V' : 0;
+                if (k && c != k) return 0;
+                k = c;
+            }
+            return k;
+        }
+        default: return 0;
+    }
+}
+
+// what e borrows: *src its source variable, *mode 'S' or 'H', *how (see borrow_of)
+static bool flow_borrow(flow_t & f, ast_node_t * e, int * src, char * mode, char * how)
+{
+    bool deref;
+    ast_node_t * x = borrow_of(*f.sema, e, [&](const char * n) { return flow_lookup(f, n) >= 0; }, how, &deref, false);
+    if (!x) return false;
+    int id = flow_lookup(f, x->name);
+    char k = flow_at(f.kind, id);
+    int s = flow_src(f, id);
+    if (s >= 0 && (*how != 'A' || deref)) { *src = s; *mode = flow_mode(f, id); return true; } // through a borrow
+    if (*how == 'I')
+    {
+        if (k != 'P') return false; // a copy of a value borrows nothing
+        *src = id; *mode = 'H';
+        return true;
+    }
+    *src = id;
+    *mode = *how == 'A' && !deref ? 'S' : k == 'V' || k == 'R' ? 'S' : 'H';
+    return true;
+}
+
+// variable id now borrows from what e points into (or nothing)
+static void flow_set_borrow(flow_t & f, int id, ast_node_t * e)
+{
+    int src; char mode, how;
+    bool b = e && flow_borrow(f, e, &src, &mode, &how) && src != id;
+    flow_set_src(f, id, b ? src : -1, mode);
+    flow_at(f.why, id) = 0;
+}
+
+// variable id gets a new value: copies of its old pointer are not about it any more
+static void flow_new_value(flow_t & f, int id)
+{
+    for (int b = 0; b < f.cur.b.count; b++)
+        if (flow_src(f, b) == id && flow_mode(f, b) == 'H') f.cur.b[b] = 0;
+}
+
+// the borrows of variable src with a mode in `modes` dangle from here
+static void flow_invalidate(flow_t & f, int src, const char * modes, int line, const char * why)
+{
+    if (f.cur.dead) return;
+    for (int b = 0; b < f.cur.b.count; b++)
+        if (flow_src(f, b) == src && strchr(modes, flow_mode(f, b)))
+        {
+            flow_set(f.cur, b, line << 2 | FL_FREED);
+            flow_at(f.why, b) = why;
+        }
+}
+
+static const char * flow_name_of(flow_t & f, int id)
+{
+    for (int i = f.ids.count - 1; i >= 0; i--) if (f.ids[i] == id) return f.names[i];
+    return "?";
+}
+
+// after call n: the variables it may move the storage of (push(v), free(p))
+static void flow_call_moves(flow_t & f, ast_node_t * n)
+{
+    int shift;
+    const char * name = call_name(*f.sema, n, &shift);
+    if (!name || (n->children[0]->kind == AST_IDENT && flow_lookup(f, name) >= 0)) return;
+    bool freeing = is_free_name(name);
+    for (int k = 0; k < call_nargs(n, shift); k++)
+    {
+        ast_node_t * a = call_arg(n, shift, k);
+        ast_node_t * v = a ? call_arg_var(a, freeing) : 0;
+        int id = v ? flow_lookup(f, v->name) : -1;
+        if (id < 0 || !call_moves(*f.sema, name, k)) continue;
+        if (f.report && !f.cur.dead)
+            for (int w = 0; w < f.walking.count; w++)
+                if (f.walking[w] == id)
+                    error_at(n->pos, "%s() may move the items of '%s' while a 'for ... in %s' walks them "
+                             "(collect the changes and apply them after the loop)", bare_name(name), v->name, v->name);
+        flow_invalidate(f, id, freeing ? "H" : "SH", n->pos.line, freeing
+            ? str_format("it points into '%s', freed on line %d", v->name, n->pos.line)
+            : str_format("it points into '%s', whose items may have moved in %s() on line %d (get it again after that call)",
+                         v->name, bare_name(name), n->pos.line));
+    }
+}
+
 static void flow_expr(flow_t & f, ast_node_t * n)
 {
     switch (n->kind)
@@ -295,6 +728,18 @@ static void flow_expr(flow_t & f, ast_node_t * n)
                                  "on line %d, which was never freed (free it first)", lhs->name, s >> 2);
                     flow_set(f.cur, id, 0); // a new value: live
                     if (flow_is_alloc(f, n->children[1])) flow_hold(f, id, n->children[1]->pos);
+                }
+                if (id >= 0)
+                {
+                    flow_new_value(f, id);
+                    flow_set_borrow(f, id, n->children[1]);
+                }
+                else if (f.report) // a global: it outlives every local
+                {
+                    int src; char mode, how;
+                    if (flow_borrow(f, n->children[1], &src, &mode, &how) && mode == 'S' && flow_at(f.kind, src) != 'R')
+                        error_at(n->pos, "storing a pointer into '%s' in '%s' leaves it dangling: '%s' is gone "
+                                 "when this function returns", flow_name_of(f, src), lhs->name, flow_name_of(f, src));
                 }
             }
             else flow_expr(f, lhs);
@@ -366,6 +811,7 @@ static void flow_expr(flow_t & f, ast_node_t * n)
                     flow_loan(f, n->children[i]);
                 else flow_expr(f, a);
             }
+            flow_call_moves(f, n);
             return;
         }
         case AST_MATCH:
@@ -468,6 +914,9 @@ static void flow_stmt(flow_t & f, ast_node_t * n)
                 if (!is_type_node(n->children[i]) && n->children[i]->kind != AST_NOP) flow_expr(f, init = n->children[i]);
             flow_declare(f, n, 0, n->name);
             int id = flow_lookup(f, n->name);
+            flow_at(f.kind, id) = flow_kind_of(f, n->children.count && is_type_node(n->children[0]) ? n->children[0] : 0, init);
+            flow_new_value(f, id); // declared again (a loop's next turn)
+            flow_set_borrow(f, id, init);
             while (f.track.count <= id) push(f.track, (char)0);
             f.track[id] = 1; // a plain local: its block can be followed
             if (init && flow_is_alloc(f, init)) flow_hold(f, id, init->pos);
@@ -506,10 +955,17 @@ static void flow_stmt(flow_t & f, ast_node_t * n)
             flow_loop(f, n->children[1], n->children[3], n->children[2], n->children[1]->kind == AST_NOP);
             break;
         case AST_FOR_IN:
+        {
             for (int i = 0; i + 1 < n->children.count; i++) flow_expr(f, n->children[i]);
+            ast_node_t * over = n->children[0];
+            int walk = over->kind == AST_IDENT ? flow_lookup(f, over->name) : -1;
             flow_declare(f, n, 0, n->name);
+            flow_set_borrow(f, flow_lookup(f, n->name), 0);
+            if (walk >= 0) push(f.walking, walk);
             flow_loop(f, 0, n->children[n->children.count - 1], 0, false);
+            if (walk >= 0) f.walking.count--;
             break;
+        }
         case AST_SWITCH:
         {
             flow_expr(f, n->children[0]);
@@ -535,6 +991,15 @@ static void flow_stmt(flow_t & f, ast_node_t * n)
             break;
         }
         case AST_RETURN:
+            for (int i = 0; i < n->children.count; i++)
+            {
+                int src; char mode, how;
+                if (f.report && !f.cur.dead && flow_borrow(f, n->children[i], &src, &mode, &how)
+                    && how == 'C' && mode == 'S' && flow_at(f.kind, src) == 'V')
+                    error_at(n->children[i]->pos, "returning a view into '%s' leaves it dangling: '%s' is gone when "
+                             "this function returns (return a copy, e.g. to_vector / to_str)",
+                             flow_name_of(f, src), flow_name_of(f, src));
+            }
             for (int i = 0; i < n->children.count; i++) flow_expr(f, n->children[i]);
             if (!f.is_main) flow_leaks(f, 0, str_format("the return on line %d leaves it allocated", n->pos.line));
             f.cur.dead = true;
@@ -556,6 +1021,9 @@ static void flow_stmt(flow_t & f, ast_node_t * n)
         default: return;
     }
     if (!(f.is_main && mark <= f.base)) flow_leaks(f, mark, "it is still allocated when its block ends");
+    for (int i = mark; i < f.names.count; i++) // what points into these is dangling from here
+        flow_invalidate(f, f.ids[i], "S", n->pos.line, str_format("it points into '%s', whose block (line %d) has "
+                        "ended", f.names[i], n->pos.line));
     f.names.count = f.ids.count = mark;
 }
 
@@ -568,10 +1036,15 @@ static void analyze_function(sema_t & sema, ast_node_t * fn)
     f.is_main = fn->kind == AST_FUNC && fn->name && str_eq(fn->name, "main");
     ast_node_t * params = func_params_node(fn);
     for (int i = 0; i < params->children.count; i++)
-        flow_declare(f, params->children[i], 0, params->children[i]->name);
+    {
+        ast_node_t * pr = params->children[i];
+        flow_declare(f, pr, 0, pr->name);
+        flow_at(f.kind, flow_lookup(f, pr->name)) = flow_kind_of(f, pr->children.count ? pr->children[0] : 0, 0);
+    }
     f.base = f.names.count;
     flow_stmt(f, func_body_node(fn));
     free(f.track.items); free(f.held_at.items);
+    free(f.kind.items); free(f.why.items); free(f.walking.items);
     free(f.names.items); free(f.ids.items); free(f.id_of.keys); free(f.id_of.vals);
     flow_free_state(f.cur);
     free(f.loops.items);

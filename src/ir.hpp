@@ -760,15 +760,33 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             int idx_tmp = alloc_temp(g, 8);   // array index
 
             int elem_size = 0, count = 0;
+            int step = 1; // a..b counts up when a <= b, down when a > b: +1 / -1, or 0: decided at run time
             if (range) // for (let i in a..b)
             {
                 var = for_in_var(g, node, type_prim(TYPE_INT), &body, false);
-                type_t * st = gen_expr(g, node->children[0]);
-                if (!is_int_family(st)) error_at(node->pos, "range bounds must be integers");
-                emit_set_local(g, var->offset);
-                type_t * et = gen_expr(g, node->children[1]); // end, evaluated once
-                if (!is_int_family(et)) error_at(node->pos, "range bounds must be integers");
-                emit_set_local(g, end_tmp);
+                bool ka, kb;
+                int64_t ca = fold_const(*g.sema, node->children[0], &ka), cb = fold_const(*g.sema, node->children[1], &kb);
+                if (ka && kb) step = ca <= cb ? 1 : -1;
+                else step = 0;
+                for (int k = 0; k < 2; k++)
+                {
+                    type_t * t = gen_expr(g, node->children[k]); // each evaluated once, start first
+                    while (t->kind == TYPE_REF) t = t->inner;
+                    if (!is_int_family(unconst(t)))
+                        error_at(node->children[k]->pos, "range bounds must be integers (got '%s')", type_to_string(t));
+                    emit_set_local(g, k ? end_tmp : var->offset);
+                }
+                if (!step) // idx_tmp = a <= b ? 1 : -1
+                {
+                    emit_get_local(g, var->offset);
+                    emit_get_local(g, end_tmp);
+                    emit(g, IR_LE);
+                    emit(g, IR_PUSH_INT, 2);
+                    emit(g, IR_MUL);
+                    emit(g, IR_PUSH_INT, 1);
+                    emit(g, IR_SUB);
+                    emit_set_local(g, idx_tmp);
+                }
             }
             else // for (let x in arr): x is a reference to each element
             {
@@ -808,14 +826,14 @@ static void gen_stmt(genfn_t & g, ast_node_t * node)
             int counter = range ? var->offset : idx_tmp;
             emit(g, IR_LABEL, l_inc);
             emit_get_local(g, counter);
-            emit(g, IR_PUSH_INT, 1);
+            if (step) emit(g, IR_PUSH_INT, step); else emit_get_local(g, idx_tmp);
             emit(g, IR_ADD);
             emit_set_local(g, counter);
             emit(g, IR_LABEL, l_cond);
             emit_get_local(g, counter);
             if (range) emit_get_local(g, end_tmp);
             else emit(g, IR_PUSH_INT, count);
-            emit(g, IR_LT);
+            emit(g, !range || step == 1 ? IR_LT : step == -1 ? IR_GT : IR_NE);
             emit(g, IR_JNZ, l_body);
             emit(g, IR_LABEL, l_end);
             end_defers(g, dbase);

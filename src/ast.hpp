@@ -1035,6 +1035,24 @@ static ast_node_t * parse_switch(parser_t & p)
     return sw;
 }
 
+// a statement whose value is dropped and that can do nothing: `+ x`, `a == b`, `x`
+static bool expr_is_unused(ast_node_t * e)
+{
+    switch (e->kind)
+    {
+        case AST_INT_LIT: case AST_FLOAT_LIT: case AST_BOOL_LIT: case AST_NULL_LIT: case AST_STR_LIT:
+        case AST_IDENT: case AST_MEMBER: case AST_ARROW: case AST_SIZEOF:
+            return true;
+        case AST_UNOP:
+            return !str_eq(e->op, "++") && !str_eq(e->op, "--") && expr_is_unused(e->children[0]);
+        case AST_BINOP: // && and || run their right side conditionally: `ok && go()` is a statement
+            return !str_eq(e->op, "&&") && !str_eq(e->op, "||")
+                && expr_is_unused(e->children[0]) && expr_is_unused(e->children[1]);
+        default:
+            return false;
+    }
+}
+
 static ast_node_t * parse_statement(parser_t & p)
 {
     token_t & tok = cur(p);
@@ -1185,6 +1203,9 @@ static ast_node_t * parse_statement(parser_t & p)
 
     ast_node_t * n = make_node(AST_EXPR_STMT, pos);
     add_child(n, parse_expr(p));
+    if (expr_is_unused(n->children[0]))
+        error_at(pos, "expression result unused (a line starting with an operator begins a new statement: "
+                      "wrap a multi-line expression in ( ) or end the line with the operator)");
     end_statement(p);
     return n;
 }

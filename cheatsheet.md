@@ -193,6 +193,22 @@ buf = realloc(buf, 1024)
 
 The heap is thread safe once a second thread exists.
 
+Compile-time checks (no runtime cost): double free, use after free, leaks, and
+dangling borrows: a pointer or view into `v` (`&v[i]`, `ds.view(v)`, `v.slice(..)`)
+can't be used after `v` is moved (`push`, `insert`, `reserve`, `set`), freed, or
+out of scope, and can't be returned or stored in a global past `v`'s life.
+
+```c
+let p = &v[0]
+v.push(1)             // may reallocate
+println(*p)           // error: 'p' is dangling: it points into 'v', whose items may have moved in push()
+p = &v[0]             // fresh again
+
+for (let i in 0..5)   // 0 1 2 3 4
+for (let i in 5..0)   // 5 4 3 2 1: a > b counts down (end excluded)
+for (let i in lo..hi) // any integer variables; the direction is picked at run time
+```
+
 ---
 
 ## Generic helpers

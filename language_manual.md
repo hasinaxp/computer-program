@@ -356,7 +356,10 @@ Inside `(...)`, `[...]` and `{...}` initializer lists, newlines are ignored.
 
 Outside brackets:
 - **A binary operator at the start of a line ends the previous expression.**
-  The line `+ x` starts a new statement.
+  The line `+ x` starts a new statement, and since a statement whose value
+  is dropped and that does nothing (`+ x`, `a == b`, `x`) is an error
+  (*expression result unused*), the mistake doesn't compile. Wrap a
+  multi-line expression in `( )`, or end each line with the operator.
 - `(` (call), `[` (index) and postfix `++`/`--` must be on the same line as
   the expression they apply to. On a new line they start a new statement.
 - `.` and `->` member access **may** continue on the next line.
@@ -370,8 +373,12 @@ let total = (a                // inside ( ) newlines are ignored
              + b
              + c)             // 6
 
+let sum = a +                 // a trailing operator continues the expression
+          b                   // 3
+
 let oops = a
-    + b                       // a NEW statement (+b, evaluated and dropped): oops == 1
+    + b                       // error: expression result unused (+b is its own statement)
+a == b                        // error: the same (did you mean a = b?)
 
 let px = point
     .x                        // member access may continue on the next line
@@ -1205,12 +1212,28 @@ for (i in xs) ...                  // error: for-in needs the variable's type
   elements is a const reference; a named `T&` over them is an error (`const T&`).
 
 **`for (let i in a..b)`:**
-- the range's values are `int`s, so `i` is a value (`let i`, `int i`,
-  `float i`...; a reference is an error);
-- `b` is evaluated **once**, before the first iteration;
-- the loop runs while the hidden counter is `< b`, adding 1 after each
-  iteration (also on `continue`); `i` is a copy of it, so assigning to `i`
-  does not change the iteration.
+- `a` and `b` are any integer expressions: literals, variables of any
+  integer type (`int uint char byte int32 ...`, `const`, a `&` parameter),
+  enum members, calls. The values are `int`s, so `i` is a value (`let i`,
+  `int i`, `float i`...; a reference is an error);
+- `a` then `b` are evaluated **once**, before the first iteration;
+- the end is excluded, and the direction follows the bounds: `a <= b`
+  counts **up** (`a, a+1, ..., b-1`), `a > b` counts **down**
+  (`a, a-1, ..., b+1`); `a == b` runs no iterations. With two constants the
+  direction is fixed at compile time; otherwise it is picked once, before the
+  loop;
+- the hidden counter steps after each iteration (also on `continue`); `i` is
+  a copy of it, so assigning to `i` does not change the iteration.
+
+```c
+for (let i in 0..5) print(i)      // 0 1 2 3 4
+for (let i in 5..0) print(i)      // 5 4 3 2 1
+int lo = 2, hi = -2
+for (let i in lo..hi) print(i)    // 2 1 0 -1
+for (let i in hi..lo) print(i)    // -2 -1 0 1
+for (let i in n - 1..-1) a[i]     // n-1 down to 0: a reverse walk
+for (let c in BLUE..RED) print(c) // enum members: 2 1
+```
 
 **`for (decl x in arr)`:**
 - on a fixed-size array: its address is evaluated once, `x` is taken from
@@ -2599,6 +2622,69 @@ int main() {
     return 0
 }
 ```
+
+**Dangling pointers and views.** A local *borrows* from a variable `v`
+when it is set to `&v`, `&v.f`, `&v[i]`, a copy of `v`'s pointer (`let q =
+p + 1`), or what a call returns that points into `v`: `ds.view(v)`,
+`v.slice(1, 3)`, `d.front()`, `m.get(k)`. Which calls those are, and which
+calls *move* a container's storage, is read from the callee's body, so it
+works for your own types too:
+
+- a call **moves** `v` when it reallocates, frees or replaces a pointer
+  field of it, reassigns it, or passes it on to one that does: `push`,
+  `insert`, `reserve`, a hashmap's `set`, `push_back` / `push_front` move;
+  `clear`, `pop`, `remove_at`, `sort`, `reverse` don't;
+- a call **returns a borrow** of its argument when it returns a pointer, or
+  a struct holding pointers that owns nothing (no `_on_destroy`, like
+  `data_view`), built from that argument. `to_str(d)` and `to_vector(d)`
+  return copies, not borrows.
+
+The borrow dangles when `v` is moved by a call, freed (`free(p)`,
+`realloc(p, n)`), or its block ends, and using it after that **on any path**
+is an error. Taking it again (`p = &v[0]`) makes it fresh. Like the rest of
+9.5 this is all decided at compile time from the tree: nothing is added to
+the program.
+
+| Code | Error |
+|---|---|
+| `let p = &v[0]; v.push(x); *p` | 'p' is dangling: it points into 'v', whose items may have moved in push() on line N |
+| `let d = ds.view(s, n); free(s); d[0]` | 'd' is dangling: it points into 's', freed on line N |
+| `int * p; { int x = 3; p = &x } *p` | 'p' is dangling: it points into 'x', whose block (line N) has ended |
+| `return v.slice(0, 2)` (v a local vector) | returning a view into 'v' leaves it dangling: 'v' is gone when this function returns |
+| `g = &x` (g a global, x a local) | storing a pointer into 'x' in 'g' leaves it dangling |
+| `for (let x in v) v.push(x)` | push() may move the items of 'v' while a 'for ... in v' walks them |
+
+```c
+import "ds"
+
+ds.data_view<int> first2(ds.vector<int> & v) => v.slice(0, 2)  // fine: v is the caller's
+
+int main()
+{
+    let v = ds.vector<int>{}
+    for (let i in 0..5) v.push(i)
+
+    let d = v.slice(1, 4)        // borrows v's items
+    v.sort()                     // fine: sort keeps the buffer where it is
+    println(d)                   // [1, 2, 3]
+
+    let p = &v[0]
+    v.push(5)                    // may reallocate v's buffer
+    // println(*p)               // error: 'p' is dangling: ... moved in push() on line 13
+    p = &v[0]                    // take it again: fresh
+    println(*p)                  // 0
+
+    let w = to_str(ds.view("abc"))  // a copy, not a borrow: always fine
+
+    let cur = make_list()        // freeing a list while walking it is fine:
+    while (cur) { let nx = cur->next; free((char *)cur); cur = nx }  // nx is read first
+    return 0
+}
+```
+
+The check is conservative where it can't be sure: on two paths that borrow
+from different places it stops following the variable, and calls through a
+function value never move anything.
 
 ### 9.6 `const`
 
