@@ -348,7 +348,8 @@ submodule directory
     {
         if (all)
         {
-            let names = list(p)
+            let names = list(p)?
+            defer ds.free_all(names)
             for (let name in names)
             {
                 let sub = path.join(p, name)
@@ -359,14 +360,13 @@ submodule directory
                 else if (__windows() && m.is_directory) os_result(_rmdir(sub))?   // a directory link
                 else delete(sub)?
             }
-            ds.free_all(names)
         }
         return os_result(_rmdir(p))
     }
 
-    // the names in the directory (no "." or ".."), sorted; empty when p
-    // can't be read. fresh strings: ds.free_all(names) gives them back
-    ds.vector<char *> list(const char * p)
+    // the names in the directory (no "." or ".."), sorted. fresh strings:
+    // ds.free_all(names) gives them back
+    RESULT<ds.vector<char *>> list(const char * p)
     {
         ds.vector<char *> out = {}
         if (__windows())
@@ -376,7 +376,7 @@ submodule directory
             let w = __win_wide(pattern)
             let h = __wincall("FindFirstFileW", w, d)
             free(w)
-            if (h == -1) return out
+            if (h == -1) return ERR(os_error(__win_last_error()))
             for (;;)
             {
                 let name = __win_utf8(d + 44, -1)
@@ -389,12 +389,13 @@ submodule directory
         else
         {
             let fd = open(p, 65536, 0)                                 // O_RDONLY | O_DIRECTORY
-            if (fd < 0) return out
+            if (fd < 0) return ERR(os_error(fd))
             let buf = alloc(32768)
             for (;;)
             {
                 let n = syscall(217, fd, buf, 32768)                   // getdents64
-                if (n <= 0) break
+                if (n < 0) { free(buf); close(fd); ds.free_all(out); return ERR(os_error(n)) }
+                if (n == 0) break
                 for (let at = 0; at < n; at += _bytes(buf, at + 16, 2))
                 {
                     let name = buf + at + 19
@@ -405,30 +406,32 @@ submodule directory
             close(fd)
         }
         ds.sort(out, (char * a, char * b) => _before(a, b))
-        return out
+        return OK(out)
     }
 
     // every path below p (p/a, p/a/b, ...): each directory before what it
     // holds, sorted by name. symlinked directories are not entered.
     // ds.free_all(paths) gives the strings back
-    ds.vector<char *> walk(const char * p)
+    RESULT<ds.vector<char *>> walk(const char * p)
     {
         ds.vector<char *> out = {}
-        _walk(p, out)
-        return out
+        RESULT<int> r = _walk(p, out)
+        if (!r) { ds.free_all(out); return ERR(r.error()) }
+        return OK(out)
     }
 
-    void _walk(const char * p, ds.vector<char *> & out)
+    RESULT<int> _walk(const char * p, ds.vector<char *> & out)
     {
-        let names = list(p)
+        let names = list(p)?
+        defer ds.free_all(names)
         for (let name in names)
         {
             let sub = path.join(p, name)
             out.push(sub)
             metadata_t m
-            if (_stat(sub, false, m) == 0 && m.is_directory && !m.is_symlink) _walk(sub, out)
+            if (_stat(sub, false, m) == 0 && m.is_directory && !m.is_symlink) _walk(sub, out)?
         }
-        ds.free_all(names)
+        return OK(0)
     }
 
     // the working directory, a fresh string
@@ -661,7 +664,7 @@ submodule path
             let w = __win_wide(p)
             let h = __wincall("CreateFileW", w, 0, 7, 0, 3, 0x02000000, 0)   // FILE_FLAG_BACKUP_SEMANTICS: directories too
             free(w)
-            if (h == -1) return out
+            if (h == -1) return ERR(os_error(__win_last_error()))
             char out[8192]
             let n = __u32(__wincall("GetFinalPathNameByHandleW", h, out, 4096, 0))
             __wincall("CloseHandle", h)

@@ -277,7 +277,7 @@ Raw calls stay C style (negative errno): `syscall`, `open(path, flags, perm)`, `
 | `read(fd, buf, n)` / `write(fd, buf, n)` / `close(fd)` | raw; bytes moved or a negative error |
 | `seek(fd, offset, whence)` / `tell(fd)` | `SEEK_SET SEEK_CUR SEEK_END`; the new position or a negative error. `seek(fd, 0, SEEK_END)` is the size |
 | `files.exists(p)` `files.size(p)` `files.truncate(p, n = 0)` `files.delete(p)` `files.copy(a, b)` `files.move(a, b)` | the usual file operations, `RESULT`s but `exists` |
-| `files.directory.create(p, all = false)` `.remove(p, all = false)` `.exists(p)` `.list(p)` `.walk(p)` `.current()` `.set_current(p)` | directories: `list` / `walk` give a sorted `ds.vector<char *>` |
+| `files.directory.create(p, all = false)` `.remove(p, all = false)` `.exists(p)` `.list(p)` `.walk(p)` `.current()` `.set_current(p)` | directories: `list` / `walk` give a sorted `RESULT<ds.vector<char *>>` |
 | `files.path.join normalize absolute relative filename basename extension dirname` | path strings, fresh, no disk access |
 | `files.path.exists metadata permissions set_permissions is_file is_directory is_symlink symlink canonicalize` | what is at a path |
 | `files.temp_dir()` | fresh string: `$TMPDIR` or `/tmp` (windows: `GetTempPathW`), no trailing separator |

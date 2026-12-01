@@ -1,5 +1,6 @@
 // lib/files.cp: files, files.directory and files.path (linux)
 import "files"
+import "ds"
 int main()
 {
     let d = "build/files_api_dir"
@@ -25,6 +26,10 @@ int main()
     files.directory.set_current("build/files_api_dir")
     println(files.path.exists("a/x.txt"))
     files.directory.set_current(cwd)
+    println(files.directory.list("build/no/such"), files.directory.walk("build/no/such"))
+    let names = files.directory.list(d)
+    println(names.count, len(files.directory.list("build/no/such").or_else(ds.vector<char *>{})))
+    ds.free_all(names)
     println(files.directory.remove(d), files.directory.remove(d, true), files.path.exists(d))
     return 0
 }

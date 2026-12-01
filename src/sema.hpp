@@ -2051,7 +2051,8 @@ static void emit_call_arg(genfn_t & g, type_t * pt, ast_node_t * arg, bool ufcs_
         int tmp = alloc_temp_of(g, pt);
         addr_t at = { IR_LOCAL_ADDR, tmp, false, 0 };
         if (arg->kind == AST_INIT_LIST) { gen_init_target(g, pt, arg, arg->pos, at); emit(g, IR_LOCAL_ADDR, tmp); return; }
-        gen_expr(g, arg); // address of the struct (or T*)
+        type_t * vt = gen_expr(g, arg); // address of the struct (or T*)
+        if (wrapped_value(vt) && !is_wrapper(pt)) emit_unwrap(g, vt, arg->pos); // a RESULT<T> for a T: its value
         emit(g, IR_LOCAL_ADDR, tmp);
         emit(g, IR_COPY, type_size(pt));
         note_move(g, arg, pt);
@@ -2198,6 +2199,9 @@ static bool needs_drop(sema_t & sema, type_t * t)
         s->drop = s->dtor ? 2 : 1;
         for (int i = 0; i < s->fields.count && s->drop == 1; i++)
             if (needs_drop(sema, s->fields[i].type)) s->drop = 2;
+        for (int k = 0; s->is_union && k < s->variants.count && s->drop == 1; k++) // OK(ds.vector<..>)
+            for (int i = 0; i < s->variants[k].fields.count; i++)
+                if (needs_drop(sema, s->variants[k].fields[i].type)) s->drop = 2;
     }
     return s->drop == 2;
 }
@@ -2220,6 +2224,29 @@ static void emit_destroy(genfn_t & g, type_t * t, addr_t at)
         emit_set_local(g, p);
         emit_destroy(g, t->inner, addr_t{ IR_LOCAL_ADDR, p, true, 0 });
         emit(g, IR_JMP, l_top);
+        emit(g, IR_LABEL, l_end);
+        return;
+    }
+    if (t->strct->is_union) // the variant it holds (its tag, at offset 0, says which)
+    {
+        int l_end = new_label(g);
+        for (int k = 0; k < t->strct->variants.count; k++)
+        {
+            variant_info_t & v = t->strct->variants[k];
+            bool any = false;
+            for (int i = 0; i < v.fields.count; i++) any |= needs_drop(*g.sema, v.fields[i].type);
+            if (!any) continue;
+            int l_next = new_label(g);
+            emit_addr(g, at); emit(g, IR_LOAD, 8); emit(g, IR_PUSH_INT, k); emit(g, IR_EQ); emit(g, IR_JZ, l_next);
+            for (int i = v.fields.count - 1; i >= 0; i--)
+            {
+                addr_t f = at;
+                f.offset += v.fields[i].offset;
+                emit_destroy(g, v.fields[i].type, f);
+            }
+            emit(g, IR_JMP, l_end);
+            emit(g, IR_LABEL, l_next);
+        }
         emit(g, IR_LABEL, l_end);
         return;
     }
@@ -2259,6 +2286,7 @@ static void own_value(genfn_t & g, const char * name, src_pos_t pos)
 // a fresh value nobody else holds: a call's result, a T{...}, an operator's result
 static bool is_temporary(ast_node_t * n)
 {
+    if (n->kind == AST_POSTOP && (str_eq(n->op, "?") || str_eq(n->op, "unwrap"))) return true; // moved out of its RESULT
     return n->kind == AST_CALL || n->kind == AST_CAST || n->kind == AST_BINOP || n->kind == AST_TUPLE_LIT
         || (n->kind == AST_UNOP && (str_eq(n->op, "-") || str_eq(n->op, "~") || str_eq(n->op, "!")));
 }
@@ -2271,6 +2299,8 @@ static void note_move(genfn_t & g, ast_node_t * src, type_t * t)
     if (src->kind == AST_IDENT)
     {
         local_t * l = find_local(g, src->name);
+        if (!l && in_scope(src->name, [&](const char * n) { return strmap_find(g.sema->variant_by_name, n); }))
+            return; // NONE: a fresh value, like a call's
         if (!l || !l->alive)
             error_at(src->pos, "'%s' can't give its value away (it has _on_destroy, and '%s' is %s): "
                      "pass it by reference (T&)", src->name, src->name, l ? "a reference" : "a global");

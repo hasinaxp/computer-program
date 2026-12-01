@@ -1,0 +1,18 @@
+let 0
+ok no error
+kept 0
+error: not found not found
+err 0
+ignored 0
+4
+passed 0
+5
+moved 0
+6 7 8
+or_else / ? 0
+9
+none
+option 0
+no error
+assign 0
+15 15

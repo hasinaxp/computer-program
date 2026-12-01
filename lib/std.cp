@@ -93,7 +93,7 @@ char * __str__(ERROR e)
 bool operator==(ERROR a, ERROR b) => __mem_eq((char *)&a, (char *)&b, sizeof(ERROR))
 
 // the error of an ERR (OS(0), "no error", for an OK)
-template<T> ERROR error(RESULT<T> r) => match (r) { ERR(e) => e, else => OS(0) }
+template<T> ERROR error(const RESULT<T> & r) => match (r) { ERR(e) => e, else => OS(0) }
 
 // the value, or stop the program with the error
 template<T> T unwrap(RESULT<T> r)
@@ -108,18 +108,18 @@ template<T> T unwrap(OPTION<T> o)
     return o?
 }
 // the value, or `fallback` on an ERR / NONE
-template<T> T or_else(RESULT<T> r, T fallback) => match (r) { OK(v) => v, else => fallback }
+template<T> T or_else(RESULT<T> r, T fallback) { if (__bool__(r)) return r?; return fallback }
 // the value, or fallback for NONE
-template<T> T or_else(OPTION<T> o, T fallback) => match (o) { SOME(v) => v, else => fallback }
+template<T> T or_else(OPTION<T> o, T fallback) { if (__bool__(o)) return o?; return fallback }
 
 // if (r) / if (!r): did it work
-template<T> bool __bool__(RESULT<T> r) => match (r) { OK(_) => true, else => false }
-template<T> bool __bool__(OPTION<T> o) => match (o) { SOME(_) => true, else => false }   // if (o): is it SOME?
+template<T> bool __bool__(const RESULT<T> & r) => match (r) { OK(_) => true, else => false }
+template<T> bool __bool__(const OPTION<T> & o) => match (o) { SOME(_) => true, else => false }   // if (o): is it SOME?
 
 // printing: the value itself, "error: <message>", "none"
-template<T> char * __str__(RESULT<T> r) => match (r) { OK(v) => to_str(v), ERR(e) => f"error: {e}" }
+template<T> char * __str__(const RESULT<T> & r) => match (r) { OK(v) => f"{v}", ERR(e) => f"error: {e}" }
 // println(o): the value, or "none"
-template<T> char * __str__(OPTION<T> o) => match (o) { SOME(v) => to_str(v), NONE => to_str("none") }
+template<T> char * __str__(const OPTION<T> & o) => match (o) { SOME(v) => f"{v}", NONE => to_str("none") }
 
 // the compiler's checks: a RESULT / OPTION used as its value, or ignored
 char * __unwrap_result(char * r, char * where)

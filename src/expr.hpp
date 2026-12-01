@@ -1633,9 +1633,6 @@ static type_t * gen_variant(genfn_t & g, int vi, list_t<ast_node_t*> & args, ast
     emit_set_local(g, tmp);
     variant_info_t & v = info->variants[k];
     for (int i = 0; i < args.count; i++)
-        if (needs_drop(*g.sema, v.fields[i].type))
-            error_at(args[i]->pos, "a variant can't hold a value with _on_destroy (yet)");
-    for (int i = 0; i < args.count; i++)
         gen_init_target(g, v.fields[i].type, args[i], args[i]->pos, addr_t{ IR_LOCAL_ADDR, tmp + v.fields[i].offset, false, 0 });
     emit(g, IR_LOCAL_ADDR, tmp);
     return t;
@@ -1775,6 +1772,7 @@ static type_t * gen_try(genfn_t & g, ast_node_t * node)
 {
     type_t * ut;
     int subj = union_subject(g, node->children[0], "'?'", &ut);
+    note_move(g, node->children[0], ut); // x? uses x up: its value moves out, or its error is returned
     struct_info_t * u = ut->strct;
     type_t * rt = g.ret;
     if ((!rt || !is_union(rt)) && is_wrapper(ut)) // in main, say: an ERR / NONE stops the program

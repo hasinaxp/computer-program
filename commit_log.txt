@@ -1,27 +1,3 @@
-submodule blocks; files module (+ files.directory, files.path); seek / tell; drop print<fd> / println<fd> / write<fd>
-
-- print / write are stdout only, eprint / eprintln stderr only: the fd
-  templated forms are gone. eprint / eprintln are now variadic like print
-  (eprintln("error:", code)); any other fd takes the raw write(fd, buf, n).
-- new lib/files.cp (import "files"): the higher file api moved out of std
-  and renamed: files.read (was read_file), files.write (was write_file),
-  files.open(path, mode) (fopen style, RESULT<int>), files.temp_dir().
-- std keeps only the raw layer: open(path) / open(path, flags, perm), read,
-  write, seek, tell, close, the O_* flags, os_error / os_result.
-- examples/files.cp renamed to examples/file_io.cp (a file named files.cp
-  hides the module).
-- tests: variadic.cp and errors.cp import "files"; errors.txt line number.
-- docs: README, cheatsheet, manual (new files table + example in 8.7);
-  value template examples use log<level> instead of println<fd>.
-- new raw seek(fd, offset, whence) / tell(fd) with SEEK_SET / SEEK_CUR /
-  SEEK_END: the new position or a negative errno. linux: lseek (syscall 8);
-  windows: SetFilePointerEx through __wincall (fds 0-2 via GetStdHandle).
-  test: a line in variadic.cp. docs: cheatsheet, manual, README.
-- files.write / files.append(path, content, size = 0): size bytes (binary
-  safe), or up to the terminating 0 when 0. both share _put.
-- files.replace(path, old, new, all = false): llm edit tool style. old must
-  appear exactly once (NOT_FOUND missing, INVALID ambiguous or empty), all =
-  true replaces every one; OK(count). test lines in variadic.cp.
 
 submodule blocks
 - `submodule name { ... }` at a module's top level is the module
@@ -35,15 +11,14 @@ submodule blocks
   _private names. test: tests/programs/submodules.cp (+ mods/nested.cp).
 - a RESULT<T> / OPTION<T> with a struct T is now a plain value too:
   `let m = files.path.metadata(p)` is the struct (wrapped_value no longer
-  excludes structs; struct initializers unwrap). a variant still can't
-  hold a type with _on_destroy.
+  excludes structs; struct initializers and by-value arguments unwrap).
 
 files: more of it
 - files.exists, size, truncate(p, n = 0), delete, copy (bytes + mode), move
   (rename; EXDEV: copy + delete).
 - files.directory: create(p, all = false) (mkdir -p), remove(p, all =
-  false) (rm -r, links not followed), exists, list (sorted ds.vector of
-  names; empty on error), walk (every path below), current, set_current.
+  false) (rm -r, links not followed), exists, list (sorted names) and walk
+  (every path below) as RESULT<ds.vector<char *>>, current, set_current.
 - files.path: join, normalize, absolute, relative(p, base = null),
   filename, basename (no extension), extension (no dot), dirname,
   is_absolute, exists, metadata (files.metadata_t), permissions,
@@ -54,11 +29,18 @@ files: more of it
   truncate, chmod, symlink, getcwd, chdir, readlink); windows via kernel32
   (untested). test: tests/programs/files_api.cp (skipped on windows).
 
-doc comments everywhere
-- every public function / struct / define in lib/*.cp has a one line //
-  comment (above it, or trailing on one-liners) for editor hovers.
-- vscode-cp: indexes symbols inside submodule blocks (sym.sub), completes
-  files. / files.path. / path. inside the module, accepts dotted return
-  types (ds.vector<char *> f()), `submodule` keyword docs + grammar.
-- docs: manual 2.x (submodules), 8.7 (files tables), 8.10 (struct values);
-  README (submodules, files section); cheatsheet.
+
+tagged unions holding values with _on_destroy
+- RESULT<ds.vector<..>>, OPTION<T>, your own enums: a variant may hold a
+  value with _on_destroy (the "can't hold ... (yet)" error is gone).
+  needs_drop counts a union's variant fields; emit_destroy destroys the
+  variant its tag names.
+- taking the value out moves it: let / T v = r / by-value args unwrap and
+  note_move the source; `x?` note_moves its subject (the value moves out or
+  the error is returned); `?` / unwrap results count as temporaries.
+  payload-free variants (NONE) are fresh values, not globals.
+- std: error / __bool__ / __str__ take const RESULT<T>& / const OPTION<T>&
+  (they only look); or_else moves through `?`; printing a value uses an
+  f-string hole.
+- test: tests/programs/result_destroy.cp (a counting destructor through
+  let, kept, ignored, passed, moved, ?, or_else, OPTION, assignment).

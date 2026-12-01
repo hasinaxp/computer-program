@@ -14,4 +14,6 @@ b.tar.gz b.tar gz  a . /
 build/files_api_dir/a
 true error: not found
 true
+error: not found error: not found
+2 0
 error: directory not empty 0 false

@@ -1759,8 +1759,8 @@ println(math.pow(math.big(2), 100) % 1000007)  // temporaries are fine: a + b * 
 | `create(path, all = false)` | make it; `all` makes missing parents too and accepts an existing one (`mkdir -p`) |
 | `remove(path, all = false)` | remove an empty directory; `all` removes its contents first (symlinks not followed) |
 | `exists(path)` | `bool`: a directory is there |
-| `list(path)` | `ds.vector<char *>`: the names in it, sorted, no `.` / `..`; empty when it can't be read. `ds.free_all(v)` frees them |
-| `walk(path)` | `ds.vector<char *>`: every path below it (`path/a`, `path/a/b`), each directory before its contents |
+| `list(path)` | `RESULT<ds.vector<char *>>`: the names in it, sorted, no `.` / `..`. `ds.free_all(v)` frees them |
+| `walk(path)` | `RESULT<ds.vector<char *>>`: every path below it (`path/a`, `path/a/b`), each directory before its contents |
 | `current()` / `set_current(path)` | the working directory (a fresh string) / change it |
 
 `files.path`: the string functions return fresh strings and never touch
@@ -2657,7 +2657,22 @@ one) are untouched: no flags, no calls, no cost.
   `r` usable below.
 - **Fields, elements, references and globals can't give their value away**:
   moving out of them is an error; pass them by reference (`T&`).
-- Globals are never destroyed. A tagged union can't hold such a value yet.
+- Globals are never destroyed.
+- **Tagged unions** (`RESULT<T>`, `OPTION<T>`, your own enums with values)
+  can hold such a value: the union destroys the variant it holds. Taking
+  the value out moves it, so it is destroyed once: `let v = r`, `T v = r`,
+  `take(r)`, `r?` (which uses `r` up either way: the value moves out, or the
+  error is returned), `or_else(r, fallback)`. `if (r)`, `r.error()`,
+  `println(r)` and `match` only look (a match's names are references).
+
+```c
+RESULT<ds.vector<char *>> list(const char * dir) { ... return OK(out) }   // out moves in
+
+let names = files.directory.list(".")      // the vector itself: an error stops the program
+RESULT<ds.vector<char *>> r = files.directory.list("x")
+if (!r) println(r.error())                 // r still owns whatever it holds
+ds.vector<char *> v = r                    // moved out: r is used up
+```
 
 ```c
 struct file_t { int fd }
