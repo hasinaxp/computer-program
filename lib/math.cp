@@ -30,7 +30,7 @@ float _bitsf(int b)   => *(float *)&b
 
 // ---- roots and powers ------------------------------------------------------------
 
-float sqrt(float x) => x <= 0.0 ? 0.0 : __sqrt(x)   // one sqrtsd, correctly rounded
+float sqrt(float x) => __sqrt0(x)   // one sqrtsd, correctly rounded; 0 for x <= 0, without a branch
 // the cube root (negative for negative x)
 float cbrt(float x)
 {

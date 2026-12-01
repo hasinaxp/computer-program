@@ -366,6 +366,7 @@ static bool eval_unary(ir_op_t op, int64_t a, int64_t * out, int64_t arg = 0) //
         case IR_FSQRT:
         {
             double d = bits_f(a);
+            if (arg == 1 && d <= 0.0) { *out = 0; return true; } // the clamped form: +0
             if (!(d >= 0.0)) return false; // NaN result
             *out = f_bits(sqrt(d));
             return true;

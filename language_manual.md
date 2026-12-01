@@ -1995,6 +1995,7 @@ uint t0 = now()
 | `__atomic_add(ptr, v)` | atomically `*ptr += v` (`lock xadd`) and returns the old value. |
 | `__atomic_cas(ptr, expected, desired)` | atomically: if `*ptr == expected` it becomes `desired` (`lock cmpxchg`). Returns the old value, which is `expected` exactly when it swapped. |
 | `__sqrt(x)` | square root (`sqrtsd`): correctly rounded, NaN below zero. An integer argument converts to float. |
+| `__sqrt0(x)` | the same, but `+0` for `x <= 0` (a NaN stays a NaN), without a branch. This is `math.sqrt`. |
 | `__memcpy(dst, src, n)` | copy `n` bytes front to back (`rep movsb`); `void`. `n` must not be negative. |
 | `__memset(dst, byte, n)` | set `n` bytes to the low byte of `byte` (`rep stosb`); `void`. |
 | `__func_table()` | address of the embedded function table (11.4), or 0 if absent. |
@@ -2477,6 +2478,9 @@ whoever receives it owns.
 | `alloc(-1)`, `int[-4]` | negative size |
 | defining `alloc`, `free` or `realloc` yourself | part of the language's memory core |
 | `return` / `break` / `continue` / `defer` inside a defer | not allowed inside defer |
+| `let p = alloc(n)` ... `return` with `p` not freed | memory leak: 'p' is never freed: the return on line N leaves it allocated |
+| `{ let p = alloc(n); use(p) }` | memory leak: 'p' is never freed: it is still allocated when its block ends |
+| `let p = alloc(8); p = alloc(16)` | memory leak: assigning to 'p' loses the block it got from alloc on line N |
 
 **Every path is checked.** The compiler follows each local pointer through
 the function's branches and loops (`src/analysis.hpp`): at each point it is
@@ -2510,6 +2514,48 @@ function value, recursion), the call is allowed.
 
 Every function in your program is compiled and checked, even one nothing
 calls. Library functions are compiled only when used.
+
+**Leaks are refused too.** A local that receives `alloc(...)` *holds* that
+block until it is freed, or until its value goes anywhere at all: returned,
+assigned to another variable, stored in a field, an array or a global, put
+in an initializer, captured by a lambda, named in a `defer`, its address
+taken, or passed to a function that might keep it. Reading through it is
+only a loan: `p[i]`, `p->f`, `*p`, a comparison, and an argument for a
+pointer parameter the callee only reads (the same analysis as 6.9). A block
+that is still held where the variable can no longer be reached (a `return`,
+a `break` or `continue` out of its block, the end of its block, or an
+assignment over it) can never be freed, and the program doesn't compile.
+This costs nothing at run time: nothing is inserted, the leak just never
+gets built.
+
+```c
+int parse(char * text)
+{
+    let buf = alloc(256)
+    if (!text) return -1        // error: memory leak: 'buf' is never freed:
+    ...                         //        the return on line 4 leaves it allocated
+    free(buf)
+    return 0
+}
+
+for (let i in 0..n) {
+    let row = (int *)alloc(8 * w)   // error: ... still allocated when its block ends
+    total += sum(row, w)            // sum only reads row: a loan, not a new owner
+}
+
+let p = alloc(64)
+if (!p) return -1               // fine: p holds nothing on this path
+list.push(p)                    // fine: the list has it now
+```
+
+Three fixes, as the error says: `free` it on that path, write `defer free(p)`
+right after the `alloc`, or use `T[n]`, which is freed automatically. Only a
+certain leak is an error. A block held on one path and not on another
+(`if (c) p = alloc(8)`) is no longer followed, and neither is anything the
+walk can't see through (a call through a function value, a `T&` or template
+parameter). `main`'s own returns are exempt: the process ends there, and
+freeing first would be wasted work. A block inside a loop or an inner block
+of `main` is still checked.
 
 **Limits.** These are checks, not a proof. Memory can still be misused
 through raw pointers the compiler can't follow: a pointer cast to an
@@ -3162,9 +3208,27 @@ type inference reuses the code it generated (section 12), so compile time
 grows linearly with the size of an expression.
 
 1. **Inlining** (`src/inline.hpp`):
-   - Callees of up to 64 IR instructions are inlined, callees first, so
-     inlined bodies are themselves inlined.
-   - Recursion is never inlined.
+   - Functions are handled callees first. Once a function's own calls are
+     inlined it gets every IR pass of step 3 (except `evaluate`) right away,
+     so what its callers measure and paste is the cleaned-up body: a
+     by-value struct argument's copies are gone, constants are folded.
+   - A callee of up to 64 instructions is inlined; 128 when the call is
+     inside a loop of the caller. Addresses, constants and pops, the
+     operands of the stack IR, don't count.
+   - A function that returns from the middle of an expression (`f(x)? + 1`
+     passing an error up: more than the return value is on the stack) is
+     never inlined.
+   - Mutual recursion is never inlined. A small function that calls itself
+     (up to 40 instructions) gets its own body in place of those calls,
+     twice over, while the result stays under 420 instructions. `fib` then
+     holds three levels of the recursion and makes a real call for every
+     seventh `fib` it computes; the calls that remain are still calls to the
+     function, so any depth works as before.
+
+     ```c
+     int fib(int n) => n < 2 ? n : fib(n - 1) + fib(n - 2)
+     // fib(38): 0.19 s before, 0.09 s with the body unrolled into itself
+     ```
    - Arguments go to fresh slots. `ret` becomes a jump to the end, with the
      value left on the stack, so the stack depth after the body equals the
      depth after a call.
@@ -3187,6 +3251,19 @@ grows linearly with the size of an expression.
      address, is replaced by that value. This relies on the
      initialization-first fact in 12. A 1-byte load (a `bool` or `char`
      parameter) gets the low byte.
+   - `scalar copies` (`forward_copies`): a slot stored exactly once, with
+     the value just loaded from another local, reads that local instead and
+     loses its store. An inlined call's scalar arguments are exactly this.
+     Both must only ever be loaded and stored directly. It applies when the
+     source is itself written once (or is a parameter never written), or
+     when every read of the copy sits in the straight-line code after the
+     store, before the next label and the next store to the source.
+
+     ```c
+     uint rotr(uint x, uint n) => ((x >> n) | (x << (32u - n))) & 0xffffffffu
+     s1 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u)   // reads e's register six times:
+     e = d + t1                                       // no copies of e into argument slots
+     ```
    - `propagate`: flow-sensitive constant propagation over locals whose
      address is never taken. What each local holds is followed along every
      path; paths merging with different values, or a loop changing it, make
@@ -3279,8 +3356,18 @@ grows linearly with the size of an expression.
        the hottest first, weighted by loop depth.
      - Values whose live ranges don't overlap share a register. A range is
        extended over any loop it partly covers.
-     - Integers go to `rbx`, `r12`–`r15`; floats to `xmm4`–`xmm7` when no
-       call happens while they live, otherwise to `xmm8`–`xmm15`.
+     - Integers go to `r10` and `r9` when no call happens while they live
+       (nothing to save or restore; `r9` only in functions with fewer than
+       six argument words, since it carries the sixth), otherwise to `rbx`,
+       `r12`–`r15`. Floats go to `xmm4`–`xmm7` when no call happens while
+       they live, otherwise to `xmm8`–`xmm15`. Expression temporaries use
+       `rax rcx rdx rsi rdi r8`.
+   - `x & 0xffffffff` is `mov r32, r32`. `global[i]` keeps the index in the
+     address: `mov rcx, &global` then `[rcx + i*8]`.
+   - `math.sqrt` (`fsqrt 1` in the IR: 0 for x <= 0) is branch free:
+     `sqrt(max(0, x))` with `maxsd`, then the sign bit cleared so `-0`
+     gives `+0`. A NaN stays a NaN. Values waiting on the stack around a
+     call to it stay in their registers.
    - Rare operations (syscalls, `clone`, C calls, big copies) spill
      everything and reuse the `-O0` code.
    - Direct calls to functions taking register arguments (11.1) move the

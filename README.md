@@ -60,7 +60,8 @@ fib(30) = 832040
   struct (UFCS), without classes.
 - **Memory without a GC and without annotations:** `let s = f"..."` and
   `let a = int[n]` free themselves at the end of their block. The compiler
-  rejects double frees, use after free and dangling returns at compile time.
+  rejects double frees, use after free, dangling returns and leaked `alloc`
+  blocks at compile time, at no run time cost.
 - **Errors without ceremony:** functions that can fail return `RESULT`, but
   ignoring it is fine: the program stops with `file:line`. Use `?`, `or_else`
   or `if (r)` only where you care.
@@ -486,7 +487,9 @@ compiler places the frees and refuses the usual bugs:
 
 At compile time it rejects double frees, use after `free`, returning or
 storing a scoped value where it would dangle, freeing literals, arrays or
-`&x`, and handing a scoped value to a function that keeps or frees it.
+`&x`, handing a scoped value to a function that keeps or frees it, and
+leaving an `alloc` block unfreed where nothing can reach it any more (a
+`return`, the end of its block, an assignment over it).
 Every function in your program is checked, even one nothing calls. Details
 are in the manual, section 9.5.
 

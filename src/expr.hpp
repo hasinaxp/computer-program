@@ -327,13 +327,14 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
         emit(g, IR_ATOMIC, atomic_kind);
         return type_prim(TYPE_INT);
     }
-    if (str_eq(name, "__sqrt")) // sqrtsd: correctly rounded square root
+    bool sqrt0 = str_eq(name, "__sqrt0"); // 0 for x <= 0, branch free (math.sqrt)
+    if (sqrt0 || str_eq(name, "__sqrt")) // sqrtsd: correctly rounded square root
     {
-        if (args.count != 1) error_at(pos, "__sqrt takes 1 argument");
+        if (args.count != 1) error_at(pos, "%s takes 1 argument", name);
         type_t * t = gen_expr(g, args[0]);
-        if (!is_number(t)) error_at(args[0]->pos, "__sqrt needs a number");
+        if (!is_number(t)) error_at(args[0]->pos, "%s needs a number", name);
         emit_conversion(g, t, type_prim(TYPE_FLOAT));
-        emit(g, IR_FSQRT);
+        emit(g, IR_FSQRT, sqrt0 ? 1 : 0);
         return type_prim(TYPE_FLOAT);
     }
     if (str_eq(name, "__memcpy") || str_eq(name, "__memset")) // rep movsb / rep stosb

@@ -23,6 +23,9 @@
 //              stores at the top of an inlined body), and the value it
 //              stores is the same every time it runs.
 //
+//    scalar    a slot that is a copy of another local (an inlined call's
+//    copies    scalar argument) reads that local instead (forward_copies)
+//
 //    fold      constant folding: an operation on constants becomes its
 //              result, `x + 0`, `x * 1` and friends disappear, and a
 //              branch on a constant becomes a jump (or nothing). it runs
@@ -383,6 +386,103 @@ static bool forward_function(ir_t * ir, ir_func_t * fn)
         fn->code = out;
     }
     free(ok); free(stores); free(value); free(store_at); free(store_size); free(depth_at); free(st.items);
+    return any;
+}
+
+// ---- scalar copies -----------------------------------------------------------
+//
+// a slot t stored exactly once, with the value just loaded from another local
+// x (`local_addr x; load 8; local_addr t; store 8`), reads x instead and
+// loses its store. this is what an inlined call's scalar arguments are:
+// rotr(e, 6) pasted into a loop first copied e into a parameter slot.
+// both must only ever be loaded and stored directly, as 8 bytes. sound when
+//   - x is itself written once (or is a parameter never written): t's one
+//     store is its initialization, made while x is in scope, and x's value
+//     is what it was then for as long as that x lives; or
+//   - every read of t is in the straight-line code after the store, before
+//     the next label and the next store to x.
+static bool forward_copies(ir_func_t * fn)
+{
+    int n = fn->code.count, ns = fn->slots.count, np = fn->arg_words;
+    if (!ns) return false;
+    int nc = ns + np; // cells: the slots, then the parameter words
+    bool * ok      = (bool *)malloc((size_t)nc + 1);
+    int *  stores  = (int *)calloc((size_t)nc + 1, sizeof(int));
+    int *  loads   = (int *)calloc((size_t)nc + 1, sizeof(int));
+    int *  store_at = (int *)calloc((size_t)nc + 1, sizeof(int));
+    int64_t * flags = (int64_t *)calloc((size_t)nc + 1, sizeof(int64_t)); // of its loads; -1: they differ
+    for (int c = 0; c < nc; c++) ok[c] = true;
+
+    #define CELL_OF(off, exact) ([&]() -> int {                                       \
+        if ((off) < 0)                                                                \
+        {                                                                             \
+            int s_ = slot_index(fn, (off));                                           \
+            if (s_ < 0) return -1;                                                    \
+            exact = fn->slots[s_].offset == (off) && fn->slots[s_].size == 8;         \
+            return s_;                                                                \
+        }                                                                             \
+        int w_ = (int)((off) - 16) / 8;                                               \
+        if ((off) < 16 || w_ >= np) return -1;                                        \
+        exact = (off) == 16 + 8 * w_;                                                 \
+        return ns + w_; }())
+
+    for (int i = 0; i < n; i++)
+    {
+        ir_ins_t & ins = fn->code[i];
+        if (ins.op != IR_LOCAL_ADDR) continue;
+        bool exact = false;
+        int c = CELL_OF(ins.a, exact);
+        if (c < 0) continue;
+        ir_ins_t next = i + 1 < n ? fn->code[i + 1] : ir_ins_t{ IR_NOP, 0, 0 };
+        if (!exact || (next.op != IR_LOAD && next.op != IR_STORE) || next.a != 8 || (next.b & LD_F32)) { ok[c] = false; continue; }
+        if (next.op == IR_STORE) { stores[c]++; store_at[c] = i + 1; }
+        else
+        {
+            if (loads[c] && flags[c] != next.b) flags[c] = -1;
+            if (!loads[c]) flags[c] = next.b;
+            loads[c]++;
+        }
+    }
+
+    bool any = false;
+    for (int t = 0; t < ns; t++)
+    {
+        int i = store_at[t];
+        if (!ok[t] || stores[t] != 1 || !loads[t] || i < 3) continue;
+        ir_ins_t & src = fn->code[i - 3];
+        ir_ins_t & ld  = fn->code[i - 2];
+        if (src.op != IR_LOCAL_ADDR || ld.op != IR_LOAD || ld.a != 8 || ld.b != flags[t]) continue;
+        bool exact = false;
+        int64_t xoff = src.a, toff = fn->slots[t].offset;
+        int x = CELL_OF(xoff, exact);
+        if (x < 0 || x == t || !exact || !ok[x]) continue;
+        bool whole = x < ns ? stores[x] == 1 : stores[x] == 0;
+        if (!whole)
+        {
+            int seen = 0; // reads of t before x changes or paths merge
+            for (int k = i + 1; k + 1 < n && fn->code[k].op != IR_LABEL; k++)
+            {
+                if (fn->code[k].op != IR_LOCAL_ADDR) continue;
+                if (fn->code[k].a == xoff && fn->code[k + 1].op == IR_STORE) break;
+                if (fn->code[k].a == toff && fn->code[k + 1].op == IR_LOAD) seen++;
+            }
+            if (seen != loads[t]) continue;
+        }
+        for (int k = 0; k + 1 < n; k++)
+            if (fn->code[k].op == IR_LOCAL_ADDR && fn->code[k].a == toff && fn->code[k + 1].op == IR_LOAD)
+            {
+                fn->code[k].a = xoff;
+                loads[x]++;
+            }
+        fn->code[i - 1].op = IR_NOP; // the store left its value on the stack: so does nothing
+        fn->code[i].op = IR_NOP;
+        fn->code[i - 1].a = fn->code[i].a = fn->code[i].b = 0;
+        stores[t] = 0;
+        ok[t] = false;
+        any = true;
+    }
+    #undef CELL_OF
+    free(ok); free(stores); free(loads); free(store_at); free(flags);
     return any;
 }
 
@@ -1322,35 +1422,40 @@ static void reuse_values(ir_func_t * fn)
     }
 }
 
+// every pass over one function. `evaluate`: also run calls with constant
+// arguments at compile time (needs every function it may reach to have its
+// final, dense label ids: not yet the case while inlining)
+static void optimize_function(ir_t * ir, ir_func_t * fn, bool evaluate)
+{
+    cleanup_function(ir, fn);
+    // fold and forward feed each other: a folded initializer forwards
+    // into its uses, which fold in turn (chains: p -> q -> &x too)
+    for (int k = 0; k < 16; k++)
+    {
+        bool folded = fold_constants(fn);
+        bool forwarded = forward_function(ir, fn);
+        if (forward_copies(fn)) { forwarded = true; cleanup_function(ir, fn); }
+        bool known = propagate_constants(ir, fn);
+        if (evaluate && evaluate_calls(ir, fn)) known = true; // both passes must run
+        if (folded || known) cleanup_function(ir, fn);
+        if (!folded && !forwarded && !known) break;
+    }
+    fold_addresses(fn);
+    cleanup_function(ir, fn);
+    for (int k = 0; k < 4; k++) // each round can expose the next copy
+    {
+        int before = fn->code.count;
+        propagate_copies(ir, fn);
+        cleanup_function(ir, fn);
+        if (fn->code.count == before) break;
+    }
+    drop_dead_zeroing(ir, fn);
+    reuse_values(fn);
+    if (drop_dead_stores(fn)) cleanup_function(ir, fn);
+    compact_frame(fn);
+}
+
 static void optimize_program(ir_t * ir)
 {
-    for (int i = 0; i < ir->funcs.count; i++)
-    {
-        ir_func_t * fn = ir->funcs[i];
-        cleanup_function(ir, fn);
-        // fold and forward feed each other: a folded initializer forwards
-        // into its uses, which fold in turn (chains: p -> q -> &x too)
-        for (int k = 0; k < 16; k++)
-        {
-            bool folded = fold_constants(fn);
-            bool forwarded = forward_function(ir, fn);
-            bool known = propagate_constants(ir, fn);
-            if (evaluate_calls(ir, fn)) known = true; // both passes must run
-            if (folded || known) cleanup_function(ir, fn);
-            if (!folded && !forwarded && !known) break;
-        }
-        fold_addresses(fn);
-        cleanup_function(ir, fn);
-        for (int k = 0; k < 4; k++) // each round can expose the next copy
-        {
-            int before = fn->code.count;
-            propagate_copies(ir, fn);
-            cleanup_function(ir, fn);
-            if (fn->code.count == before) break;
-        }
-        drop_dead_zeroing(ir, fn);
-        reuse_values(fn);
-        if (drop_dead_stores(fn)) cleanup_function(ir, fn);
-        compact_frame(fn);
-    }
+    for (int i = 0; i < ir->funcs.count; i++) optimize_function(ir, ir->funcs[i], true);
 }

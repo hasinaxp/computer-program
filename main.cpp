@@ -17,8 +17,8 @@
 #include "src/ir.hpp"
 #include "src/compile_linux.hpp"
 #include "src/compile_windows.hpp"
-#include "src/inline.hpp"
 #include "src/optimize.hpp"
+#include "src/inline.hpp"
 
 static void usage()
 {

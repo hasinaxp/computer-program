@@ -660,6 +660,16 @@ static void gen_ins(codegen_t & cg, ir_func_t * fn, ir_ins_t & ins,
         case IR_FSQRT:
             x_pop_rax(cg);
             x_movq_xmm0_rax(cg);
+            if (ins.a == 1) // 0 for x <= 0: sqrt(max(0, x)), then the sign off (-0 gives +0)
+            {
+                B(OP_ESC, 0x57, MODRM_RR(XMM1, XMM1));               // xorps xmm1, xmm1
+                B(PFX_F2, OP_ESC, OP2_MAXSD, MODRM_RR(XMM1, XMM0));  // maxsd xmm1, xmm0 (a nan stays)
+                B(PFX_F2, OP_ESC, OP2_SQRTSD, MODRM_RR(XMM0, XMM1)); // sqrtsd xmm0, xmm1
+                x_movq_rax_xmm0(cg);
+                B(REX_W, OP_ESC, 0xBA, MODRM_RR(6, RAX), 63);        // btr rax, 63
+                x_push_rax(cg);
+                break;
+            }
             B(PFX_F2, OP_ESC, OP2_SQRTSD, MODRM_RR(XMM0, XMM0)); // sqrtsd xmm0, xmm0
             x_movq_rax_xmm0(cg);
             x_push_rax(cg);

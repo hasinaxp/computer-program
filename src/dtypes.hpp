@@ -348,6 +348,7 @@ enum ir_op_t
     IR_INLINE_END,
 
     IR_FSQRT,        // f -> sqrt(f)  (sqrtsd: correctly rounded, NaN below 0)
+                     //   a = 1: +0 for f <= 0 instead (math.sqrt), without a branch
     IR_MEMCOPY,      // [dst, src, n] -> dst   copy n bytes front to back (rep movsb)
     IR_MEMFILL,      // [dst, byte, n] -> dst  set n bytes to byte (rep stosb)
 

@@ -11,7 +11,7 @@ sh scripts/compile.sh > /dev/null
 flags=""
 while [ $# -gt 0 ] && [ "${1#-}" != "$1" ]; do flags="$flags $1"; shift; done
 names="$*"
-[ -z "$names" ] && names="loop fib sieve qsort mandel vec strings"
+[ -z "$names" ] && names="loop fib sieve qsort mandel vec strings tak binary_trees nbody matmul vm hashmap raytrace dijkstra wordfreq sha256 lz life nqueens expr kmeans"
 
 out=build/bench
 mkdir -p $out
@@ -32,10 +32,10 @@ measure()
     printf "%d.%03d %s" $((best / 1000)) $((best % 1000)) "$rss"
 }
 
-printf "%-8s %16s %16s %16s %16s %8s\n" bench "cpc$flags" "gcc -O0" "gcc -O1" "gcc -O2" "vs -O2"
+printf "%-12s %16s %16s %16s %16s %8s\n" bench "cpc$flags" "gcc -O0" "gcc -O1" "gcc -O2" "vs -O2"
 for n in $names; do
     ./cpc bench/$n.cp $flags -o $out/$n.cpc
-    for o in 0 1 2; do gcc -O$o -o $out/$n.O$o bench/$n.c; done
+    for o in 0 1 2; do gcc -O$o -o $out/$n.O$o bench/$n.c -lm; done
 
     expect=$($out/$n.O2)
     for b in cpc O0 O1; do
@@ -51,6 +51,6 @@ for n in $names; do
     set -- $(measure $out/$n.O1);  t1=$1; m1=$2
     set -- $(measure $out/$n.O2);  t2=$1; m2=$2
     ratio=$(awk "BEGIN { printf \"%.2fx\", $tc / ($t2 > 0 ? $t2 : 0.001) }")
-    printf "%-8s %8ss %6sK %8ss %6sK %8ss %6sK %8ss %6sK %8s\n" \
+    printf "%-12s %8ss %6sK %8ss %6sK %8ss %6sK %8ss %6sK %8s\n" \
         $n $tc $mc $t0 $m0 $t1 $m1 $t2 $m2 $ratio
 done

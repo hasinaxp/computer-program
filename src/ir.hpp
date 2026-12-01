@@ -1111,7 +1111,7 @@ static void gen_function(sema_t & sema, func_inst_t * inst)
         finish_function(g);
         return;
     }
-    analyze_function(inst->node); // use after free, double free (on every path)
+    analyze_function(sema, inst->node); // use after free, double free, leaks (on every path)
     gen_body(g, sema, inst, sema.ir->funcs[inst->index]);
 
     if (g.is_lambda && !g.ret) g.ret = type_prim(TYPE_VOID);

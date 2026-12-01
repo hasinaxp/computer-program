@@ -25,7 +25,7 @@
 //  `a[i]` becomes a single [rbp + i*8 - 80] operand.
 //
 //  Registers in a V_REG are either owned or viewed:
-//    - pool registers (rax rcx rdx rsi rdi r8 r9 r10) belong to exactly one
+//    - pool registers (rax rcx rdx rsi rdi r8) belong to exactly one
 //      stack entry, which may overwrite them.
 //    - rbp and the registers of promoted locals are only ever read through
 //      a view. before a promoted local is written, views of it are copied
@@ -87,14 +87,20 @@ static vval_t v_reg(int r, int64_t disp = 0)
 }
 
 // registers values may be allocated to (r11 is the spill scratch)
-static const int g_pool[] = { RAX, RCX, RDX, RSI, RDI, R8, R9, R10 };
+static const int g_pool[] = { RAX, RCX, RDX, RSI, RDI, R8 };
 static const int g_pool_count = sizeof(g_pool) / sizeof(g_pool[0]);
 
 // callee-saved registers locals are promoted into
 static const int g_saved_pool[] = { RBX, R12, R13, R14, R15 };
 static const int g_saved_pool_count = sizeof(g_saved_pool) / sizeof(g_saved_pool[0]);
 
-static bool is_pool(int r) { return r >= 0 && r != RBX && r != RSP && r != RBP && r != R11 && r < R12; }
+// caller-saved registers for integer locals whose life contains no call
+// (nothing to preserve, like xmm4..xmm7). r9 carries the 6th argument word,
+// so it is only used in functions with fewer
+static const int g_free_pool[] = { R10, R9 };
+static const int g_free_pool_count = sizeof(g_free_pool) / sizeof(g_free_pool[0]);
+
+static bool is_pool(int r) { return r >= 0 && r != RBX && r != RSP && r != RBP && r < R9; }
 
 // xmm0..xmm3 hold temporaries; xmm4..xmm7 hold float locals whose life
 // contains no call; xmm8..xmm15 hold float locals (preserved by every function)
@@ -621,10 +627,11 @@ static frame_plan_t plan_frame(opt_t & o)
         // the value lives, then the preserved xmm8..15
         bool call_free = calls_upto[last[best] + 1] == calls_upto[first[best]];
         int xfirst = call_free ? XMM_FREE_FIRST : XMM_SAVED_FIRST;
-        int npool = isf[best] ? 16 - xfirst : g_saved_pool_count;
+        int nfree = isf[best] || !call_free ? 0 : p.nparams < 6 ? 2 : 1;
+        int npool = isf[best] ? 16 - xfirst : nfree + g_saved_pool_count;
         for (int k = 0; k < npool; k++)
         {
-            int r = isf[best] ? XREG(xfirst + k) : g_saved_pool[k];
+            int r = isf[best] ? XREG(xfirst + k) : k < nfree ? g_free_pool[k] : g_saved_pool[k - nfree];
             bool clash = false;
             for (int c = 0; c < ncand && !clash; c++)
                 if (assigned[c] == r && first[c] <= last[best] && first[best] <= last[c]) clash = true;
@@ -1014,6 +1021,20 @@ static void gen_int_op(opt_t & o, ir_op_t op)
     }
     vval_t combined;
     if (op == IR_ADD && combine_add(a, b, &combined)) { vpush(o, combined); return; }
+    // global[i]: the symbol's address becomes the base of [base + i*scale + disp]
+    if (op == IR_ADD && (a.kind == V_SYM) != (b.kind == V_SYM))
+    {
+        vval_t & sym = a.kind == V_SYM ? a : b;
+        vval_t & off = a.kind == V_SYM ? b : a;
+        if (off.kind == V_REG && off.base == NO_REG && off.idx != NO_REG && sym.sym != fixup_t::FUNC_ABS64)
+        {
+            int base = alloc_reg(o, owned(off));
+            o_mov_sym(o, base, sym);
+            off.base = base;
+            vpush(o, off);
+            return;
+        }
+    }
     if ((op == IR_MUL || op == IR_SHL) && b.kind == V_IMM && a.kind == V_REG
         && a.idx == NO_REG && a.base != NO_REG && a.base != RSP)
     {
@@ -1063,6 +1084,7 @@ static void gen_int_op(opt_t & o, ir_op_t op)
             else { o_mov_ri(cg, R11, k, true); e_rr(cg, TWO(OP2_IMUL), true, r, R11); }
         }
         else if (op == IR_SHL || op == IR_SHR || op == IR_SAR) o_shift_ri(cg, shift_ext(op), r, (int)(k & 63));
+        else if (op == IR_AND && k == 0xFFFFFFFFll) e_rr(cg, OP_MOV_STORE, false, r, r); // mov r32, r32: the low half
         else if (fits_i32(k)) o_alu_ri(cg, alu_ext(op), r, (int32_t)k);
         else { o_mov_ri(cg, R11, k, true); e_rr(cg, alu_op(op), true, R11, r); }
         vpush(o, v_reg(r));
@@ -1760,7 +1782,16 @@ static void gen_ins_opt(opt_t & o, int i)
         {
             vval_t v = vpop(o);
             int x = to_xreg(o, v, 0);
-            o_sse_rr(cg, PFX_F2, OP2_SQRTSD, x, x);
+            if (ins.a == 1) // 0 for x <= 0: sqrt(max(0, x)), then the sign off (-0 gives +0)
+            {
+                int t = alloc_xreg(o, reg_bit(x));
+                o_xzero(cg, t);
+                o_sse_rr(cg, PFX_F2, OP2_MAXSD, t, x);   // t = 0 > x ? 0 : x  (a nan stays)
+                o_sse_rr(cg, PFX_F2, OP2_SQRTSD, x, t);
+                o_sse_rip(cg, PFX_F2, OP2_MOVSD_LOAD, t, const_pool(cg, 0x7FFFFFFFFFFFFFFFll));
+                o_sse_rr(cg, PFX_66, OP2_ANDPD, x, t);
+            }
+            else o_sse_rr(cg, PFX_F2, OP2_SQRTSD, x, x);
             vpush(o, v_xreg(x));
             break;
         }

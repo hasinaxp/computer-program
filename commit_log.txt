@@ -1,46 +1,67 @@
+benchmarks: project sized programs and a report generator
+- nine new cpc/gcc benchmark pairs in bench/: tak (tak + ackermann, call
+  heavy), binary_trees (millions of alloc'd nodes), nbody (structs + float),
+  matmul (700x700 i-k-j), vm (switch jump table bytecode interpreter),
+  hashmap (hand written open addressing table that grows), raytrace (structs
+  by value, operators, recursion, sqrt; 8 frames), dijkstra (400k node graph,
+  csr + binary heap) and wordfreq (ds.hashmap + ds.vector.sort against a
+  hand written c table + qsort). each prints a checksum gcc's must match.
+- scripts/run_benchmark.py: builds cpc, compiles every bench/<name>.cp with
+  its <name>.c (gcc -O0/-O1/-O2 by default, -lm), checks the outputs match,
+  runs each binary --runs times (best / median wall, user+sys cpu, max rss
+  via wait4) and writes report/bench_result.md: geometric mean summary, time
+  / memory / build time / size tables, a mermaid ratio chart and the outputs.
+  options: names, --runs, --cpc-flags, --gcc O2,O3, --out.
+- bench/run.sh: the new names, -lm for gcc, a wider name column.
+- six bigger benchmark pairs: sha256 (64 MiB + 200k chained digests, bit
+  ops on uint / uint32), lz (lz77 compressor + decompressor round trip over
+  24 MiB of text), life (game of life, 1024x1024 torus, 250 generations),
+  nqueens (bitmask n-queens n = 13 + a backtracking sudoku solver), expr
+  (generate, tokenize, recursive descent parse, constant fold and evaluate
+  3000 heap allocated syntax trees) and kmeans (300k 4-d points, k = 24).
 
-submodule blocks
-- `submodule name { ... }` at a module's top level is the module
-  "<module>.name" (nested blocks too). preprocess: pp_submodules strips the
-  header and closing brace and gives the block's tokens a source_file_t of
-  their own (module "files.path", parent = the enclosing file), registered
-  in g_modules so files.path.x / from "files" import path resolve; the short
-  name goes into the parent's imports. source_file_t.parent: name lookup
-  (sema in_scope / func_heads), imports (pp_qualify), macros and the
-  local-name-vs-module check walk up through it; a block sees its parent's
-  _private names. test: tests/programs/submodules.cp (+ mods/nested.cp).
-- a RESULT<T> / OPTION<T> with a struct T is now a plain value too:
-  `let m = files.path.metadata(p)` is the struct (wrapped_value no longer
-  excludes structs; struct initializers and by-value arguments unwrap).
+optimizer: bottom up inlining, self recursion, scalar copies, more registers
+(cpc / gcc -O2 over the 22 benchmarks: geometric mean 1.33x -> 1.13x, level
+with gcc -O1; fib 2.2x -> 1.1x, tak 1.9x -> 1.0x, raytrace 2.5x -> 1.5x,
+kmeans 2.8x -> 1.7x, sha256 1.8x -> 1.6x, binary_trees 0.78x -> 0.59x)
+- inline.hpp: a function is optimized as soon as its own calls are inlined
+  (inline_settle: own dense label ids, then optimize_function without
+  evaluate), so callers measure and paste the cleaned up body. the size
+  ignores local_addr / global_addr / push_int / pop. 64 instructions, 128
+  for a call inside a loop of the caller (loop scan per function, label
+  tables stamped per function).
+- inline_self: a function of up to 40 instructions that calls itself gets
+  its original body in place of those calls, two rounds, up to 420.
+- inline_rets_clean: a callee with a ret at any stack depth but 1 (a return
+  from the middle of an expression, `f(x)?`) is never inlined: it was a
+  latent "stack depth" internal error once bigger callees qualified.
+- optimize.hpp: optimize_function (optimize_program is a loop over it);
+  forward_copies: a slot stored once from a load of another local reads that
+  local (whole function when the source is single assignment, else up to the
+  next label / store to the source). main.cpp includes optimize before
+  inline.
+- codegen_opt.hpp: integer locals with no call in their life go to r10 / r9
+  (r9 only with fewer than 6 argument words), the temporary pool is rax rcx
+  rdx rsi rdi r8; `x & 0xffffffff` is mov r32, r32; symbol + index*scale
+  keeps the index in the address.
+- math.sqrt is `__sqrt0` (IR fsqrt with a = 1): maxsd + sqrtsd + sign bit
+  cleared, no branch, same results (+0 for x <= 0 and -0, nan stays). both
+  backends, eval_unary folds it.
+- test: tests/programs/opt_inline.cp.
 
-files: more of it
-- files.exists, size, truncate(p, n = 0), delete, copy (bytes + mode), move
-  (rename; EXDEV: copy + delete).
-- files.directory: create(p, all = false) (mkdir -p), remove(p, all =
-  false) (rm -r, links not followed), exists, list (sorted names) and walk
-  (every path below) as RESULT<ds.vector<char *>>, current, set_current.
-- files.path: join, normalize, absolute, relative(p, base = null),
-  filename, basename (no extension), extension (no dot), dirname,
-  is_absolute, exists, metadata (files.metadata_t), permissions,
-  set_permissions, is_file, is_directory, is_symlink, symlink,
-  canonicalize (linux: O_PATH + /proc/self/fd; windows:
-  GetFinalPathNameByHandleW).
-- linux via syscalls (stat/lstat, getdents64, mkdir, rmdir, unlink, rename,
-  truncate, chmod, symlink, getcwd, chdir, readlink); windows via kernel32
-  (untested). test: tests/programs/files_api.cp (skipped on windows).
-
-
-tagged unions holding values with _on_destroy
-- RESULT<ds.vector<..>>, OPTION<T>, your own enums: a variant may hold a
-  value with _on_destroy (the "can't hold ... (yet)" error is gone).
-  needs_drop counts a union's variant fields; emit_destroy destroys the
-  variant its tag names.
-- taking the value out moves it: let / T v = r / by-value args unwrap and
-  note_move the source; `x?` note_moves its subject (the value moves out or
-  the error is returned); `?` / unwrap results count as temporaries.
-  payload-free variants (NONE) are fresh values, not globals.
-- std: error / __bool__ / __str__ take const RESULT<T>& / const OPTION<T>&
-  (they only look); or_else moves through `?`; printing a value uses an
-  f-string hole.
-- test: tests/programs/result_destroy.cp (a counting destructor through
-  let, kept, ignored, passed, moved, ?, or_else, OPTION, assignment).
+compile time leak check (analysis.hpp)
+- a local that receives alloc(...) holds the block (FL_HELD) until it is
+  freed or its value goes anywhere: any use but p[i], p->f, *p, !p, a
+  compare, a condition, or an argument every same-named function takes as a
+  pointer it only reads (param_keep_code == 0). lambdas, defers and &p take
+  the variable out of the check for good; parameters, for-in and match
+  variables are never tracked.
+- still held at a return, a break / continue out of its block, the end of
+  its block, or an assignment over it: "memory leak: ..." at the alloc.
+  held on one path only: dropped. `if (!p)` / `p == null`: nothing held in
+  that branch. main's returns and its outermost block are exempt.
+- analyze_function takes the sema (for param_keep_code).
+- tests: tests/errors/leak_return / leak_scope / leak_overwrite /
+  leak_break, tests/programs/leaks_ok.cp (14 patterns that must compile).
+- manual 9.5 (leaks), 15 (inlining, scalar copies, registers), 8.8
+  (__sqrt0); README.
