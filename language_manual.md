@@ -178,8 +178,10 @@ int main()
 - **`match`** arms name union members bare or qualified:
   `circle(r) =>` and `geometry.circle(r) =>` both work.
 - **std** is always loaded and unprefixed (`print`, `len`, `alloc`, ...).
-  `lib/ds.cp`, `lib/math.cp`, `lib/regex.cp`, `lib/thread.cp`, `lib/net.cp`, `lib/time.cp`, `lib/process.cp`, `lib/pipe.cp`, `lib/signal.cp` are ordinary modules:
+  `lib/ds.cp`, `lib/math.cp`, `lib/regex.cp`, `lib/thread.cp`, `lib/net.cp`, `lib/web.cp`, `lib/time.cp`, `lib/process.cp`, `lib/pipe.cp`, `lib/signal.cp` are ordinary modules:
   `import "thread"` then `thread.spawn(f, 1)`, `m.lock()`.
+- **`cpc --manual net`** prints a library's top comment: an example and an
+  index of every public name. `cpc --manual` alone lists the libraries.
 - **Locals** can't take the name of a module imported in their file: pick
   another name or import it `as` something else.
 - Error messages and `--emit-ast` show a module's names qualified:
@@ -1938,6 +1940,120 @@ once the handler returns); handlers run on a thread of their own there.
 `send` to another process ends it with exit code `128 + sig`, as an unhandled
 signal would on Linux.
 
+`import "net"` (lib/net.cp) adds IPv4 TCP and UDP. A socket is an `int`:
+the helpers below take it, and `read`, `write` and `close` work on it too
+(Windows included). Every call that can fail returns a `RESULT`: the peer
+closing is `ERR(CLOSED)` (sending never raises SIGPIPE), a timeout
+`ERR(TIMEOUT)`, an unknown host `ERR(NOT_FOUND)`.
+
+| function | what |
+|---|---|
+| `net.tcp_listen(port, backlog = 16, host = "0.0.0.0")` | a listening socket; port 0: the kernel picks (`net.sock_port(fd)`) |
+| `net.tcp_accept(fd)` | block for a client: its socket |
+| `net.tcp_connect(host, port, timeout_ms = 0)` | a connected socket; `host` is a name or `"1.2.3.4"` |
+| `net.udp_bind(port = 0, host = "0.0.0.0")` | a udp socket |
+| `net.send_to(fd, host, port, s)` · `send_to(fd, addr, buf, n)` | one datagram |
+| `net.recv_from(fd, buf, n, from)` | one datagram into `buf`, its sender into `from` (a `net.address`) |
+| `net.send_all(fd, buf, n)` · `net.send_str(fd, s)` | all of it, however many writes that takes |
+| `net.recv(fd, buf, n)` | what arrives: `OK(0)` once the peer has closed |
+| `net.recv_exact(fd, buf, n)` | exactly n bytes (`CLOSED` if the peer stops early) |
+| `net.recv_line(fd)` · `net.recv_str(fd, max = 4096)` · `net.recv_all(fd)` | a line without `\n` / `\r\n`, one read, everything until close (fresh strings) |
+| `net.close_write(fd)` | done sending: the peer reads the end, this side can still read |
+| `net.set_timeout(fd, ms)` · `net.set_nodelay(fd)` | reads / writes give up with `TIMEOUT` (0: never) · Nagle off |
+| `net.wait_readable(fd, timeout_ms = -1)` | `OK(true)` once there is data / a client / a close, `OK(false)` on timeout |
+| `net.peer(fd)` · `net.local(fd)` · `net.sock_port(fd)` | a `net.address { ip, port }` (prints as `1.2.3.4:80`) · the local port |
+| `net.resolve(host)` · `net.parse_ip(s)` · `net.ip_str(ip)` | a name to an ip (an int: `0x7f000001` is 127.0.0.1) and back |
+| `net.reader_of(fd, size = 8192)` | a buffered `net.reader`: `read_line(max)`, `read_exact(buf, n)`, `read(buf, n)`, `read_all()`, `buffered()`; frees its buffer at scope exit (the socket stays open) |
+| `net.poll(fds, n, timeout_ms = -1)` | wait on many: `net.pollfd { fd, events, ready }` with `net.READ` / `net.WRITE`; `OK(how many are ready)` |
+| `net.set_blocking(fd, on)` · `set_keepalive` · `set_broadcast` · `set_option(fd, level, name, value)` | non-blocking calls fail with `TIMEOUT` instead of waiting · raw setsockopt |
+
+```c
+import "net"
+
+let s = net.tcp_connect("example.com", 80, 3000)   // a name, given up on after 3 s
+net.set_timeout(s, 5000)
+net.send_str(s, "HEAD / HTTP/1.0\r\nHost: example.com\r\n\r\n")
+println(net.recv_line(s))                         // HTTP/1.1 200 OK
+close(s)
+
+let srv = net.tcp_listen(8080)                    // a server
+for (;;)
+{
+    let c = net.tcp_accept(srv)
+    println(f"{net.peer(c)} says {net.recv_line(c)}")   // 127.0.0.1:50312 says hi
+    net.send_str(c, "bye\n")
+    close(c)
+}
+
+let u = net.udp_bind(9000)                        // udp: an echo
+char buf[1500]
+net.address from = {0}
+let n = net.recv_from(u, buf, 1500, from)
+net.send_to(u, from, buf, n)
+
+RESULT<int> r = net.tcp_connect("10.0.0.9", 22, 500)
+if (!r) println(r.error())                         // timed out / connection refused
+```
+
+```c
+net.reader rd = net.reader_of(c)                  // lines without a syscall per byte
+let status = rd.read_line()
+char hdr[16]
+rd.read_exact(hdr, 16)
+
+net.pollfd ps[2]                                  // one thread, many sockets
+ps[0].fd = srv;  ps[0].events = net.READ
+ps[1].fd = u;    ps[1].events = net.READ
+net.poll(ps, 2, 1000)
+if (ps[0].ready & net.READ) handle(net.tcp_accept(srv))
+```
+
+Names resolve without libc: a dotted quad, `localhost`, `/etc/hosts`, then
+a DNS query over UDP to the first `nameserver` in `/etc/resolv.conf` (two
+tries of 2 s); Windows asks winsock's `getaddrinfo`. Sockets are made
+close-on-exec, so a spawned child doesn't inherit them.
+
+`import "web"` (lib/web.cp) is HTTP/1.1 on top of net, in two submodules:
+`web.request`, the client, and `web.http_server`. `web` itself holds what
+both use. Plain http only: an `https://` url is `ERR(INVALID)` (no TLS).
+
+| function | what |
+|---|---|
+| `request.get(url, timeout_ms = 30000)` | a `request.response { status, reason, headers, body, size }`, whatever its status; `r.header(name)` (any case) is an `OPTION<char *>`; prints as `200 OK` |
+| `request.post(url, body, content_type = form)` · `request.send(method, url, body = null, headers = "", timeout_ms)` | other methods; `headers`: `"Name: value"` lines separated by `\n` |
+| `request.fetch(url)` | just the body (a fresh string); 404 is `NOT_FOUND`, 401 / 403 `DENIED`, other 4xx / 5xx `INVALID` |
+| `http_server.serve(port, handler, host = "0.0.0.0")` | answer every request, a thread per connection; returns only if it can't listen |
+| `http_server.handle_connection(fd, handler)` | the requests of one accepted connection (your own accept loop) |
+| `q.reply(status, body, content_type = "text/plain; charset=utf-8", headers = "")` · `q.reply_bytes(status, data, n, ...)` · `q.redirect(location, status = 302)` | answer an `http_server.req { method, path, query, headers, body, size, fd }` |
+| `q.param(name)` · `q.header(name)` | a decoded query parameter · a header (`OPTION<char *>`) |
+| `web.parse_url(s)` · `web.url_encode(s)` / `url_decode` · `web.query_value(query, name)` · `web.status_text(404)` | a `web.url { scheme, host, port, path }` · `%XX` · `a=1&b=2` lookup · `"Not Found"` |
+
+```c
+import "web"
+from "web" import request, http_server
+
+let r = request.get("http://example.com/")
+println(r, r.size, r.header("content-type"))          // 200 OK 1256 text/html
+println(request.fetch("http://example.com/missing"))   // error: not found
+
+void hello(http_server.req & q)
+{
+    if (str_eq(q.path, "/api")) { q.reply(200, q.body, "application/json"); return }
+    let name = or_else(q.param("name"), to_str("you"))
+    let s = f"hi {name}\n"
+    q.reply(200, s)
+    free(name)
+}                                         // no reply: the server answers 404
+
+int main() { http_server.serve(8080, hello) }   // curl 'localhost:8080/?name=web' -> hi web
+```
+
+The client follows up to 5 redirects (a 303, or a 301 / 302 after a POST,
+becomes a GET) and reads content-length, chunked and until-close bodies.
+The server keeps HTTP/1.1 connections alive, answers `Expect: 100-continue`,
+reads content-length and chunked bodies (over 16 MiB: 413), answers 400 to
+what isn't HTTP and drops a client idle for 30 s.
+
 `import "ds"` (lib/ds.cp, not part of std) adds the containers:
 
 | function | notes |
@@ -2132,7 +2248,7 @@ std returns a `RESULT` from:
 - files (`import "files"`): `files.read`, `files.write` (`OK(bytes written)`), the fopen-style `files.open(path, mode)`;
 - processes (`import "process"`): `process.spawn`, `process.spawn_io`, `process.output`, `process.wait`, `process.terminate`, `process.kill`, `process.exit_code`, `process.exec`;
 - pipes and signals: `pipe.try_create`, a pipe's `read` / `write` / `read_all` (`OPTION` from `read_line`), and every `signal.*` but `caught` and `name`;
-- net: `tcp_listen`, `tcp_accept`, `tcp_connect`, `sock_port`, `send_str`, and `recv_str` / `recv_all` (`CLOSED` when the peer has closed).
+- net: every `net.*` call but `ip_str` (`CLOSED` when the peer has closed, `TIMEOUT` after `set_timeout`, `NOT_FOUND` for an unknown host).
 
 The raw calls stay as in C, returning a negative errno: `syscall`,
 `open(path, flags, perm)`, `read`, `write` and `close`.

@@ -1,20 +1,27 @@
 // ============================================================================
-//  regex.cp - regular expressions
+//  regex.cp - regular expressions                             import "regex"
 //
-//      import "regex"
 //      let re = regex.compile("(\\w+)@(\\w+)\\.com")
 //      let m = re.search("mail bob@example.com today")
 //      if (m) println(m.group(1), m.start(), m.end())      // bob 5 20
+//      for (let x in re.matches(text)) println(x)
+//      println(regex.replace("\\d+", "a1b22", "#"))         // a#b#
 //
-//  the syntax is python's re (the common part):
+//  compile is_valid           a pattern (frees itself) / is the syntax right
+//  search(p, s, from)         the first match: found (if (m), println(m))
+//  test full                  any match / the whole string
+//  matches count              iterate over / count non overlapping matches
+//  replace(p, s, with)        every match replaced
+//  group start end            a match's group text and offsets (0: whole)
+//  test / replace also take the pattern as a string.
+//
+//  syntax is python's re (the common part):
 //      .  [abc]  [^a-z]  \d \w \s \D \W \S  \b \B  ^  $
 //      ( )  (?: )  a|b  * + ? {n} {n,} {,m} {n,m}  and lazy *? +? ?? {n,m}?
 //      (?i) at the very start: ignore case.   \n \t \r \. \\ ... escapes
-//  no backreferences. ^ and $ are the start and end of the whole string.
-//
-//  matching is backtracking over a small instruction list with a visited
-//  set (re2's "bit state"): it finds the match python would, and its time is
-//  at most pattern size * text length, never exponential.
+//  no backreferences; ^ and $ are the ends of the whole string. matching
+//  backtracks with a visited set: time at most pattern * text, never
+//  exponential.
 // ============================================================================
 import "ds"
 

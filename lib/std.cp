@@ -1,6 +1,23 @@
 // ============================================================================
 //  std.cp - the computer program standard library
 //
+//      let name = read_line()                          // a line of stdin
+//      let n = or_else(parse_int(name), 0)             // a RESULT: OK(42) or ERR
+//      println(f"[{n:6}] [{n:-6}] {n:04}", hex(n))     // [    42] [42    ] 0042 0x2a
+//      int k = parse_int("7")                          // used plainly: an ERR stops
+//
+//  errors     ERROR RESULT<T> OPTION<T> os_result os_error or_else unwrap error
+//             message assert exit
+//  memory     alloc allocate realloc free memcpy memmove memset memcmp mem_eq
+//             alloc_pages free_pages
+//  strings    len str_eq concat substr index_of contains starts_with ends_with
+//             replace trim to_lower to_upper (fresh strings: free them)
+//  numbers    to_str parse_int parse_float hex format(spec) min max abs clamp swap
+//  io         print println eprint eprintln putstr flush read_line
+//             raw: open read write close seek tell (a negative errno)
+//  system     argc arg system exit process_exit sleep_ms time_ms now
+//  dynamic    load_dynamic_lib load_dynamic_func dynamic_error
+//
 //  automatically included into every program. it is written in the language
 //  itself and talks to the linux kernel directly through syscall() - there is
 //  no libc anywhere underneath. on windows the same functions call win32

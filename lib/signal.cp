@@ -1,26 +1,24 @@
 // ============================================================================
-//  signal.cp - signals: run code on Ctrl-C, stop cleanly on SIGTERM, ...
+//  signal.cp - signals: Ctrl-C, SIGTERM, ...                  import "signal"
 //
-//      import "signal"
 //      void on_int(int sig) { println("bye") ; exit(130) }
 //      signal.register(signal.INT, on_int)    // a function the kernel calls
 //      signal.catch(signal.TERM)               // or just count them: no handler code
 //      while (!signal.caught(signal.TERM)) work()
 //
-//  register runs a handler the moment a signal comes: like C's signal(), it
-//  interrupts whatever the program was doing, so a handler should only set
-//  a flag, write() a message or exit() - not allocate or print, which may
-//  be halfway through on the same thread. catch / caught / wait need no
-//  handler at all, and are the safe way to react in the program's own time.
+//  HUP INT QUIT KILL USR1 USR2 PIPE ALRM TERM CHLD CONT STOP WINCH
+//  register(sig, handler)   run handler(sig) the moment it comes
+//  ignore restore           drop it / back to the default action
+//  catch caught(sig)        count it quietly / take the count (resets to 0)
+//  wait(sig)                block until it comes
+//  raise(sig) send(pid, sig) name(sig)
 //
-//  linux: rt_sigaction, with SA_RESTART (a read or a sleep in progress goes
-//  on after the handler). the crash signals (SEGV, FPE, BUS) stay std's:
-//  they print the crash trace.
-//  windows has no signals. a console's Ctrl-C arrives as INT, Ctrl-Break as
-//  QUIT, closing the window or logging off as TERM (windows then ends the
-//  program once the handler returns); the handler runs on a thread of its
-//  own. raise calls the handler directly (as C's raise does there), and
-//  send to another process ends it, as kill would.
+//  a handler interrupts the program like C's signal(): it should only set
+//  a flag, write() or exit(), not allocate or print. catch / caught / wait
+//  are the safe way. linux: rt_sigaction with SA_RESTART; SEGV, FPE, BUS
+//  stay std's (the crash trace). windows has no signals: Ctrl-C is INT,
+//  Ctrl-Break QUIT, closing the console TERM, on a thread of their own;
+//  send ends the other process.
 // ============================================================================
 
 define HUP   1     // the terminal went away

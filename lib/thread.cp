@@ -1,20 +1,22 @@
 // ============================================================================
-//  thread.cp - built in threading for the computer program language
+//  thread.cp - threads, mutexes and condition variables       import "thread"
 //
-//      import "thread"
+//      thread.mutex lk = {}
+//      int total = 0
+//      void add(int n) { lk.lock(); total += n; lk.unlock() }
+//      let a = thread.spawn(add, 1)
+//      let b = thread.spawn(add, 2)
+//      a.join(); b.join()                   // total == 3
 //
-//  real kernel threads via clone(2), joined and synchronized with futex(2).
-//  no runtime, no pthread - the compiler's __clone builtin does the delicate
-//  assembly part, everything else is ordinary code you can read right here.
+//  spawn(f, arg)   run f(arg) on a new thread; join waits for it, detach
+//                  lets it go (its memory is freed when it ends)
+//  yield id        give up the cpu / this thread's id
+//  mutex           lock unlock try_lock
+//  condition       wait(c, m) notify_one notify_all
 //
-//  a program linked with the C runtime (it declares an extern library) starts
-//  its threads through C's pthread_create instead, so C code they call has
-//  thread state of its own (errno, malloc's caches, stdio's locks).
-//
-//  on windows: CreateThread, joined by waiting on the thread's handle, and
-//  WaitOnAddress / WakeByAddressSingle in place of the futex. the compiler
-//  emits the thread's entry (__thread_entry: windows calls it with its own
-//  abi, it calls f(arg) with ours).
+//  linux: clone(2) and futex(2), no pthread. a program linked with the C
+//  runtime (it declares an extern library) uses pthread_create instead.
+//  windows: CreateThread, WaitOnAddress / WakeByAddress.
 // ============================================================================
 
 

@@ -1,22 +1,22 @@
 // ============================================================================
-//  pipe.cp - anonymous pipes: a one way byte channel with two ends
+//  pipe.cp - anonymous pipes: a one way byte channel          import "pipe"
 //
-//      import "pipe"
 //      let p = pipe.create()
 //      p.write("hello\n")
 //      p.close_write()
-//      println(p.read_all())          // hello
+//      println(p.read_line())         // hello
 //
-//  what is written to write_fd comes out of read_fd, in order. reading
-//  blocks until there is data, and gives the end of input (0 bytes, NONE,
-//  the text so far) once every write end is closed. hand an end to a child
-//  with process.spawn_io; process.output does that for you.
+//  pipe          { read_fd, write_fd } (-1 once closed)
+//  create        a new pipe (try_create: the RESULT instead of stopping)
+//  read write    read(p, buf, n), write(p, buf, n) / write(p, str)
+//  read_all      the text until every write end closes
+//  read_line     OPTION: NONE at the end of input
+//  close_read close_write close
 //
-//  linux: pipe2 with O_CLOEXEC, so a spawned child only gets the ends
-//  spawn_io gives it. windows: CreatePipe; the ends are file handles.
-//  writing to a pipe nobody reads any more is ERR(CLOSED) (on linux only
-//  once signal.ignore(signal.PIPE); by default SIGPIPE ends the program,
-//  as in C).
+//  reading blocks until there is data. hand an end to a child with
+//  process.spawn_io (process.output does it for you). linux: pipe2 with
+//  O_CLOEXEC; windows: CreatePipe. writing to a pipe nobody reads is
+//  ERR(CLOSED) (linux: only after signal.ignore(signal.PIPE)).
 // ============================================================================
 
 // a pipe's two ends: bytes written to write_fd come out of read_fd

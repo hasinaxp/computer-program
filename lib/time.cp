@@ -1,12 +1,22 @@
 // ============================================================================
-//  time.cp - dates, clocks and timers
+//  time.cp - dates, clocks and timers                         import "time"
 //
-//      import "time"
+//      println(time.now_utc())                          // 2026-09-18 12:30:00
+//      let t = time.timer_start()
+//      work()
+//      println(f"{t.elapsed_ms()} ms")
 //
-//  wall clock time is UTC (there is no timezone database here). the calendar
-//  math is howard hinnant's classic days<->civil algorithm, in plain .cp.
-//  works on both targets: linux uses clock_gettime, windows is translated to
-//  GetSystemTimeAsFileTime / GetTickCount64 by the compiler's syscall shim.
+//  time_unix time_unix_ms     wall clock: seconds / ms since 1970 (UTC)
+//  time_ns                    monotonic ns, for measuring
+//  datetime                   { year month day hour minute second }, println
+//  now_utc datetime_from_unix unix_from_datetime
+//  day_of_week (0 = sunday) weekday_name
+//  timer                      timer_start elapsed_ns elapsed_ms elapsed_s restart
+//  (sleep_ms and time_ms are std)
+//
+//  UTC only: no timezone database. the calendar math is howard hinnant's
+//  days <-> civil algorithm. linux: clock_gettime; windows: the compiler's
+//  syscall shim (GetSystemTimeAsFileTime / GetTickCount64).
 // ============================================================================
 
 

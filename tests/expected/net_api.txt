@@ -1,0 +1,15 @@
+167772415 error: invalid error: invalid error: invalid
+127.0.0.1 2130706433 3232235778 error: invalid
+true 127.0.0.1 true
+hello world
+abcd
+line one rest of it
+bye
+false
+error: timed out
+error: connection refused
+ping true false
+true 4 true
+error: timed out
+1 0 4
+2 true

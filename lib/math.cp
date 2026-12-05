@@ -1,14 +1,25 @@
 // ============================================================================
-//  math.cp - numbers beyond + - * /
+//  math.cp - numbers beyond + - * /                           import "math"
 //
-//      import "math"            math.sin(x)    math.PI    math.big("12345")
+//      println(math.sin(math.PI / 2), math.pow(2.0, 0.5))         // 1 1.414..
+//      math.seed(42); let d = math.rand_range(1, 7)              // a die roll
+//      let f = math.big(1)
+//      for (let i = 1; i <= 30; i++) f = f * i
+//      println(f, f.digits())                                      // 30! and 33
 //
-//  floats: constants, roots, powers, exp / log, rounding, trigonometry and
-//  hyperbolics, written over + - * / and sqrtsd (no libm); accurate to about
-//  1 ulp on the usual ranges (sin / cos lose precision past |x| ~ 1e6).
-//  integers: gcd, lcm. random numbers: xorshift64 (not for cryptography).
-//  bigint: arbitrary precision integers with the usual operators.
-//  min, max, abs, clamp and swap stay in std: they are generic.
+//  constants   PI TAU E SQRT2 LN2 LN10  inf() nan() is_nan is_inf
+//  roots       cbrt hypot      (sqrt is std)
+//  rounding    floor ceil trunc round fmod
+//  exp / log   exp log log2 log10 pow
+//  trig        sin cos tan asin acos atan atan2 sinh cosh tanh
+//  integers    gcd lcm
+//  random      seed rand (64 bits) random [0,1) rand_range [lo,hi) uniform
+//  bigint      big(int) big("123..")  + - * / % == < (also with int) clone
+//              divmod is_zero sign abs to_int pow digits, println / f"{b}"
+//
+//  floats are written over + - * / and sqrtsd (no libm), about 1 ulp on the
+//  usual ranges (sin / cos lose precision past |x| ~ 1e6). random is
+//  xorshift64: not for cryptography. min, max, abs, clamp, swap are std.
 // ============================================================================
 
 // ---- constants -------------------------------------------------------------------

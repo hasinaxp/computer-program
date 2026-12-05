@@ -4,6 +4,7 @@
 //  usage:
 //      cpc file.cp [-o out] [-O0] [--emit-tokens] [--emit-ast] [--emit-ir]
 //                  [--lib dir] [--no-std] [--check] [--stdin]
+//      cpc --manual [name]      a library's top comment (no name: the list)
 //
 //  pipeline (one header per stage, see src/):
 //      preprocess -> lex -> ast -> ir -> compile_linux (x86-64 ELF)
@@ -36,7 +37,58 @@ static void usage()
     printf("  --no-std           do not preload the standard library\n");
     printf("  --check            stop after type checking (no output file)\n");
     printf("  --stdin            read the main file's text from stdin (editors)\n");
+    printf("  --manual [name]    print a library's manual (e.g. net); no name: list them\n");
     exit(1);
+}
+
+// lib/<name>.cp in --lib's directory or next to cpc, or 0
+static FILE * open_lib(const char * lib_dir, const char * name)
+{
+    FILE * f = fopen(str_format("%s/%s.cp", lib_dir, name), "rb");
+    return f ? f : fopen(str_format("%s/lib/%s.cp", compiler_exe_dir(), name), "rb");
+}
+
+// --manual [name]: print a library file's top comment (between its first two
+// "// ====" lines) without the comment markers; no name: list the libraries
+static int manual(const char * lib_dir, const char * name)
+{
+    static const char * libs[] = { "std", "ds", "files", "math", "net", "pipe", "process",
+                                   "regex", "signal", "thread", "time", "web", 0 };
+    char line[1024];
+    if (!name)
+    {
+        printf("cpc --manual <name> shows a library's manual. libraries:\n\n");
+        for (int i = 0; libs[i]; i++)
+        {
+            FILE * f = open_lib(lib_dir, libs[i]);
+            if (!f) continue;
+            // the summary is the second line: "//  name.cp - what it does   import ..."
+            if (fgets(line, sizeof(line), f) && fgets(line, sizeof(line), f))
+            {
+                char * s = strstr(line, " - ");
+                char * e = s ? strstr(s + 3, "  ") : 0;
+                if (e) *e = 0;
+                else if (s) s[strcspn(s, "\r\n")] = 0;
+                printf("  %-8s %s\n", libs[i], s ? s + 3 : "");
+            }
+            fclose(f);
+        }
+        return 0;
+    }
+    FILE * f = open_lib(lib_dir, name);
+    if (!f) fatal("no library '%s' (cpc --manual lists them)", name);
+    int bars = 0;
+    while (bars < 2 && fgets(line, sizeof(line), f))
+    {
+        if (strncmp(line, "// ====", 7) == 0) { bars++; continue; }
+        if (!bars) continue;
+        const char * s = line;
+        if (strncmp(s, "//", 2) == 0) s += 2;
+        if (strncmp(s, "  ", 2) == 0) s += 2;
+        fputs(s, stdout);
+    }
+    fclose(f);
+    return 0;
 }
 
 static char * read_stdin()
@@ -60,7 +112,8 @@ int main(int argc, char ** argv)
     bool windows = false;
 #endif
     bool emit_tokens = false, emit_ast = false, emit_ir = false, no_std = false,
-         check = false, from_stdin = false;
+         check = false, from_stdin = false, show_manual = false;
+    const char * manual_of = 0;
 
     for (int i = 1; i < argc; i++)
     {
@@ -82,9 +135,15 @@ int main(int argc, char ** argv)
         else if (str_eq(argv[i], "--no-std"))      no_std = true;
         else if (str_eq(argv[i], "--check"))       check = g_check_only = true;
         else if (str_eq(argv[i], "--stdin"))       from_stdin = true;
+        else if (str_eq(argv[i], "--manual"))
+        {
+            show_manual = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') manual_of = argv[++i];
+        }
         else if (argv[i][0] == '-') usage();
         else in_path = argv[i];
     }
+    if (show_manual) return manual(lib_dir, manual_of);
     if (!in_path) usage();
     g_main_path = in_path;
     g_target_windows = windows; // std picks its os code with __windows()

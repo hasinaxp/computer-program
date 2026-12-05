@@ -24,6 +24,9 @@ from "geo" import shapes, area     // a submodule, a (re-exported) name
 import "."    import ".shapes"    import ".."   // relative, inside a package
 ```
 
+`cpc --manual` lists the standard libraries; `cpc --manual web` prints one's
+manual (an example and every public name).
+
 `_name` is private to its file, or to its package when it's in one.
 
 ## Builtins (in the compiler)
@@ -672,17 +675,26 @@ int main()
 
 ## import "net"
 
-IPv4 TCP; addresses are dotted quads (no DNS).
+IPv4 TCP and UDP; hosts are names (`/etc/hosts`, DNS) or dotted quads.
 
 | function | what |
 |---|---|
-| `net.tcp_listen(port, backlog = 16)` | listening fd (port 0: the kernel picks) |
-| `net.sock_port(fd)` | the local port (after `tcp_listen(0)`) |
+| `net.tcp_listen(port, backlog = 16, host = "0.0.0.0")` | listening fd (port 0: the kernel picks) |
 | `net.tcp_accept(fd)` | block for a client: the connection fd |
-| `net.tcp_connect(ip, port)` | connected fd |
-| `net.send_str(fd, s)` | write a whole string |
-| `net.recv_str(fd, max = 4096)` | one read as a fresh string; `CLOSED` once the peer has closed |
-| `net.recv_all(fd)` | read until the peer closes |
+| `net.tcp_connect(host, port, timeout_ms = 0)` | connected fd |
+| `net.udp_bind(port = 0, host = "0.0.0.0")` | udp fd |
+| `net.send_to(fd, host, port, s)` · `net.recv_from(fd, buf, n, from)` | one datagram (`from`: a `net.address`) |
+| `net.send_str(fd, s)` · `net.send_all(fd, buf, n)` | write all of it |
+| `net.recv(fd, buf, n)` · `net.recv_exact(fd, buf, n)` | what arrives (0: closed) · exactly n bytes |
+| `net.recv_line(fd)` · `net.recv_str(fd)` · `net.recv_all(fd)` | a line · one read · until close (fresh strings) |
+| `net.close_write(fd)` | done sending (the peer reads the end) |
+| `net.set_timeout(fd, ms)` · `net.set_nodelay(fd)` | `TIMEOUT` after ms · Nagle off |
+| `net.wait_readable(fd, ms = -1)` | data / client / close ready? (false on timeout) |
+| `net.peer(fd)` · `net.local(fd)` · `net.sock_port(fd)` | `net.address { ip, port }` · local port |
+| `net.resolve(host)` · `net.parse_ip(s)` · `net.ip_str(ip)` | name → ip int → `"1.2.3.4"` |
+| `net.reader_of(fd)` | buffered: `rd.read_line()` `rd.read_exact(buf, n)` `rd.read_all()` |
+| `net.poll(fds, n, ms = -1)` | many sockets: `net.pollfd { fd, events, ready }`, `net.READ` / `net.WRITE` |
+| `net.set_blocking(fd, on)` · `set_keepalive` · `set_broadcast` · `set_option` | options |
 
 All of these return a `RESULT` (see Errors): `let fd = net.tcp_listen(0)` is the fd, or stops the program.
 
@@ -692,11 +704,35 @@ Sockets are fds: `read`, `write` and `close` work on them (windows too).
 import "net"
 
 let fd = net.tcp_listen(0)
-let c = net.tcp_connect("127.0.0.1", net.sock_port(fd))
+let c = net.tcp_connect("localhost", net.sock_port(fd))
 let s = net.tcp_accept(fd)
-net.send_str(c, "ping")
-println(net.recv_str(s))                 // ping
+net.send_str(c, "ping\n")
+println(net.recv_line(s), net.peer(s))   // ping 127.0.0.1:41234
+char buf[64]
+net.set_timeout(s, 100)
+println(net.recv(s, buf, 64))            // error: timed out
 close(c); close(s); close(fd)
+```
+
+## import "web"
+
+HTTP/1.1 (no https): `web.request` is the client, `web.http_server` the server.
+
+| function | what |
+|---|---|
+| `request.get(url)` · `request.post(url, body, type)` · `request.send(method, url, body, headers)` | `request.response { status, reason, headers, body, size }`; `r.header(name)` |
+| `request.fetch(url)` | the body; 4xx / 5xx is an error |
+| `http_server.serve(port, handler)` | `void handler(http_server.req & q)`, a thread per connection |
+| `q.reply(status, body, type)` · `q.redirect(url)` · `q.param(name)` · `q.header(name)` | answer / read a request (`q.method q.path q.query q.body`) |
+| `web.parse_url` · `web.url_encode` / `url_decode` · `web.query_value` · `web.status_text` | shared helpers |
+
+```c
+import "web"
+from "web" import request, http_server
+
+println(request.fetch("http://example.com/"))
+void hi(http_server.req & q) => q.reply(200, "hi\n")
+http_server.serve(8080, hi)
 ```
 
 ## import "pipe"

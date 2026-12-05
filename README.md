@@ -135,6 +135,8 @@ picks what it produces:
 ./cpc prog.cp -o prog            # ELF for linux   (default on linux)
 ./cpc prog.cp --target windows   # PE for windows  (default on windows) -> a.exe
 ./cpc prog.cp -O0                # no optimization: a literal translation of the ir
+./cpc --manual                   # the standard libraries, one line each
+./cpc --manual net               # one library's manual: example + every public name
 ```
 
 ### Performance
@@ -777,12 +779,29 @@ let request = net.recv_str(client)
 net.send_str(client, "hello over tcp")
 close(client)
 
-let c = net.tcp_connect("127.0.0.1", 8080)   // dotted quad ipv4
+let c = net.tcp_connect("example.com", 80, 3000)   // a name or "1.2.3.4", 3 s timeout
+net.set_timeout(c, 5000)                           // reads give up: ERR(TIMEOUT)
+println(net.recv_line(c))
+
+let u = net.udp_bind(9000)                         // udp: send_to / recv_from
 ```
 
-Raw sockets over syscalls on Linux, winsock on Windows (where sockets go
+TCP and UDP, DNS without libc, raw sockets over syscalls on Linux, winsock on Windows (where sockets go
 through `read` / `write` / `close` just the same) - `examples/netping.cp`
 runs a server thread and a client in one process.
+
+### HTTP (lib/web.cp)
+
+```c
+import "web"
+from "web" import request, http_server
+
+let r = request.get("http://example.com/")      // status, headers, body; redirects followed
+println(r.status, r.header("content-type"))
+
+void hello(http_server.req & q) => q.reply(200, f"hi {q.path}\n")
+http_server.serve(8080, hello)                 // a thread per connection, keep-alive
+```
 
 ### Threads (lib/thread.cp, linux)
 

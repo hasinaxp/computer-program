@@ -1,15 +1,25 @@
 // ============================================================================
-//  ds.cp - data structures and algorithms
+//  ds.cp - data structures and algorithms                     import "ds"
 //
-//      import "ds"
+//      let v = ds.vector<int>{}; v.push(3); v.push(1); v.sort()   // [1, 3]
+//      let m = ds.hashmap<char *, int>{}; m.set("a", 1); m["b"] += 2
+//      for (let k in m) println(k, m.get(k, 0))                       // keys
+//      let parts = ds.split("a,b,c", ","); defer ds.free_all(parts)
+//      println(ds.join(parts, "-"))                                    // a-b-c
 //
-//  ds.vector<T> (growable array), ds.hashmap<K, V> (hash map), ds.hashset<T> (hash
-//  set), ds.deque<T> (ring buffer, both ends), ds.data_view<T> (a borrowed
-//  slice of contiguous elements; data_view<char> is a string view), algorithms (sort, reverse, find, binary_search) and
-//  the string helpers that produce vectors (split, join, free_all). each type
-//  frees its memory when it goes out of scope and speaks the python style
-//  protocol: for-in, len(), `x in c`, if (c), println(c) / f"{c}".
-//  not part of std: a program that never imports ds doesn't carry it.
+//  vector<T>     push pop last clear reserve insert remove_at v[i] .count
+//  hashmap<K,V>  set get(k) -> V* | get(k, fallback) has remove m[k] (inserts 0)
+//  hashset<T>    add has remove clear union_with subtract intersect_with is_subset
+//  deque<T>      push_back push_front pop_back pop_front front back d[i]
+//  data_view<T>  a borrowed slice: view(p, n) view(v) view(str) slice(x, lo, hi)
+//                == != starts_with ends_with to_vector to_str (for <char>)
+//  algorithms    sort(x[, less]) reverse find binary_search  (vector or view)
+//  strings       split(s, sep) / split_view (no copies) join free_all
+//
+//  every container frees its memory at scope exit (copying it out moves
+//  it) and speaks the python protocol: for-in, len(), `x in c`, if (c),
+//  println(c) / f"{c}". elements are copied as plain bytes, not destroyed
+//  with the container (free strings with free_all).
 // ============================================================================
 
 // ---- vector<T>: a growable array ----------------------------------------------------

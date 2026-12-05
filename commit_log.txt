@@ -1,32 +1,33 @@
-compile time dangling pointer / view check (analysis.hpp, no runtime cost)
-- a local borrows from v when set to &v / &v.f / &v[i], a copy of v's pointer
-  (p, p + 1), or a call's result that points into v (ds.view(v), v.slice(),
-  d.front(), m.get(k)). which calls return borrows (returns_borrow: a pointer
-  or a pointer-holding struct without _on_destroy, built from that param) and
-  which calls move a param's storage (moves_param: reallocs / frees / assigns
-  a pointer field of it, reassigns it, or passes it to one that does) is read
-  from the callee bodies, memoized per name and argument.
-- the borrow link is per path in flow_state_t.b (merged: differing -> dropped).
-  it dangles when v is moved by a call ('S' and 'H' borrows), freed ('H'), or
-  its block ends ('S'); a new value for v detaches copies of its old pointer.
-  using it after that: "'p' is dangling: ...".
-- also errors: returning a call-made view into a local value, storing a
-  pointer into a local in a global, a call that moves v inside `for (x in v)`.
-- tests: tests/errors/dangle_push / dangle_free / dangle_scope /
-  dangle_view_return / dangle_global / walk_push, tests/programs/borrows_ok.cp.
+net.cp: a full tcp / udp networking module (lib/net.cp); web.cp: http on top
 
-expression result unused (ast.hpp)
-- an expression statement that can do nothing (a literal, a name, a member,
-  a unary or binary operator over those; not && / ||) is an error. catches
-  `let t = a` + newline + `+ b` (a line starting with an operator is a new
-  statement) and `a == b` typed for `a = b`. test: tests/errors/unused_expr.
-
-a..b ranges count down when a > b (ir.hpp)
-- end still excluded: 5..0 is 5 4 3 2 1; a == b runs nothing. two constant
-  bounds: the step and compare (< or >) are fixed at compile time; otherwise
-  the step (+1 / -1) is computed once before the loop and the test is !=.
-- bounds may be any integer type, const, a & (refs are looked through).
-- test: tests/programs/ranges.cp.
-
-docs: manual 3.2, 7 (for-in ranges), 9.5 (dangling pointers and views);
-cheatsheet (memory).
+- host names: net.resolve(host) without libc - dotted quads, localhost,
+  /etc/hosts, then a dns A query over udp to /etc/resolv.conf's first
+  nameserver (two 2 s tries); windows uses winsock getaddrinfo.
+  tcp_connect / tcp_listen / udp_bind / send_to take a name or "1.2.3.4".
+- parse_ip (strict, INVALID otherwise), ip_str, struct net.address { ip, port }
+  (prints as 1.2.3.4:80), peer(fd) / local(fd).
+- udp: udp_bind, send_to (address or host+port), recv_from (fills the sender).
+- tcp_connect(host, port, timeout_ms): nonblocking connect + poll + SO_ERROR.
+- set_timeout (SO_RCVTIMEO / SO_SNDTIMEO -> ERR(TIMEOUT)), set_nodelay,
+  wait_readable (poll / WSAPoll), close_write (shutdown SHUT_WR).
+- send_all / recv / recv_exact / recv_line added; sends use MSG_NOSIGNAL on
+  linux (a closed peer is ERR(CLOSED), not SIGPIPE); sockets are made
+  close-on-exec (SOCK_CLOEXEC, accept4).
+- tcp_listen gains an optional bind host ("127.0.0.1").
+- winsock error mapping split into __wsa_code (SO_ERROR codes), EMSGSIZE added.
+- net.reader (reader_of): buffered read_line / read_exact / read / read_all
+  with _on_destroy; net.poll over many sockets (net.pollfd, READ / WRITE);
+  set_blocking, set_keepalive, set_broadcast, set_option.
+- lib/web.cp (new): web.parse_url / url_encode / url_decode / query_value /
+  status_text; submodule web.request (get, post, send, fetch; response with
+  header(); redirects, chunked / content-length / until-close bodies);
+  submodule web.http_server (serve: thread per connection, handle_connection,
+  req with reply / reply_bytes / redirect / param / header; keep-alive,
+  100-continue, chunked uploads, 400 / 404 / 413).
+- test: tests/programs/net_api.cp, tests/programs/web_api.cp. docs: manual (net and web sections, errors
+  list), cheatsheet, README.
+- lib docs: every lib/*.cp header rewritten as a brief overview: a working
+  example, an index of the whole public api, and the platform notes.
+- cpc --manual [name]: prints a library's top comment (searched in --lib's
+  directory, then next to cpc); with no name, lists the libraries with
+  their one line summaries. docs: README, manual, cheatsheet.

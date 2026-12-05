@@ -1,14 +1,22 @@
 // ============================================================================
-//  process.cp - child processes: spawn, wait, signal, exec
+//  process.cp - child processes: spawn, wait, signal, exec    import "process"
 //
-//      import "process"
 //      let pid = process.spawn("ls", "-l")
-//      println(process.wait(pid))
+//      println(process.wait(pid))                     // its exit code
+//      let out = process.output("git", "status")      // what it printed
 //
-//  linux: fork + execve, wait4 and kill straight through syscall(). windows
-//  has no fork, exec or signals: CreateProcessW, with the child's handle
-//  kept by pid until it is waited for, and TerminateProcess standing in for
-//  the signals (wait reports what linux would: 128 + the signal).
+//  id parent_id                    this process, its parent
+//  spawn(path, args..)             start a child, give its pid
+//  spawn_io(in, out, err, path..)  the same, with its stdin / stdout / stderr fds
+//  output(path, args..)            run to the end, give its stdout as a string
+//  wait(pid)                       its exit code (128 + signal when killed)
+//  exit_code(pid)                  the same, without blocking
+//  terminate(pid) kill(pid)        SIGTERM / SIGKILL
+//  exec(path, args..)              replace this process
+//
+//  linux: fork + execve, wait4 and kill through syscall(). windows:
+//  CreateProcessW, the child's handle kept by pid until waited for, and
+//  TerminateProcess for the signals.
 // ============================================================================
 
 // this process's id (pid)

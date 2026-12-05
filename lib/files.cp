@@ -1,20 +1,26 @@
 // ============================================================================
-//  files.cp - files, directories and paths
+//  files.cp - files, directories and paths                    import "files"
 //
-//      import "files"
 //      files.write("notes.txt", "one\n")
 //      files.append("notes.txt", "two\n")
 //      let text = files.read("notes.txt")         // "one\ntwo\n"
 //      files.replace("notes.txt", "two", "2")      // exactly one "two", or an error
-//      files.copy("notes.txt", "backup.txt")
 //      files.directory.create("out/logs", true)    // with its parents
 //      for (let name in files.directory.list(".")) println(name)
 //      println(files.path.join("out", "a.txt"), files.path.extension("a.tar.gz"))   // out/a.txt gz
 //
-//  built on std's raw calls (a negative errno); these return a RESULT
-//  instead: an error used as a plain value stops the program; or_else,
-//  `if (r)`, `?` or a match handle it. RESULT<int> with nothing to report
-//  is OK(0). linux talks to the kernel directly; windows calls kernel32.
+//  files       read write append replace(p, old, new, all) open(p, "r"/"w"/"a"/..)
+//              exists size truncate delete copy move temp_dir
+//  directory   exists create(p, all) remove(p, all) list walk current set_current
+//  path        join normalize absolute relative is_absolute filename basename
+//              extension dirname exists is_file is_directory is_symlink
+//              metadata (metadata_t: size mode modified is_*) permissions
+//              set_permissions symlink canonicalize
+//
+//  whatever can fail returns a RESULT (RESULT<int> with nothing to report
+//  is OK(0)): used as a plain value an error stops the program; or_else,
+//  `if (r)`, `?` or a match handle it. returned strings are fresh: free them.
+//  linux talks to the kernel directly; windows calls kernel32.
 // ============================================================================
 
 import "ds"
