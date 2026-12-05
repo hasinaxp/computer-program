@@ -1019,6 +1019,20 @@ static bool is_local_storage(genfn_t & g, ast_node_t * lhs)
     return l && l->type->kind != TYPE_REF && l->offset < 0;
 }
 
+// names, literals and operators only: generating it again has no side effects at compile time
+static bool plain_expr(ast_node_t * n)
+{
+    switch (n->kind)
+    {
+        case AST_IDENT: case AST_INT_LIT: case AST_FLOAT_LIT: case AST_CHAR_LIT: case AST_BOOL_LIT:
+        case AST_BINOP: case AST_UNOP: case AST_INDEX: case AST_MEMBER: case AST_ARROW: case AST_CAST: case AST_TERNARY:
+        case AST_TYPE_NAME: case AST_TYPE_PTR: break;
+        default: return false;
+    }
+    for (int i = 0; i < n->children.count; i++) if (!plain_expr(n->children[i])) return false;
+    return true;
+}
+
 static type_t * gen_assign(genfn_t & g, ast_node_t * node)
 {
     if (!str_eq(node->op, "=")) unwrap_operand(g, node, 1); // x += parse_int(s)
@@ -1112,8 +1126,15 @@ static type_t * gen_assign(genfn_t & g, ast_node_t * node)
             return lt;
         }
         expect(g, rhs, lt);
-        type_t * rt = gen_expr(g, rhs);
-        if (vec_type(lt) && !vec_type(rt)) { emit_splat(g, rt, vec_type(lt), rhs->pos); rt = lt; } // v = 0.0: every lane
+        // v = a op b on a vector local: the op writes v itself (operands are read first)
+        if (vec_type(lt) && whole && whole->offset < 0 && lt->kind != TYPE_REF && rhs->kind == AST_BINOP
+            && simd_op_of(rhs->op) >= 0 && plain_expr(rhs)
+            && (vec_type(infer_type(g, rhs->children[0])) || vec_type(infer_type(g, rhs->children[1]))))
+            g.simd_dst = whole->offset;
+        type_t * rt;
+        if (vec_type(lt) && !vec_type(infer_type(g, rhs))) { gen_simd_operand(g, rhs, vec_type(lt)); rt = lt; } // v = 0.0: every lane
+        else rt = g.simd_dst ? gen_expr_now(g, rhs) : gen_expr(g, rhs); // fresh: the inferred copy has its own temp
+        g.simd_dst = 0;
         convert_or_error(g, rt, lt, node->pos);
         gen_addr(g, lhs);
         emit_store(g, lt);

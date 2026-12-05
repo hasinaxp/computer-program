@@ -18,8 +18,9 @@ static void sx_rr(codegen_t & cg, int pfx, int op, int xd, int xs) { if (pfx) b1
 static void sx_rm(codegen_t & cg, int pfx, int op, int x, mem_t m)  { if (pfx) b1(cg, (uint8_t)pfx); e_rm(cg, op, false, x, m); }
 static void sx_ri(codegen_t & cg, int pfx, int op, int xd, int xs, int imm) { sx_rr(cg, pfx, op, xd, xs); b1(cg, (uint8_t)imm); }
 
-static void sx_load(codegen_t & cg, int x, mem_t m)  { sx_rm(cg, 0, 0x0F10, x, m); }   // movups x, [m]
-static void sx_store(codegen_t & cg, int x, mem_t m) { sx_rm(cg, 0, 0x0F11, x, m); }   // movups [m], x
+// scale 0: m is xmm register m.base (a vector local the backend keeps in a register)
+static void sx_load(codegen_t & cg, int x, mem_t m)  { if (!m.scale) { if (x != m.base) sx_rr(cg, 0, 0x0F28, x, m.base); } else sx_rm(cg, 0, 0x0F10, x, m); }   // movups x, [m]
+static void sx_store(codegen_t & cg, int x, mem_t m) { if (!m.scale) { if (x != m.base) sx_rr(cg, 0, 0x0F28, m.base, x); } else sx_rm(cg, 0, 0x0F11, x, m); }   // movups [m], x
 static void sx_ones(codegen_t & cg, int x)           { sx_rr(cg, PFX_66, 0x0F76, x, x); } // pcmpeqd x, x
 static void sx_not(codegen_t & cg, int x, int t)     { sx_ones(cg, t); sx_rr(cg, PFX_66, 0x0FEF, x, t); } // pxor x, ~0
 
@@ -37,12 +38,16 @@ static void gen_simd(codegen_t & cg, int op, int64_t b, mem_t d, mem_t mx, mem_t
     static const int pabs[3] = { 0x0F381C, 0x0F381D, 0x0F381E };
     // compares with the operands the other way round: floats gt / ge (as lt / le), integers lt / ge (gt)
     bool swap = f ? op == SV_GT || op == SV_GE : op == SV_LT || op == SV_GE;
-    sx_load(cg, x0, swap ? my : mx);
+    // a vector local destination in a register: compute right there (unless an operand lives in it too)
+    if (!d.scale && op != SV_SELECT && op != SV_MASK && (mx.scale || mx.base != d.base) && (my.scale || my.base != d.base)) x0 = d.base;
+    if (op == SV_SPLAT && mx.scale && w >= 4) sx_rm(cg, w == 8 ? PFX_F2 : PFX_F3, 0x0F10, x0, mx); // movss / movsd: just the
+    else sx_load(cg, x0, swap ? my : mx);                                                  // lane, which a narrow store forwards
     switch (op)
     {
         case SV_ADD: case SV_SUB: case SV_MUL: case SV_DIV: case SV_MIN: case SV_MAX: case SV_AND: case SV_OR: case SV_XOR:
         {
-            sx_load(cg, x1, my);
+            if (my.scale) sx_load(cg, x1, my);
+            else x1 = my.base; // a register vector local: read in place
             int o;
             if (f) o = op == SV_ADD ? 0x0F58 : op == SV_SUB ? 0x0F5C : op == SV_MUL ? 0x0F59
                      : op == SV_DIV ? 0x0F5E : op == SV_MIN ? 0x0F5D : 0x0F5F;

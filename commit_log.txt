@@ -1,33 +1,20 @@
-net.cp: a full tcp / udp networking module (lib/net.cp); web.cp: http on top
+nums: a numpy / pytorch style tensor package, and vector registers in the optimizer
 
-- host names: net.resolve(host) without libc - dotted quads, localhost,
-  /etc/hosts, then a dns A query over udp to /etc/resolv.conf's first
-  nameserver (two 2 s tries); windows uses winsock getaddrinfo.
-  tcp_connect / tcp_listen / udp_bind / send_to take a name or "1.2.3.4".
-- parse_ip (strict, INVALID otherwise), ip_str, struct net.address { ip, port }
-  (prints as 1.2.3.4:80), peer(fd) / local(fd).
-- udp: udp_bind, send_to (address or host+port), recv_from (fills the sender).
-- tcp_connect(host, port, timeout_ms): nonblocking connect + poll + SO_ERROR.
-- set_timeout (SO_RCVTIMEO / SO_SNDTIMEO -> ERR(TIMEOUT)), set_nodelay,
-  wait_readable (poll / WSAPoll), close_write (shutdown SHUT_WR).
-- send_all / recv / recv_exact / recv_line added; sends use MSG_NOSIGNAL on
-  linux (a closed peer is ERR(CLOSED), not SIGPIPE); sockets are made
-  close-on-exec (SOCK_CLOEXEC, accept4).
-- tcp_listen gains an optional bind host ("127.0.0.1").
-- winsock error mapping split into __wsa_code (SO_ERROR codes), EMSGSIZE added.
-- net.reader (reader_of): buffered read_line / read_exact / read / read_all
-  with _on_destroy; net.poll over many sockets (net.pollfd, READ / WRITE);
-  set_blocking, set_keepalive, set_broadcast, set_option.
-- lib/web.cp (new): web.parse_url / url_encode / url_decode / query_value /
-  status_text; submodule web.request (get, post, send, fetch; response with
-  header(); redirects, chunked / content-length / until-close bodies);
-  submodule web.http_server (serve: thread per connection, handle_connection,
-  req with reply / reply_bytes / redirect / param / header; keep-alive,
-  100-continue, chunked uploads, 400 / 404 / 413).
-- test: tests/programs/net_api.cp, tests/programs/web_api.cp. docs: manual (net and web sections, errors
-  list), cheatsheet, README.
-- lib docs: every lib/*.cp header rewritten as a brief overview: a working
-  example, an index of the whole public api, and the platform notes.
-- cpc --manual [name]: prints a library's top comment (searched in --lib's
-  directory, then next to cpc); with no name, lists the libraries with
-  their one line summaries. docs: README, manual, cheatsheet.
+- lib/nums/ (new package): _package.cp re-exports nums.tensor. tensor.cp: nums.tensor<T>,
+  n-d strided views over a refcounted buffer (views share memory); creation (zeros ones full
+  arange linspace eye array rand randn ...), views (reshape transpose permute slice t[i]
+  squeeze unsqueeze expand), broadcasting + - * / and op=, unary math, masks / where,
+  reductions (all or per dim), matmul / @ (batched; register tiled f32x4 / f64x2 kernels,
+  threaded), numpy style printing with summaries. dims merge so contiguous ops are one loop.
+- compiler, templates: a bare T param already bound by another param (tensor<T>, T*) converts
+  numbers (t + 2 on a float tensor); params not mentioning T convert normally (sema.hpp
+  fit_params). (T)x casts parse inside templates (ast.hpp).
+- compiler, named array sizes / bytes<N> resolve in the declaring module (nums.tensor<float>
+  used from another file).
+- optimizer: 16 byte vector locals used only whole live in xmm4..15 (ir_util.hpp
+  ir_vector_slots, codegen_opt.hpp plan_frame / IR_SIMD / IR_COPY, simd_x64.hpp register
+  operands); v = a op b / v += e computes into v (expr.hpp, simd.hpp); lane-typed scalars in
+  memory splat with movss/movsd + pshufd. f32 matmul 1.3 -> 22 GFLOPS per core, f64 2.6 -> 10.
+- cpc --manual knows packages (nums, nums.tensor).
+- tests/programs/tensors.cp (+ expected). docs: language_manual.md 2.4 (nums), 8.4 template
+  conversions and (T)x, vector speed notes, 15 vector locals; cheatsheet import "nums".

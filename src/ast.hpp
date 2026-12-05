@@ -31,6 +31,7 @@ struct parser_t
     list_t<token_t> tokens;
     int             at;
     int             paren_depth; // > 0 => newlines do not end statements
+    list_t<const char*> * tparams; // the template function being parsed: (T)x is a cast
 };
 
 // ---- token helpers ----------------------------------------------------------
@@ -782,6 +783,8 @@ static bool is_cast_start(parser_t & p)
     if (tok_is_kw(t1, "fn") || tok_is_kw(t1, "extern")) return true; // (fn(int) -> int)ptr, (extern fn() -> int)p
     bool named = (t1.kind == TOK_KEYWORD && is_type_keyword(t1.text));
     for (const simd_info_t & v : g_simd) named = named || (t1.kind == TOK_IDENT && str_eq(t1.text, v.name)); // (f32x4)i
+    for (int k = 0; p.tparams && t1.kind == TOK_IDENT && k < p.tparams->count; k++)
+        named = named || str_eq(t1.text, (*p.tparams)[k]);                     // (T)x in a template
     if (!named && t1.kind != TOK_IDENT) return false;
     int i = p.at + 2;
     if (!named && tok_is_punct(p.tokens[i], "<")) // (node_t<T> *): template arguments
@@ -1309,6 +1312,8 @@ static ast_node_t * parse_func_decl(parser_t & p, ast_node_t * ret_type,
     fn->template_params = template_params;
     add_child(fn, ret_type);
     add_child(fn, parse_params(p));
+    list_t<const char*> * outer = p.tparams;
+    if (template_params.count) p.tparams = &fn->template_params;
 
     if (match_punct(p, "=>")) // int square(int x) => x * x
     {
@@ -1323,6 +1328,7 @@ static ast_node_t * parse_func_decl(parser_t & p, ast_node_t * ret_type,
     {
         add_child(fn, parse_block(p));
     }
+    p.tparams = outer;
     return fn;
 }
 

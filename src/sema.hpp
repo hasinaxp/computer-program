@@ -352,6 +352,7 @@ struct infer_entry_t
 
 struct genfn_t // per-function generation state
 {
+    int               simd_dst;  // a vector local's slot the next vector op may compute into (v = a op b), or 0
     const char *      fs_view_builder; // builder of the last f-string generated as a view
     sema_t *          sema;
     ir_func_t *       out;
@@ -933,6 +934,7 @@ static type_t * resolve_type(sema_t & sema, ast_node_t * node, list_t<binding_t>
             int64_t n = node->int_val;
             if (node->name && node->name[0])
             {
+                ctx_scope_t ctx(node->pos.file);
                 constant_t * c = find_constant(sema, node->name);
                 if (!c) error_at(node->pos, "bytes<%s>: '%s' is not a constant", node->name, node->name);
                 n = c->value;
@@ -952,6 +954,7 @@ static type_t * resolve_type(sema_t & sema, ast_node_t * node, list_t<binding_t>
             int64_t n = node->int_val;
             if (node->name && node->name[0]) // int a[N]: a named constant
             {
+                ctx_scope_t ctx(node->pos.file); // N as the declaring module sees it
                 constant_t * c = find_constant(sema, node->name);
                 if (!c) error_at(node->pos, "array size '%s' is not a constant", node->name);
                 if (c->value <= 0) error_at(node->pos, "array size '%s' is %lld", node->name, (long long)c->value);
@@ -1338,6 +1341,26 @@ static const char * map_args(ast_node_t * params, list_t<const char*> * names, i
     return 0;
 }
 
+// is `pt` exactly one of fn's template parameters (a bare `T`)? its index, else -1
+static int tparam_index(ast_node_t * fn, ast_node_t * pt)
+{
+    if (pt->kind != AST_TYPE_NAME || pt->children.count) return -1;
+    for (int t = 0; t < fn->template_params.count; t++)
+        if (str_eq(pt->name, fn->template_params[t])) return t;
+    return -1;
+}
+// does the parameter type name any of fn's template parameters?
+static bool mentions_tparam(ast_node_t * fn, ast_node_t * pt)
+{
+    if (!pt) return false;
+    if (pt->kind == AST_TYPE_NAME && pt->name)
+        for (int t = 0; t < fn->template_params.count; t++)
+            if (str_eq(pt->name, fn->template_params[t])) return true;
+    for (int i = 0; i < pt->children.count; i++)
+        if (mentions_tparam(fn, pt->children[i])) return true;
+    return false;
+}
+
 // does fn fit? parameter k < n takes argument slot[k] (-1: its default).
 // adds the conversion costs and template bindings to cand.
 static bool fit_params(sema_t & sema, ast_node_t * fn, int n, int * slot, list_t<type_t*> & arg_types,
@@ -1345,13 +1368,34 @@ static bool fit_params(sema_t & sema, ast_node_t * fn, int n, int * slot, list_t
 {
     ast_node_t * params = func_params_node(fn);
     bool templ = fn->template_params.count > 0;
+    // a template's bare `T` parameters wait until the others have bound T:
+    // `tensor<T> + T` then takes `t + 2` with T = float (2 converts).
+    // bare Ts bound only by each other stay exact (max(1, 2.5) is an error).
+    int bound0 = 0; // bindings made by the non-bare parameters
+    for (int pass = 0; pass < (templ ? 2 : 1); pass++, bound0 = cand.bindings.count)
     for (int k = 0; k < n; k++)
     {
         int a = slot[k];
         if (a < 0) continue;
         ast_node_t * pt = params->children[k]->children[0];
         bool ufcs = ufcs_obj && a == 0;
-        if (!templ)
+        int bare = templ ? tparam_index(fn, pt) : -1;
+        if (templ && (bare >= 0) != (pass == 1)) continue;
+        if (bare >= 0 && !ufcs)
+        {
+            type_t * bound = 0;
+            for (int i = 0; i < bound0; i++)
+                if (str_eq(cand.bindings[i].name, pt->name)) bound = cand.bindings[i].type;
+            type_t * at = unconst(arg_types[a]->kind == TYPE_REF ? arg_types[a]->inner : arg_types[a]);
+            if (bound && is_number(bound) && is_number(at))
+            {
+                int c = conv_cost(at, bound, arg_lvalue[a], false);
+                if (c < 0) return false;
+                cand.cost += c;
+                continue;
+            }
+        }
+        if (!templ || !mentions_tparam(fn, pt))
         {
             type_t * t = resolve_type(sema, pt, cand.bindings);
             if (t->kind == TYPE_ARRAY) t = type_ptr(t->inner);

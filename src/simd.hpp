@@ -146,6 +146,19 @@ static void gen_simd_operand(genfn_t & g, ast_node_t * node, type_t * vt)
         return;
     }
     if (is_number(unconst(t)) && simd_const_splat(g, node, vt)) return;
+    // a lane-typed scalar in memory (a[i], *p, s.f): splat it from there - no
+    // round trip through a register and a narrow store
+    type_t * st = unconst(t->kind == TYPE_REF ? t->inner : t);
+    int sl = simd_sl(vt);
+    if (st->kind == simd_lane_type(vt)->kind && sl_width(sl) >= 4 && node->kind != AST_IDENT && is_lvalue_node(g, node))
+    {
+        int tmp = alloc_temp(g, 16);
+        emit(g, IR_LOCAL_ADDR, tmp);
+        gen_addr(g, node);
+        emit(g, IR_DUP);
+        emit(g, IR_SIMD, SV_SPLAT, sl);
+        return;
+    }
     emit_splat(g, gen_expr(g, node), vt, node->pos);
 }
 
@@ -221,7 +234,8 @@ static type_t * gen_simd_bin(genfn_t & g, int op, ast_node_t * lhs, ast_node_t *
     if (!vt) vt = vec_type(infer_type(g, rhs));
     simd_check(op, vt, pos, what);
     type_t * rt = simd_is_cmp(op) ? simd_mask_type(g, vt) : vt;
-    int tmp = alloc_temp(g, 16);
+    int tmp = g.simd_dst && rt == vt ? g.simd_dst : alloc_temp(g, 16);
+    g.simd_dst = 0; // only the outermost op
     emit(g, IR_LOCAL_ADDR, tmp);
     gen_simd_operand(g, lhs, vt);
     if (shift)

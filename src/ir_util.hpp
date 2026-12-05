@@ -258,6 +258,100 @@ static void ir_splittable(ir_func_t * fn, int * depth_at, bool * sra, int min_si
     free(st.items);
 }
 
+// which 16 byte slots are vector values the backend may keep in one xmm
+// register: every use of the slot's address is a whole-value operand of
+// IR_SIMD, IR_COPY 16 or IR_ZERO 16, consumed in the same straight run of code
+// (no label or jump while it waits on the stack). lane access (v.x, v[i]),
+// partial stores and escaping addresses leave the slot in memory.
+// used_until[s]: the last instruction consuming the slot's address (its live
+// range must reach it: an address can wait on the stack for a later op)
+static void ir_vector_slots(ir_func_t * fn, int * depth_at, const bool * sra, bool * vec, int * used_until)
+{
+    int ns = fn->slots.count, n = fn->code.count;
+    for (int s = 0; s < ns; s++) { vec[s] = fn->slots[s].size == 16 && !sra[s]; used_until[s] = 0; }
+    struct sv_t { int slot; int64_t off; };
+    list_t<sv_t> st = {};
+    sv_t unk = { -1, 0 };
+    bool live = true;
+    #define FAIL(e) do { if ((e).slot >= 0) vec[(e).slot] = false; } while (0)
+    #define FAIL_ALL() do { for (int k_ = 0; k_ < st.count; k_++) FAIL(st[k_]); } while (0)
+    #define WHOLE(e) ((e).slot < 0 || (e).off == 0)
+    #define USE(e) do { if ((e).slot >= 0 && used_until[(e).slot] < i) used_until[(e).slot] = i; } while (0)
+    for (int i = 0; i < n; i++)
+    {
+        ir_ins_t & ins = fn->code[i];
+        if (ins.op == IR_LABEL)
+        {
+            FAIL_ALL();
+            int d = depth_at[ins.a];
+            live = d >= 0;
+            st.count = 0;
+            for (int k = 0; k < d; k++) push(st, unk);
+            continue;
+        }
+        if (!live) continue;
+        switch (ins.op)
+        {
+            case IR_NOP: case IR_INLINE_BEGIN: case IR_INLINE_END: break;
+            case IR_LOCAL_ADDR:
+            {
+                sv_t v = unk;
+                int sl = ins.a < 0 ? slot_index(fn, ins.a) : -1;
+                if (sl >= 0) { v.slot = sl; v.off = ins.a - fn->slots[sl].offset; }
+                push(st, v);
+                break;
+            }
+            case IR_SIMD:
+            {
+                sv_t y = pop(st), x = pop(st), d = pop(st);
+                bool ok = ins.a != SV_MASK && ins.a != SV_SHL && ins.a != SV_SHR;
+                if (!ok || !WHOLE(y)) FAIL(y);
+                if (!ok || !WHOLE(x)) FAIL(x);
+                if (!ok || !WHOLE(d)) FAIL(d);
+                USE(x); USE(y); USE(d);
+                push(st, d);
+                break;
+            }
+            case IR_COPY:
+            {
+                sv_t d = pop(st), sr = pop(st);
+                bool split = (d.slot >= 0 && sra[d.slot]) || (sr.slot >= 0 && sra[sr.slot]); // to / from a split struct: memory
+                if (ins.a != 16 || !WHOLE(d) || split) FAIL(d);
+                if (ins.a != 16 || !WHOLE(sr) || split) FAIL(sr);
+                USE(d); USE(sr);
+                push(st, d);
+                break;
+            }
+            case IR_ZERO:
+            {
+                sv_t a = pop(st);
+                if (ins.a != 16 || !WHOLE(a)) FAIL(a);
+                USE(a);
+                push(st, unk);
+                break;
+            }
+            case IR_POP: { sv_t e = pop(st); USE(e); break; }
+            default:
+            {
+                int pops, pushes;
+                stack_effect(ins, &pops, &pushes);
+                for (int k = 0; k < pops; k++) FAIL(st[st.count - 1 - k]);
+                st.count -= pops;
+                if (ins.op == IR_JMP || ins.op == IR_JZ || ins.op == IR_JNZ || spills_stack(ins.op)) FAIL_ALL();
+                if (pushes < 0) { live = false; st.count = 0; break; }
+                for (int k = 0; k < pushes; k++) push(st, unk);
+                if (ins.op == IR_JMP) live = false;
+                break;
+            }
+        }
+    }
+    #undef FAIL
+    #undef FAIL_ALL
+    #undef WHOLE
+    #undef USE
+    free(st.items);
+}
+
 // ---- evaluating ops on constants (the optimizer and the backend fold with these)
 //
 // results must be bit for bit what the machine would compute: integer

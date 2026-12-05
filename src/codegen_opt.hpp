@@ -204,6 +204,7 @@ static void spill_entry(opt_t & o, int i)
     switch (v.kind)
     {
         case V_SPILL: return;
+        case V_PLOCAL: return; // a vector local's address: nothing to save (scalar ones never wait here)
         case V_IMM:
             if (fits_i32(v.val)) o_push_imm(cg, (int32_t)v.val);
             else { o_mov_ri(cg, R11, v.val, false); x_push(cg, R11); }
@@ -236,7 +237,7 @@ static void spill_all(opt_t & o)
 static void spill_lowest(opt_t & o, const char * what)
 {
     int i = 0;
-    while (i < o.stack.count && o.stack[i].kind == V_SPILL) i++;
+    while (i < o.stack.count && (o.stack[i].kind == V_SPILL || o.stack[i].kind == V_PLOCAL)) i++;
     if (i == o.stack.count) fatal("internal: out of %s registers in %s", what, o.fn->name);
     spill_entry(o, i);
 }
@@ -296,7 +297,7 @@ static void move_to(opt_t & o, vval_t & v, int r)
         case V_SYM: o_mov_sym(o, r, v); break;
         case V_XREG: o_movq_rx(cg, r, v.base); break;
         case V_CMP: o_setcc(cg, v.cc, r); o_movzx8_rr(cg, r, r); break;
-        default: fatal("internal: cannot move value in %s", o.fn->name);
+        default: fatal("internal: cannot move value (kind %d base %d) in %s", v.kind, v.base, o.fn->name);
     }
     v = v_reg(r);
 }
@@ -306,6 +307,13 @@ static mem_t mem_of(opt_t & o, vval_t & v, uint32_t avoid)
 {
     if (v.kind == V_REG) return mem_of_reg(v);
     return M(to_reg(o, v, avoid), 0);
+}
+
+// a 16 byte vector operand: memory, or (scale 0) the xmm register of a vector local
+static mem_t vec_mem(opt_t & o, vval_t & v, uint32_t avoid)
+{
+    if (v.kind == V_PLOCAL && v.base >= 16) { mem_t m = { v.base - 16, NO_REG, 0, 0 }; return m; }
+    return mem_of(o, v, avoid);
 }
 
 // materialize v as a float in a temporary xmm register it owns
@@ -485,6 +493,10 @@ static frame_plan_t plan_frame(opt_t & o)
     p.param_reg  = allocate<int>(g_arena, p.nparams + 1);
 
     ir_splittable(o.fn, o.label_depth_pre, p.sra, 16, 64);
+    // vector locals (f32x4 ...) used only whole: one xmm register each
+    bool * vec = (bool *)calloc((size_t)p.nslots + 1, sizeof(bool));
+    int * vec_until = (int *)calloc((size_t)p.nslots + 1, sizeof(int));
+    ir_vector_slots(o.fn, o.label_depth_pre, p.sra, vec, vec_until);
 
     // candidates ("cells"): one per 8 byte slot, one per field of a split
     // slot, then one per parameter word
@@ -520,6 +532,7 @@ static frame_plan_t plan_frame(opt_t & o)
     int64_t * weight  = (int64_t *)calloc((size_t)ncand + 1, sizeof(int64_t));
     bool *    used    = (bool *)calloc((size_t)ncand + 1, sizeof(bool));
     bool *    isf     = (bool *)calloc((size_t)ncand + 1, sizeof(bool));
+    bool *    isv     = (bool *)calloc((size_t)ncand + 1, sizeof(bool));
     int *     first   = (int *)calloc((size_t)ncand + 1, sizeof(int));
     int *     last    = (int *)calloc((size_t)ncand + 1, sizeof(int));
     for (int sl = 0; sl < p.nslots; sl++)
@@ -527,6 +540,7 @@ static frame_plan_t plan_frame(opt_t & o)
         int cells = p.sra[sl] ? fn->slots[sl].size / 8 : 1;
         for (int k = 0; k < cells; k++) isf[p.cell_base[sl] + k] = (fn->slots[sl].float_mask >> k) & 1;
         if (!p.sra[sl] && fn->slots[sl].size != 8) escapes[p.cell_base[sl]] = true;
+        if (vec[sl]) { int c = p.cell_base[sl]; escapes[c] = false; isf[c] = isv[c] = true; }
     }
     for (int w = 0; w < p.nparams; w++)
         isf[ncells + w] = w < fn->param_float.count && fn->param_float[w];
@@ -567,8 +581,8 @@ static frame_plan_t plan_frame(opt_t & o)
             else
             {
                 c0 = p.cell_base[sl]; c1 = c0 + 1;
-                direct = off == 0 && (((next == IR_LOAD || next == IR_STORE) && next_a == 8)
-                         || (next == IR_ZERO && next_a == 8 && i + 2 < n && fn->code[i + 2].op == IR_POP));
+                direct = vec[sl] || (off == 0 && (((next == IR_LOAD || next == IR_STORE) && next_a == 8)
+                         || (next == IR_ZERO && next_a == 8 && i + 2 < n && fn->code[i + 2].op == IR_POP)));
             }
         }
         else
@@ -586,6 +600,13 @@ static frame_plan_t plan_frame(opt_t & o)
             weight[c] += (int64_t)1 << (depth > 6 ? 18 : depth * 3);
             if (!direct) escapes[c] = true;
         }
+    }
+
+    // a vector local's address may wait on the stack: live until its last consumer
+    for (int sl = 0; sl < p.nslots; sl++)
+    {
+        int c = p.cell_base[sl];
+        if (vec[sl] && used[c] && last[c] < vec_until[sl] + 1) last[c] = vec_until[sl] + 1;
     }
 
     // a value can travel around a loop's back edge: an interval that touches a
@@ -626,6 +647,7 @@ static frame_plan_t plan_frame(opt_t & o)
         // floats: xmm4..7 (nothing to preserve) when no call happens while
         // the value lives, then the preserved xmm8..15
         bool call_free = calls_upto[last[best] + 1] == calls_upto[first[best]];
+        if (isv[best] && !call_free) continue; // a call keeps only the low 8 bytes of xmm8..15
         int xfirst = call_free ? XMM_FREE_FIRST : XMM_SAVED_FIRST;
         int nfree = isf[best] || !call_free ? 0 : p.nparams < 6 ? 2 : 1;
         int npool = isf[best] ? 16 - xfirst : nfree + g_saved_pool_count;
@@ -685,7 +707,7 @@ static frame_plan_t plan_frame(opt_t & o)
     }
     o.frame = at - 8 * o.nsaved;
 
-    free(assigned); free(first); free(last); free(isf); free(calls_upto);
+    free(assigned); free(first); free(last); free(isf); free(isv); free(vec); free(vec_until); free(calls_upto);
     free(loop_lo.items); free(loop_hi.items);
     free(label_pos); free(nest); free(escapes); free(weight); free(used);
     return p;
@@ -1639,7 +1661,17 @@ static void gen_ins_opt(opt_t & o, int i)
         }
 
         case IR_COPY:
-            if (top(o).kind == V_SRA || (o.stack.count > 1 && o.stack[o.stack.count - 2].kind == V_SRA))
+            if (ins.a == 16 && (top(o).kind == V_PLOCAL || o.stack[o.stack.count - 2].kind == V_PLOCAL))
+            {   // a vector local in an xmm register: movaps / movups
+                vval_t d = vpop(o);
+                vval_t sr = vpop(o, owned(d));
+                mem_t md = vec_mem(o, d, owned(sr)), ms = vec_mem(o, sr, owned(d));
+                if (ms.scale && md.scale) { int t = alloc_xreg(o, 0); sx_load(cg, t, ms); sx_store(cg, t, md); }
+                else if (ms.scale) sx_load(cg, md.base, ms);
+                else sx_store(cg, ms.base, md);
+                vpush(o, d);
+            }
+            else if (top(o).kind == V_SRA || (o.stack.count > 1 && o.stack[o.stack.count - 2].kind == V_SRA))
                 gen_copy_sra(o, (int)ins.a);
             else if (ins.a <= 64) gen_copy_small(o, (int)ins.a);
             else gen_fallback(o, ins, 2, 1);
@@ -1803,9 +1835,9 @@ static void gen_ins_opt(opt_t & o, int i)
             vval_t y = vpop(o);
             vval_t x = vpop(o, owned(y));
             vval_t d = vpop(o, owned(x) | owned(y));
-            mem_t md = mem_of(o, d, owned(x) | owned(y));
-            mem_t mx = mem_of(o, x, owned(d) | owned(y));
-            mem_t my = mem_of(o, y, owned(d) | owned(x));
+            mem_t md = vec_mem(o, d, owned(x) | owned(y));
+            mem_t mx = vec_mem(o, x, owned(d) | owned(y));
+            mem_t my = vec_mem(o, y, owned(d) | owned(x));
             int x0 = alloc_xreg(o, 0), x1 = alloc_xreg(o, reg_bit(x0));
             gen_simd(cg, (int)ins.a, ins.b, md, mx, my, x0, x1);
             vpush(o, d);

@@ -42,10 +42,19 @@ static void usage()
 }
 
 // lib/<name>.cp in --lib's directory or next to cpc, or 0
+// a library by name: "net" (net.cp), a package "nums" (nums/_package.cp), "nums.tensor"
 static FILE * open_lib(const char * lib_dir, const char * name)
 {
-    FILE * f = fopen(str_format("%s/%s.cp", lib_dir, name), "rb");
-    return f ? f : fopen(str_format("%s/lib/%s.cp", compiler_exe_dir(), name), "rb");
+    char * path = str_format("%s", name);
+    for (char * c = path; *c; c++) if (*c == '.') *c = '/';
+    const char * dirs[2] = { lib_dir, str_format("%s/lib", compiler_exe_dir()) };
+    for (const char * d : dirs)
+    {
+        FILE * f = fopen(str_format("%s/%s.cp", d, path), "rb");
+        if (!f) f = fopen(str_format("%s/%s/_package.cp", d, path), "rb");
+        if (f) return f;
+    }
+    return 0;
 }
 
 // --manual [name]: print a library file's top comment (between its first two
@@ -53,7 +62,7 @@ static FILE * open_lib(const char * lib_dir, const char * name)
 static int manual(const char * lib_dir, const char * name)
 {
     static const char * libs[] = { "std", "ds", "files", "math", "net", "pipe", "process",
-                                   "regex", "signal", "thread", "time", "web", 0 };
+                                   "regex", "signal", "thread", "time", "web", "nums", 0 };
     char line[1024];
     if (!name)
     {

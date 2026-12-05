@@ -179,9 +179,11 @@ int main()
   `circle(r) =>` and `geometry.circle(r) =>` both work.
 - **std** is always loaded and unprefixed (`print`, `len`, `alloc`, ...).
   `lib/ds.cp`, `lib/math.cp`, `lib/regex.cp`, `lib/thread.cp`, `lib/net.cp`, `lib/web.cp`, `lib/time.cp`, `lib/process.cp`, `lib/pipe.cp`, `lib/signal.cp` are ordinary modules:
-  `import "thread"` then `thread.spawn(f, 1)`, `m.lock()`.
+  `import "thread"` then `thread.spawn(f, 1)`, `m.lock()`. `lib/nums/` is a
+  package (2.4).
 - **`cpc --manual net`** prints a library's top comment: an example and an
-  index of every public name. `cpc --manual` alone lists the libraries.
+  index of every public name. `cpc --manual` alone lists the libraries; a
+  package and its modules work too (`cpc --manual nums`, `cpc --manual nums.tensor`).
 - **Locals** can't take the name of a module imported in their file: pick
   another name or import it `as` something else.
 - Error messages and `--emit-ast` show a module's names qualified:
@@ -321,6 +323,80 @@ char buf[BUF_SIZE]
 println(GREETING)          // hello
 println(f"{BUF_SIZE}")     // error: unknown identifier (no macros in f-string holes)
 ```
+
+### 2.4 `nums`: tensors (numpy / pytorch style)
+
+`import "nums"` loads the package `lib/nums/`. Its first module,
+`nums.tensor`, is an n-dimensional array, `nums.tensor<T>` for any number
+type (every name is also `nums.<name>`). It runs on the cpu; float32 and
+float work in SIMD lanes and matmul is split over threads.
+
+```c
+import "nums"
+
+let a = nums.arange(6.0).reshape(2, 3)     // [[0, 1, 2], [3, 4, 5]]: float, like numpy
+let w = nums.randn(3, 4)                   // math.seed(n) makes it repeatable
+let y = a @ w + 1.0                        // matmul, then a number broadcast to every element
+println(y.shape_str(), y.sum(), y.mean(0))   // (2, 4) ... [.., .., .., ..]: dim 0 reduced
+println(a)                                 // [[0.0000, 1.0000, 2.0000],
+                                           //  [3.0000, 4.0000, 5.0000]]
+
+let x = nums.arange(-3, 4)                 // ints: the type comes from the arguments
+println(x * x, x > 0, nums.where(x > 0, x, 0))   // a tensor<bool> mask, then a pick
+let f = nums.full((float32)0.5, 1024, 1024)      // float32: half the memory, 4 lanes per op
+let g = f.to_float()                       // to_float / to_float32 / to_int / cast(t, (int8)0)
+```
+
+**Views share memory.** `reshape`, `transpose`, `permute`, `slice`,
+`t[i]`, `select`, `unsqueeze`, `squeeze` and `expand` return a new tensor
+over the same buffer, like pytorch. The buffer is reference counted: each
+view keeps it alive and the last one frees it. Writes through a view are
+seen by every other view. `clone` copies; `contiguous` copies only when it
+has to.
+
+```c
+let m = nums.zeros(3, 4)
+m[1].fill(7.0)                     // row 1 (a view) of m
+m.slice(1, 2, 4).fill(-1.0)        // columns 2 and 3
+m.at(0, 0) = 5.0                   // at(...) is a T&: an element
+m.transpose().at(3, 2) = 9.0       // m[2][3]
+let col = m.slice(1, 0, 1)         // shape (3, 1): still m's memory
+let copy = m.clone()               // its own buffer
+```
+
+**Broadcasting** follows numpy: shapes line up from the right, and a size-1
+(or missing) dimension stretches to match. A plain number works on either side
+of `+ - * /`. It converts to the element type, so `t + 2` works on a float
+tensor. `+= -= *= /=` write in place, through views too.
+
+```c
+let col = nums.arange(3.0).reshape(3, 1)
+let row = nums.arange(4.0)
+println(col + row)                   // (3, 4)
+println(10.0 - row, 2 * row)
+row *= 0.5                         // in place
+```
+
+| group | names |
+|---|---|
+| create | `zeros ones full(v, ...dims) arange linspace eye array(...values) from_ptr rand randn zeros_like ones_like full_like empty_like` |
+| views | `reshape(...dims)` (one -1 is inferred) `flatten transpose permute slice(dim, lo, hi, step) t[i] select(dim, i) squeeze unsqueeze expand share contiguous clone` |
+| elementwise | `+ - * /`, `-t`, `abs sqrt exp log sin cos tanh sigmoid relu square pow clamp maximum minimum map(f)` |
+| masks | `< <= > >= == !=` give `tensor<bool>`; `where any all count_nonzero equal allclose` |
+| reductions | `sum prod mean max min var std norm argmax argmin`: over everything (a number), or `(dim, keepdim = false)` (a tensor) |
+| linear algebra | `matmul` / `@` (1-d, 2-d, batched over leading dims), `dot outer`; `nums.set_threads(n)` (0: every cpu) |
+
+How it is fast:
+- Elementwise ops walk all operands together in memory order. Adjacent
+  dimensions that are contiguous in every operand merge into one, so a
+  contiguous op (or one with a broadcast number) is a single flat loop of
+  `f32x4` / `f64x2` operations.
+- matmul keeps a 4 x 8 (float32) or 4 x 4 (float) block of the result in
+  registers while it runs down k, over cache-sized panels. Large products are
+  split by rows over threads. That is about 20 GFLOPS per core in float32.
+- Reductions use four vector accumulators.
+- Integer `/` is C's (it truncates). Indexes, `dim` and `slice` bounds may be
+  negative (counted from the end), and they are always checked.
 
 ## 3. Program structure
 
@@ -658,6 +734,12 @@ f32x4 lerp(f32x4 a, f32x4 b, float32 t) => a + (b - a) * t
   `pcmpgtq`, `pabsd`, `pshufb`): every x86-64 CPU since about 2009. No AVX.
 - A vector crosses into C as a struct of its lanes (`struct { float x, y, z, w; }`),
   not as `__m128`.
+- **Speed:** in the optimized build a vector local lives in an xmm register
+  when it is only used whole (operators, assignment, `+=`) and no call
+  happens while it lives. Reading or writing one lane (`v.x`, `v[i]`)
+  keeps it in memory. `acc += x * b` computes straight into `acc`.
+  `f32x4 x = a[i]` splats from memory in two instructions (`movss`,
+  `pshufd`). Keep a hot loop's vectors whole and its calls outside.
 
 ### Tagged unions
 
@@ -1567,6 +1649,12 @@ println(c.n)        // 7
   `vec_t<T>`). All parameters must be bound by the arguments.
 - There is one instance per distinct binding. Instances are generated on
   demand and type-checked at instantiation.
+- A plain `T` parameter that another parameter already binds (`tensor<T>`,
+  `T *`) takes any number and converts it, so `t + 2` calls
+  `operator+(const tensor<T> &, T)` with `T = float`. When only plain `T`s
+  bind `T` (`max(T a, T b)`), the arguments must match exactly. A parameter
+  that doesn't mention `T` (`float s`) converts like any other.
+- `(T)x` casts to a template parameter inside a template's body.
 - You can't take the address of a template.
 
 ```c
@@ -1594,7 +1682,10 @@ template<T> void push(vec_t<T> & v, T item)
 
 vec_t<float> v = {0}
 v.push(2.5)                  // T = float, unified through vec_t<T>
+v.push(3)                    // 3 converts: v already made T = float
 let w = vec_t<int>{}         // a template struct value: its arguments written out
+
+template<T> T half(T x) => x / (T)2     // (T)x: a cast to T
 ```
 
 ### 8.5 Function values and lambdas
@@ -3564,6 +3655,15 @@ grows linearly with the size of an expression.
        `r12`–`r15`. Floats go to `xmm4`–`xmm7` when no call happens while
        they live, otherwise to `xmm8`–`xmm15`. Expression temporaries use
        `rax rcx rdx rsi rdi r8`.
+     - **Vector locals** (16-byte slots, `ir_vector_slots`) whose every use
+       of the address is a whole operand of `SIMD`, `COPY 16` or `ZERO 16`
+       get one xmm register (`xmm4`–`xmm15`). Their addresses must be used up
+       before any label or jump, and no call may happen while they live:
+       preserved registers are saved as 8 bytes. An address may wait on the
+       stack for a later `SIMD`, so the range runs to its last consumer. On the
+       simulated stack it is a `V_PLOCAL` that takes no machine stack when
+       spilled, and `gen_simd` reads and writes the register in place
+       (`mem_t` with scale 0).
    - `x & 0xffffffff` is `mov r32, r32`. `global[i]` keeps the index in the
      address: `mov rcx, &global` then `[rcx + i*8]`.
    - `math.sqrt` (`fsqrt 1` in the IR: 0 for x <= 0) is branch free:

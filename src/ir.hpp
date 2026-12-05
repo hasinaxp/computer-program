@@ -36,8 +36,9 @@ static void gen_init_target(genfn_t & g, type_t * type, ast_node_t * init, src_p
     if (init->kind != AST_INIT_LIST) // plain expression initializer
     {
         expect(g, init, type);
-        type_t * vt = gen_expr(g, init);
-        if (vec_type(type) && !vec_type(vt)) { emit_splat(g, vt, vec_type(type), pos); vt = type; } // f32x4 v = 1.0
+        type_t * vt;
+        if (vec_type(type) && !vec_type(infer_type(g, init))) { gen_simd_operand(g, init, vec_type(type)); vt = type; } // f32x4 v = 1.0
+        else vt = gen_expr(g, init);
         if (type->kind == TYPE_STRUCT && !is_wrapper(type) && wrapped_value(vt) && type_equal(wrapped_value(vt), type))
             vt = emit_unwrap(g, vt, pos); // metadata_t m = files.path.metadata(p): the struct (an ERR stops the program)
         if (type->kind != TYPE_STRUCT && type->kind != TYPE_ARRAY) convert_or_error(g, vt, type, pos);

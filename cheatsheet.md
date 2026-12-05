@@ -804,3 +804,41 @@ let t = time.timer_start()
 work()
 println(f"{t.elapsed_ms():.3} ms")
 ```
+
+---
+
+## import "nums": tensors (numpy / pytorch style)
+
+`nums.tensor<T>`: an n-d array of any number type, cpu only, SIMD for
+float32 / float, threaded matmul. Views (`reshape transpose slice t[i]` ...)
+share the buffer; `clone` copies. Shapes broadcast like numpy.
+`cpc --manual nums.tensor` lists every name.
+
+| call | what |
+|---|---|
+| `nums.zeros(2, 3)` · `ones` · `full(v, ...dims)` · `rand` · `randn` | new tensors (float; `full`'s type is `v`'s) |
+| `nums.arange(n)` · `arange(lo, hi, step)` · `linspace(a, b, n)` · `eye(n)` · `array(1.0, 2, 3)` | ranges, identity, from values |
+| `t.shape[i]` · `t.ndim` · `t.size` · `len(t)` · `t.shape_str()` | shape |
+| `t.at(i, j) = x` · `t.item()` · `t.fill(v)` · `nums.assign(dst, src)` | elements, in place |
+| `t.reshape(2, -1)` · `t.transpose()` · `t.permute(2, 0, 1)` · `t.slice(dim, lo, hi)` · `t[i]` | views |
+| `t.unsqueeze(0)` · `t.squeeze()` · `t.expand(4, 3)` · `t.contiguous()` · `t.clone()` | views / copies |
+| `a + b` · `a * 2.0` · `1.0 - a` · `a += b` · `-a` | elementwise, broadcasting |
+| `t.exp()` `log sqrt abs relu sigmoid tanh square sin cos` · `nums.pow(t, 2.0)` · `t.clamp(lo, hi)` · `t.map(f)` | math |
+| `a > 0.5` (a `tensor<bool>`) · `nums.where(m, a, b)` · `any all count_nonzero equal allclose` | masks |
+| `t.sum()` · `t.sum(dim, keepdim)` · `mean max min prod var std argmax argmin norm` | reductions |
+| `a @ b` · `nums.matmul(a, b)` · `nums.dot(x, y)` · `nums.outer(x, y)` · `nums.set_threads(n)` | linear algebra |
+| `t.to_float()` · `to_float32` · `to_int` · `t.cast((int8)0)` | conversions |
+
+```c
+import "nums"
+import "math"
+
+math.seed(1)
+let x = nums.randn(64, 784).to_float32()          // a batch
+let w = nums.randn(784, 10).to_float32() * (float32)0.01
+let logits = (x @ w).relu()
+println(logits.shape_str(), logits.argmax(1)[0], logits.mean())
+let m = nums.arange(12).reshape(3, 4)
+m[0].fill(0)                                       // a view: writes into m
+println(m, m.sum(0), m > 5)
+```
