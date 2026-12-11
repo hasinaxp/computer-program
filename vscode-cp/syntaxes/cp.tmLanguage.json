@@ -74,7 +74,7 @@
     "keywords": {
       "patterns": [
         { "name": "keyword.control.cp", "match": "\\b(if|else|while|for|in|return|break|continue|switch|case|default|match|defer)\\b" },
-        { "name": "storage.type.cp", "match": "\\b(struct|enum|typedef|template|operator|fn|let|extern)\\b" },
+        { "name": "storage.type.cp", "match": "\\b(struct|enum|typedef|template|operator|fn|let|extern|thread_local)\\b" },
         { "name": "storage.modifier.cp", "match": "\\bconst\\b" },
         { "name": "keyword.operator.sizeof.cp", "match": "\\bsizeof\\b" },
         { "name": "constant.language.cp", "match": "\\b(true|false|null)\\b" },

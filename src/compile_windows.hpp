@@ -701,6 +701,16 @@ static void compile_to_pe(ir_t * ir, const char * out_path)
     list_t<uint8_t> table = build_func_table(cg, BASE + TEXT_RVA, BASE + rdata_rva + table_off, funcs_end);
     for (int i = 0; i < table.count; i++) o1(rdata, table[i]);
     free(table.items);
+    // thread_locals: an IMAGE_TLS_DIRECTORY64 (filled in after the layout) and
+    // an empty callback list. the loader gives every thread a copy of the
+    // template (tls_size zero bytes in bss) and writes our index next to it
+    uint32_t tls_dir_off = 0;
+    if (ir->tls_size)
+    {
+        opad(rdata, (int)align_to((uint32_t)rdata.count, 16));
+        tls_dir_off = (uint32_t)rdata.count;
+        opad(rdata, (int)tls_dir_off + 48);              // 40 byte directory, then the callbacks' null
+    }
 
     // ---- layout ----
     // the writable section: linked C data (bytes in the file), then zero
@@ -728,6 +738,16 @@ static void compile_to_pe(ir_t * ir, const char * out_path)
                 uint64_t a = coff_sym_addr(L, L.syms[link_find(L, ir->c_imports[i].name)], slot, ir->c_imports[i].lib);
                 memcpy(rdata.items + im.slot_off[g_win_import_count + i], &a, 8);
             }
+    }
+
+    if (ir->tls_size)
+    {
+        uint64_t tmpl = BASE + bss_rva + (uint64_t)ir->tls_area;
+        uint64_t dir[5] = { tmpl, tmpl + (uint64_t)ir->tls_size, tmpl + (uint64_t)ir->tls_size,  // raw data, index
+                            BASE + rdata_rva + tls_dir_off + 40, 0 };                           // callbacks, zero fill
+        memcpy(rdata.items + tls_dir_off, dir, 40);
+        uint32_t align16 = 0x00500000;                   // characteristics: IMAGE_SCN_ALIGN_16BYTES
+        memcpy(rdata.items + tls_dir_off + 36, &align16, 4);
     }
 
     // ---- fixups ----
@@ -808,6 +828,7 @@ static void compile_to_pe(ir_t * ir, const char * out_path)
     {
         if (i == 1)       { o4(out, rdata_rva); o4(out, im.idt_size); }                    // imports
         else if (i == 12) { o4(out, rdata_rva + im.iat_off); o4(out, im.iat_size); }      // iat
+        else if (i == 9 && ir->tls_size) { o4(out, rdata_rva + tls_dir_off); o4(out, 40); } // tls
         else              { o4(out, 0); o4(out, 0); }
     }
 

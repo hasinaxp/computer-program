@@ -24,7 +24,7 @@ from "geo" import shapes, area     // a submodule, a (re-exported) name
 import "."    import ".shapes"    import ".."   // relative, inside a package
 ```
 
-`cpc --manual` lists the standard libraries; `cpc --manual web` prints one's
+`cpc --manual` lists the standard libraries; `cpc --manual net` prints one's
 manual (an example and every public name).
 
 `_name` is private to its file, or to its package when it's in one.
@@ -300,6 +300,9 @@ Raw calls stay C style (negative errno): `syscall`, `open(path, flags, perm)`, `
 | `files.path.join normalize absolute relative filename basename extension dirname` | path strings, fresh, no disk access |
 | `files.path.exists metadata permissions set_permissions is_file is_directory is_symlink symlink canonicalize` | what is at a path |
 | `files.temp_dir()` | fresh string: `$TMPDIR` or `/tmp` (windows: `GetTempPathW`), no trailing separator |
+| `files.temp_file(prefix)` · `files.read_lines(p)` | a new private empty file (its path) · the lines as a `ds.vector<char *>` |
+| `files.sync(fd)` · `files.lock(fd, exclusive, wait)` · `files.unlock(fd)` | fsync · an advisory lock between processes |
+| `files.path.link(target, link)` · `read_link(p)` · `set_modified(p, secs)` | hard link · a symlink's target · mtime |
 
 ```c
 import "files"
@@ -333,6 +336,11 @@ child processes: `import "process"` (lib/process.cp)
 | `process.spawn_io(in, out, err, path, args...)` | spawn with the child's stdin / stdout / stderr from these fds (`-1`: ours) |
 | `process.output(path, args...)` | run and wait; `RESULT<char *>`: its stdout |
 | `process.exec(path, args...)` | replace this program (POSIX exec); only returns on failure. windows: runs it and exits with its code |
+| `process.run(path, args...)` | spawn and wait: `RESULT<int>`, the exit code |
+| `process.run_in(dir, path, args...)` · `output_in(dir, ...)` | the same with the child working in `dir` |
+| `process.spawn_with(opts, path, args...)` | `process.options { dir, stdin_fd, stdout_fd, stderr_fd }`, zero: ours |
+| `process.env(name)` · `set_env(name, value)` · `unset_env(name)` · `environment()` | environment variables (`OPTION<char *>` from `env`); children get the changes |
+| `process.exe_path()` | this program's executable |
 
 ```c
 import "process"
@@ -654,6 +662,13 @@ println(regex.compile("[,;]\\s*").split("a, b;c"))     // ["a", "b", "c"]
 | `thread.condition` | `{0}`: a condition variable |
 | `c.wait(m)` | give up `m` (held), sleep until notified, take `m` again. may wake without a notify: wait in a loop |
 | `c.notify_one()` / `c.notify_all()` | wake one / every waiter |
+| `c.wait_ms(m, ms)` | `wait` with a limit: `false` on the timeout |
+| `thread.rwlock l = {}` | many readers or one writer: `l.read_lock()` / `read_unlock()` · `l.write_lock()` / `write_unlock()` · `try_read_lock()` `try_write_lock()`. A waiting writer holds new readers back |
+| `thread_local int x` | (the language) one copy per thread, zeroed in each; no initializer |
+| `thread.cpu_count()` | cpus this process may use: a worker count |
+| `thread.semaphore s = {n}` | `s.acquire()` · `s.release(n = 1)` · `s.try_acquire()` |
+| `thread.atomic a = {0}` | `a.load()` `store(v)` `add(v)` / `sub(v)` (the new value) `exchange(v)` (the old) `compare_swap(old, new)` |
+| `thread.channel<T> ch = {}` | a queue between threads: `ch.send(x)` (false once closed) · `ch.recv()` / `try_recv()` (`OPTION<T>`) · `ch.close()` · `len(ch)` · `for (let x in ch)` until closed and empty |
 
 ```c
 import "thread"
@@ -675,7 +690,7 @@ int main()
 
 ## import "net"
 
-IPv4 TCP and UDP; hosts are names (`/etc/hosts`, DNS) or dotted quads.
+IPv4 TCP and UDP, and unix domain sockets; hosts are names (`/etc/hosts`, DNS) or dotted quads.
 
 | function | what |
 |---|---|
@@ -683,6 +698,9 @@ IPv4 TCP and UDP; hosts are names (`/etc/hosts`, DNS) or dotted quads.
 | `net.tcp_accept(fd)` | block for a client: the connection fd |
 | `net.tcp_connect(host, port, timeout_ms = 0)` | connected fd |
 | `net.udp_bind(port = 0, host = "0.0.0.0")` | udp fd |
+| `net.udp_connect(host, port)` | udp fd tied to one peer (`send_str` / `recv`) |
+| `net.unix_listen(path)` · `net.unix_connect(path)` | unix domain sockets (accept with `tcp_accept`) |
+| `net.hostname()` | this machine's name |
 | `net.send_to(fd, host, port, s)` · `net.recv_from(fd, buf, n, from)` | one datagram (`from`: a `net.address`) |
 | `net.send_str(fd, s)` · `net.send_all(fd, buf, n)` | write all of it |
 | `net.recv(fd, buf, n)` · `net.recv_exact(fd, buf, n)` | what arrives (0: closed) · exactly n bytes |
@@ -714,27 +732,6 @@ println(net.recv(s, buf, 64))            // error: timed out
 close(c); close(s); close(fd)
 ```
 
-## import "web"
-
-HTTP/1.1 (no https): `web.request` is the client, `web.http_server` the server.
-
-| function | what |
-|---|---|
-| `request.get(url)` · `request.post(url, body, type)` · `request.send(method, url, body, headers)` | `request.response { status, reason, headers, body, size }`; `r.header(name)` |
-| `request.fetch(url)` | the body; 4xx / 5xx is an error |
-| `http_server.serve(port, handler)` | `void handler(http_server.req & q)`, a thread per connection |
-| `q.reply(status, body, type)` · `q.redirect(url)` · `q.param(name)` · `q.header(name)` | answer / read a request (`q.method q.path q.query q.body`) |
-| `web.parse_url` · `web.url_encode` / `url_decode` · `web.query_value` · `web.status_text` | shared helpers |
-
-```c
-import "web"
-from "web" import request, http_server
-
-println(request.fetch("http://example.com/"))
-void hi(http_server.req & q) => q.reply(200, "hi\n")
-http_server.serve(8080, hi)
-```
-
 ## import "pipe"
 
 | function | what |
@@ -744,6 +741,7 @@ http_server.serve(8080, hi)
 | `p.read(buf, n)` | `RESULT<int>`, 0 at the end of input |
 | `p.read_all()` / `p.read_line()` | a fresh string / `OPTION<char *>`, `NONE` at the end |
 | `p.close_read()` / `p.close_write()` / `p.close()` | |
+| `pipe.make_fifo(path, mode = 0644)` | a named pipe on disk (linux) |
 
 ```c
 import "pipe"
@@ -803,42 +801,4 @@ println(now, time.weekday_name(time.day_of_week(time.time_unix())))
 let t = time.timer_start()
 work()
 println(f"{t.elapsed_ms():.3} ms")
-```
-
----
-
-## import "nums": tensors (numpy / pytorch style)
-
-`nums.tensor<T>`: an n-d array of any number type, cpu only, SIMD for
-float32 / float, threaded matmul. Views (`reshape transpose slice t[i]` ...)
-share the buffer; `clone` copies. Shapes broadcast like numpy.
-`cpc --manual nums.tensor` lists every name.
-
-| call | what |
-|---|---|
-| `nums.zeros(2, 3)` · `ones` · `full(v, ...dims)` · `rand` · `randn` | new tensors (float; `full`'s type is `v`'s) |
-| `nums.arange(n)` · `arange(lo, hi, step)` · `linspace(a, b, n)` · `eye(n)` · `array(1.0, 2, 3)` | ranges, identity, from values |
-| `t.shape[i]` · `t.ndim` · `t.size` · `len(t)` · `t.shape_str()` | shape |
-| `t.at(i, j) = x` · `t.item()` · `t.fill(v)` · `nums.assign(dst, src)` | elements, in place |
-| `t.reshape(2, -1)` · `t.transpose()` · `t.permute(2, 0, 1)` · `t.slice(dim, lo, hi)` · `t[i]` | views |
-| `t.unsqueeze(0)` · `t.squeeze()` · `t.expand(4, 3)` · `t.contiguous()` · `t.clone()` | views / copies |
-| `a + b` · `a * 2.0` · `1.0 - a` · `a += b` · `-a` | elementwise, broadcasting |
-| `t.exp()` `log sqrt abs relu sigmoid tanh square sin cos` · `nums.pow(t, 2.0)` · `t.clamp(lo, hi)` · `t.map(f)` | math |
-| `a > 0.5` (a `tensor<bool>`) · `nums.where(m, a, b)` · `any all count_nonzero equal allclose` | masks |
-| `t.sum()` · `t.sum(dim, keepdim)` · `mean max min prod var std argmax argmin norm` | reductions |
-| `a @ b` · `nums.matmul(a, b)` · `nums.dot(x, y)` · `nums.outer(x, y)` · `nums.set_threads(n)` | linear algebra |
-| `t.to_float()` · `to_float32` · `to_int` · `t.cast((int8)0)` | conversions |
-
-```c
-import "nums"
-import "math"
-
-math.seed(1)
-let x = nums.randn(64, 784).to_float32()          // a batch
-let w = nums.randn(784, 10).to_float32() * (float32)0.01
-let logits = (x @ w).relu()
-println(logits.shape_str(), logits.argmax(1)[0], logits.mean())
-let m = nums.arange(12).reshape(3, 4)
-m[0].fill(0)                                       // a view: writes into m
-println(m, m.sum(0), m > 5)
 ```

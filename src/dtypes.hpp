@@ -332,6 +332,7 @@ enum ir_op_t
                      //   and under those, for a struct result, where to put it.
                      //   pushes the result (a struct result: its address).
     IR_PUSH_RT,      // push a runtime anchor address (0 when unavailable):
+                     //   a = 7  this thread's thread_local block
                      //   a = 0  the embedded function table (for stack traces)
                      //   a = 1  the crash signal trampoline
                      //   a = 2  the sigreturn trampoline
@@ -474,6 +475,10 @@ struct ir_t
     list_t<ir_func_t*> funcs;
     sb_t               data;         // string literals & other rodata
     int                globals_size; // bss bytes
+    int                tls_size;     // thread_local bytes, rounded to 16 (0: none)
+    int                tls_area;     // bss offset of tls_size + 16 bytes: linux, the main thread's
+                                     //   block and its thread pointer (static programs);
+                                     //   windows, the loader's zero template and its tls index
     int                main_index;   // index into funcs, -1 if missing
     int                init_index;   // __global_init, -1 if not needed
     int                label_count;

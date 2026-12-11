@@ -3,24 +3,48 @@
 //
 //      files.write("notes.txt", "one\n")
 //      files.append("notes.txt", "two\n")
-//      let text = files.read("notes.txt")         // "one\ntwo\n"
-//      files.replace("notes.txt", "two", "2")      // exactly one "two", or an error
-//      files.directory.create("out/logs", true)    // with its parents
+//      let text = files.read("notes.txt")          // "one\ntwo\n"
+//      files.replace("notes.txt", "two", "2")       // exactly one "two", or an error
+//      files.directory.create("out/logs", true)     // with its parents
 //      for (let name in files.directory.list(".")) println(name)
-//      println(files.path.join("out", "a.txt"), files.path.extension("a.tar.gz"))   // out/a.txt gz
+//      println(files.path.join("out", "a.txt"), files.path.extension("a.tar.gz"))  // out/a.txt gz
 //
-//  files       read write append replace(p, old, new, all) open(p, "r"/"w"/"a"/..)
-//              exists size truncate delete copy move temp_dir
-//  directory   exists create(p, all) remove(p, all) list walk current set_current
-//  path        join normalize absolute relative is_absolute filename basename
-//              extension dirname exists is_file is_directory is_symlink
-//              metadata (metadata_t: size mode modified is_*) permissions
-//              set_permissions symlink canonicalize
+//  FILES
+//      read(p) -> RESULT<char *>             the whole file
+//      write(p, text[, size]) append(p, ..)  create / overwrite, or add to the end
+//      replace(p, old, new, all = false)     edit in place: one match unless all
+//      open(p, "r" | "w" | "a" | ..) -> RESULT<int>   an fd for std's read / write
+//      exists(p) size(p) truncate(p, n) delete(p) copy(a, b) move(a, b)
+//      read_lines(p) -> RESULT<vector<char *>>   lines without \n / \r\n
+//      temp_dir() -> char *                  temp_file(prefix) -> RESULT<char *>:
+//                                            a new empty file only we have
 //
-//  whatever can fail returns a RESULT (RESULT<int> with nothing to report
-//  is OK(0)): used as a plain value an error stops the program; or_else,
-//  `if (r)`, `?` or a match handle it. returned strings are fresh: free them.
-//  linux talks to the kernel directly; windows calls kernel32.
+//  OPEN FILES                                fds from open
+//      sync(fd)                              down to the disk (fsync)
+//      lock(fd, exclusive = true, wait = true) unlock(fd)   advisory, between processes
+//
+//  files.directory
+//      exists(p) create(p, all = false) remove(p, all = false)
+//      list(p) -> RESULT<vector<char *>>     sorted names in p (no . and ..)
+//      walk(p) -> RESULT<vector<char *>>     every path below p
+//      current() set_current(p)
+//
+//  files.path                                path strings:
+//      join(a, b) normalize absolute relative(p, base) is_absolute
+//      filename basename extension dirname
+//                                            what is on disk at a path:
+//      exists is_file is_directory is_symlink canonicalize
+//      symlink(target, link) link(target, link) (hard) read_link(p)
+//      set_modified(p, unix_secs)
+//      metadata(p) -> RESULT<metadata_t>     { size mode modified is_* }
+//      permissions(p) set_permissions(p, mode)
+//
+//  NOTES
+//      whatever can fail returns a RESULT (OK(0) when there is nothing to
+//      report): used as a plain value an error stops the program; or_else,
+//      `if (r)`, `?` or a match handle it. returned strings and vectors are
+//      fresh: free them (ds.free_all for a vector of names).
+//      linux talks to the kernel directly; windows calls kernel32.
 // ============================================================================
 
 import "ds"
@@ -180,6 +204,83 @@ RESULT<int> open(const char * p, const char * mode)
     let fd = open(p, flags, 420)              // 0644
     if (fd < 0) return ERR(os_error(fd))
     return OK(fd)
+}
+
+// the file's lines without "\n" / "\r\n" (fresh strings: ds.free_all). a
+// last line without its "\n" counts; an empty file has none
+RESULT<ds.vector<char *>> read_lines(const char * p)
+{
+    let text = read(p)?
+    defer free(text)
+    ds.vector<char *> out = {}
+    let from = 0
+    for (let i = 0; text[i] != 0; i++)
+    {
+        if (text[i] != '\n') continue
+        let n = i - from
+        if (n > 0 && text[i - 1] == '\r') n--
+        out.push(substr(text, from, n))
+        from = i + 1
+    }
+    if (text[from] != 0) out.push(to_str(text + from))
+    return OK(out)
+}
+
+// push what was written to fd down to the disk (fsync / FlushFileBuffers)
+RESULT<int> sync(int fd)
+{
+    if (__windows()) return os_result(_win(__u32(__wincall("FlushFileBuffers", fd))))
+    return os_result(syscall(74, fd))
+}
+
+// lock an open file against other processes that lock it too (advisory:
+// plain reads and writes still go through). exclusive: one holder; else
+// shared with other shared lockers. wait = false: an error at once when
+// someone else holds it. the lock goes with unlock or close
+RESULT<int> lock(int fd, bool exclusive = true, bool wait = true)
+{
+    if (__windows())
+    {
+        char ov[32]                                   // OVERLAPPED: from offset 0
+        memset(ov, 0, 32)
+        let flags = (exclusive ? 2 : 0) | (wait ? 0 : 1)   // LOCKFILE_EXCLUSIVE_LOCK, _FAIL_IMMEDIATELY
+        return os_result(_win(__u32(__wincall("LockFileEx", fd, flags, 0, 0xffffffff, 0xffffffff, ov))))
+    }
+    let op = (exclusive ? 2 : 1) | (wait ? 0 : 4)     // LOCK_EX / LOCK_SH, LOCK_NB
+    let r = syscall(73, fd, op)                       // flock
+    while (r == -4) r = syscall(73, fd, op)           // EINTR
+    return os_result(r)
+}
+
+// release lock(fd)
+RESULT<int> unlock(int fd)
+{
+    if (__windows())
+    {
+        char ov[32]
+        memset(ov, 0, 32)
+        return os_result(_win(__u32(__wincall("UnlockFileEx", fd, 0, 0xffffffff, 0xffffffff, ov))))
+    }
+    return os_result(syscall(73, fd, 8))              // LOCK_UN
+}
+
+int _temp_seq
+
+// a new empty file in temp_dir() that nobody else has: OK(its path, a
+// fresh string), "<prefix>-<random>". delete it when done
+RESULT<char *> temp_file(const char * prefix = "tmp")
+{
+    let dir = temp_dir()
+    defer free(dir)
+    for (let tries = 0; tries < 100; tries++)
+    {
+        let x = ((int)now() ^ ((int)&tries << 16)) + __atomic_add(&_temp_seq, 1) * 0x9e3779b97f4a7c15
+        let name = f"{dir}/{prefix}-{hex((uint)x & 0xffffffffffffu)}"
+        let fd = open(name, 193, 384)                 // O_WRONLY | O_CREAT | O_EXCL, 0600
+        if (fd >= 0) { close(fd); return OK(to_str(name)) }
+        if (fd != -17) return ERR(os_error(fd))       // EEXIST: try another name
+    }
+    return ERR(EXISTS)
 }
 
 // the directory for temporary files as a fresh string, without a trailing
@@ -660,6 +761,47 @@ submodule path
         free(t)
         free(l)
         return os_result(r)
+    }
+
+    // a hard link: link_path becomes another name for the file at target
+    RESULT<int> link(const char * target, const char * link_path)
+    {
+        if (!__windows()) return os_result(syscall(86, target, link_path))
+        let t = __win_wide(target), l = __win_wide(link_path)
+        let r = _win(__u32(__wincall("CreateHardLinkW", l, t, 0)))
+        free(t)
+        free(l)
+        return os_result(r)
+    }
+
+    // where the symlink p points, as written in it (a fresh string).
+    // windows: the final target, as canonicalize gives it
+    RESULT<char *> read_link(const char * p)
+    {
+        if (__windows()) return canonicalize(p)
+        char buf[4096]
+        let n = syscall(89, p, buf, 4095)                              // readlink
+        if (n < 0) return ERR(os_error(n))
+        buf[n] = 0
+        return OK(to_str(buf))
+    }
+
+    // set the file's modification time, in unix seconds (time.time_unix())
+    RESULT<int> set_modified(const char * p, int secs)
+    {
+        if (__windows())
+        {
+            let w = __win_wide(p)
+            let h = __wincall("CreateFileW", w, 0x100, 7, 0, 3, 0x02000000, 0)   // FILE_WRITE_ATTRIBUTES
+            free(w)
+            if (h == -1) return os_result(__win_last_error())
+            int ft = (secs + 11644473600) * 10000000                  // 100 ns ticks since 1601
+            let r = _win(__u32(__wincall("SetFileTime", h, 0, 0, &ft)))
+            __wincall("CloseHandle", h)
+            return os_result(r)
+        }
+        int ts[4] = { 0, 1073741822, secs, 0 }                         // atime: UTIME_OMIT
+        return os_result(syscall(280, -100, p, ts, 0))                 // utimensat(AT_FDCWD)
     }
 
     // the real absolute path: symlinks resolved, "." and ".." gone. p must exist

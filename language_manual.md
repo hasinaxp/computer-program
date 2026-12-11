@@ -178,12 +178,11 @@ int main()
 - **`match`** arms name union members bare or qualified:
   `circle(r) =>` and `geometry.circle(r) =>` both work.
 - **std** is always loaded and unprefixed (`print`, `len`, `alloc`, ...).
-  `lib/ds.cp`, `lib/math.cp`, `lib/regex.cp`, `lib/thread.cp`, `lib/net.cp`, `lib/web.cp`, `lib/time.cp`, `lib/process.cp`, `lib/pipe.cp`, `lib/signal.cp` are ordinary modules:
-  `import "thread"` then `thread.spawn(f, 1)`, `m.lock()`. `lib/nums/` is a
-  package (2.4).
+  `lib/ds.cp`, `lib/math.cp`, `lib/regex.cp`, `lib/thread.cp`, `lib/net.cp`, `lib/time.cp`, `lib/process.cp`, `lib/pipe.cp`, `lib/signal.cp` are ordinary modules:
+  `import "thread"` then `thread.spawn(f, 1)`, `m.lock()`.
 - **`cpc --manual net`** prints a library's top comment: an example and an
   index of every public name. `cpc --manual` alone lists the libraries; a
-  package and its modules work too (`cpc --manual nums`, `cpc --manual nums.tensor`).
+  package and its modules work too (`cpc --manual geo`, `cpc --manual geo.shapes`).
 - **Locals** can't take the name of a module imported in their file: pick
   another name or import it `as` something else.
 - Error messages and `--emit-ast` show a module's names qualified:
@@ -323,80 +322,6 @@ char buf[BUF_SIZE]
 println(GREETING)          // hello
 println(f"{BUF_SIZE}")     // error: unknown identifier (no macros in f-string holes)
 ```
-
-### 2.4 `nums`: tensors (numpy / pytorch style)
-
-`import "nums"` loads the package `lib/nums/`. Its first module,
-`nums.tensor`, is an n-dimensional array, `nums.tensor<T>` for any number
-type (every name is also `nums.<name>`). It runs on the cpu; float32 and
-float work in SIMD lanes and matmul is split over threads.
-
-```c
-import "nums"
-
-let a = nums.arange(6.0).reshape(2, 3)     // [[0, 1, 2], [3, 4, 5]]: float, like numpy
-let w = nums.randn(3, 4)                   // math.seed(n) makes it repeatable
-let y = a @ w + 1.0                        // matmul, then a number broadcast to every element
-println(y.shape_str(), y.sum(), y.mean(0))   // (2, 4) ... [.., .., .., ..]: dim 0 reduced
-println(a)                                 // [[0.0000, 1.0000, 2.0000],
-                                           //  [3.0000, 4.0000, 5.0000]]
-
-let x = nums.arange(-3, 4)                 // ints: the type comes from the arguments
-println(x * x, x > 0, nums.where(x > 0, x, 0))   // a tensor<bool> mask, then a pick
-let f = nums.full((float32)0.5, 1024, 1024)      // float32: half the memory, 4 lanes per op
-let g = f.to_float()                       // to_float / to_float32 / to_int / cast(t, (int8)0)
-```
-
-**Views share memory.** `reshape`, `transpose`, `permute`, `slice`,
-`t[i]`, `select`, `unsqueeze`, `squeeze` and `expand` return a new tensor
-over the same buffer, like pytorch. The buffer is reference counted: each
-view keeps it alive and the last one frees it. Writes through a view are
-seen by every other view. `clone` copies; `contiguous` copies only when it
-has to.
-
-```c
-let m = nums.zeros(3, 4)
-m[1].fill(7.0)                     // row 1 (a view) of m
-m.slice(1, 2, 4).fill(-1.0)        // columns 2 and 3
-m.at(0, 0) = 5.0                   // at(...) is a T&: an element
-m.transpose().at(3, 2) = 9.0       // m[2][3]
-let col = m.slice(1, 0, 1)         // shape (3, 1): still m's memory
-let copy = m.clone()               // its own buffer
-```
-
-**Broadcasting** follows numpy: shapes line up from the right, and a size-1
-(or missing) dimension stretches to match. A plain number works on either side
-of `+ - * /`. It converts to the element type, so `t + 2` works on a float
-tensor. `+= -= *= /=` write in place, through views too.
-
-```c
-let col = nums.arange(3.0).reshape(3, 1)
-let row = nums.arange(4.0)
-println(col + row)                   // (3, 4)
-println(10.0 - row, 2 * row)
-row *= 0.5                         // in place
-```
-
-| group | names |
-|---|---|
-| create | `zeros ones full(v, ...dims) arange linspace eye array(...values) from_ptr rand randn zeros_like ones_like full_like empty_like` |
-| views | `reshape(...dims)` (one -1 is inferred) `flatten transpose permute slice(dim, lo, hi, step) t[i] select(dim, i) squeeze unsqueeze expand share contiguous clone` |
-| elementwise | `+ - * /`, `-t`, `abs sqrt exp log sin cos tanh sigmoid relu square pow clamp maximum minimum map(f)` |
-| masks | `< <= > >= == !=` give `tensor<bool>`; `where any all count_nonzero equal allclose` |
-| reductions | `sum prod mean max min var std norm argmax argmin`: over everything (a number), or `(dim, keepdim = false)` (a tensor) |
-| linear algebra | `matmul` / `@` (1-d, 2-d, batched over leading dims), `dot outer`; `nums.set_threads(n)` (0: every cpu) |
-
-How it is fast:
-- Elementwise ops walk all operands together in memory order. Adjacent
-  dimensions that are contiguous in every operand merge into one, so a
-  contiguous op (or one with a broadcast number) is a single flat loop of
-  `f32x4` / `f64x2` operations.
-- matmul keeps a 4 x 8 (float32) or 4 x 4 (float) block of the result in
-  registers while it runs down k, over cache-sized panels. Large products are
-  split by rows over threads. That is about 20 GFLOPS per core in float32.
-- Reductions use four vector accumulators.
-- Integer `/` is C's (it truncates). Indexes, `dim` and `slice` bounds may be
-  negative (counted from the end), and they are always checked.
 
 ## 3. Program structure
 
@@ -1649,9 +1574,9 @@ println(c.n)        // 7
   `vec_t<T>`). All parameters must be bound by the arguments.
 - There is one instance per distinct binding. Instances are generated on
   demand and type-checked at instantiation.
-- A plain `T` parameter that another parameter already binds (`tensor<T>`,
-  `T *`) takes any number and converts it, so `t + 2` calls
-  `operator+(const tensor<T> &, T)` with `T = float`. When only plain `T`s
+- A plain `T` parameter that another parameter already binds (`vec_t<T>`,
+  `T *`) takes any number and converts it, so `v + 2` calls
+  `operator+(const vec_t<T> &, T)` with `T = float`. When only plain `T`s
   bind `T` (`max(T a, T b)`), the arguments must match exactly. A parameter
   that doesn't mention `T` (`float s`) converts like any other.
 - `(T)x` casts to a template parameter inside a template's body.
@@ -1867,6 +1792,10 @@ println(math.pow(math.big(2), 100) % 1000007)  // temporaries are fine: a + b * 
 | `files.replace(path, old, new, all = false)` | edit the file in place like an llm edit tool: `old` must appear exactly once, else `NOT_FOUND` (missing) / `INVALID` (ambiguous, or `old` empty). `all = true` replaces every occurrence. `RESULT<int>`: how many were replaced |
 | `files.open(path, mode)` | fopen style: `"r" "w" "a" "r+" "w+" "a+"`, new files `rw-r--r--`. `RESULT<int>`: the fd (`INVALID` for a bad mode) |
 | `files.temp_dir()` | the directory for temporary files, a fresh string without a trailing separator: `$TMPDIR` or `/tmp` on Linux, the user's temp folder on Windows |
+| `files.temp_file(prefix = "tmp")` | create a new empty file in `temp_dir()` that no one else has (`O_EXCL`, mode 0600): `RESULT<char *>`, its path |
+| `files.read_lines(path)` | `RESULT<ds.vector<char *>>`: the lines without `\n` / `\r\n`; a last line without `\n` counts |
+| `files.sync(fd)` | push what was written down to the disk (fsync / FlushFileBuffers) |
+| `files.lock(fd, exclusive = true, wait = true)` / `files.unlock(fd)` | an advisory whole file lock between processes (flock / LockFileEx); `wait = false` fails at once (`OS(11)`) when someone holds it. Closing the fd releases it too |
 
 `files.directory` (`RESULT<int>`, `OK(0)`, unless noted):
 
@@ -1893,6 +1822,9 @@ the disk (`/` separates; on Windows `\` too):
 | `metadata(p)` | `RESULT<files.metadata_t>`: `size mode modified is_file is_directory is_symlink` |
 | `permissions(p)` / `set_permissions(p, mode)` | the mode bits (`420` = `0644`) / chmod. Windows only knows read only (no `0200` bit) |
 | `symlink(target, link)` | make `link` point at `target` |
+| `link(target, link)` | a hard link: another name for the same file |
+| `read_link(p)` | `RESULT<char *>`: what the symlink holds (Windows: its final target) |
+| `set_modified(p, secs)` | set the modification time, unix seconds |
 | `canonicalize(p)` | `RESULT<char *>`: the real absolute path, links resolved; `p` must exist |
 
 ```c
@@ -1923,8 +1855,15 @@ files.replace("app.conf", "port=80", "port=8080")   // exactly one match, or an 
 | `process.exec(prog, args...)` | replace this program with `prog` (POSIX exec, `$PATH` searched as for spawn), output flushed first. Only returns on failure, with the error. Windows has no exec: `prog` runs as a child and this process exits with its exit code (as MSVC's `_execv` does) |
 | `process.spawn_io(in, out, err, prog, args...)` | `spawn`, with the child's stdin / stdout / stderr taken from these fds (`-1`: ours): a pipe end, a file, the same fd twice for `2>&1` |
 | `process.output(prog, args...)` | run it and wait: `RESULT<char *>`, everything it wrote to stdout (a fresh string), whatever its exit code; stderr stays ours |
+| `process.run_in(dir, prog, args...)` · `process.output_in(dir, prog, args...)` | `run` / `output` with the child working in `dir` (a relative `prog` is found from there on Linux). A missing `dir` is the error |
+| `process.spawn_with(opts, prog, args...)` | `spawn` with a `process.options { dir, stdin_fd, stdout_fd, stderr_fd }`; zero fields are "as ours": `process.options o = {.dir = "build", .stdout_fd = log}` |
 | `process.id()` | this process's pid |
 | `process.parent_id()` | the parent's pid (Windows: 0 if it can't be told) |
+| `process.run(prog, args...)` | spawn and wait: `RESULT<int>`, its exit code |
+| `process.exe_path()` | `RESULT<char *>`: this program's executable file |
+| `process.env(name)` | `OPTION<char *>`: the variable's value (a fresh string), `NONE` when unset |
+| `process.set_env(name, value)` / `process.unset_env(name)` | change this process's environment; children started from then on get it. `INVALID` for an empty name or one with `=` |
+| `process.environment()` | `ds.vector<char *>`: every `NAME=value` (fresh strings, `ds.free_all`) |
 
 ```c
 import "process"
@@ -1958,6 +1897,7 @@ Linux the ends are close-on-exec, so a child only gets the ones
 | `p.read_all()` | everything until the end of input: `RESULT<char *>`, a fresh string |
 | `p.read_line()` | the next line without `\n` / `\r\n`: `OPTION<char *>`, `NONE` at the end |
 | `p.close_read()` / `p.close_write()` / `p.close()` | close one end / both; closing twice is fine |
+| `pipe.make_fifo(path, mode = 0644)` | a named pipe on disk (mkfifo): unrelated processes `open` it, one to read and one to write. Linux only (`INVALID` on Windows) |
 
 ```c
 import "pipe"
@@ -2031,7 +1971,7 @@ once the handler returns); handlers run on a thread of their own there.
 `send` to another process ends it with exit code `128 + sig`, as an unhandled
 signal would on Linux.
 
-`import "net"` (lib/net.cp) adds IPv4 TCP and UDP. A socket is an `int`:
+`import "net"` (lib/net.cp) adds IPv4 TCP and UDP, and unix domain sockets. A socket is an `int`:
 the helpers below take it, and `read`, `write` and `close` work on it too
 (Windows included). Every call that can fail returns a `RESULT`: the peer
 closing is `ERR(CLOSED)` (sending never raises SIGPIPE), a timeout
@@ -2043,6 +1983,9 @@ closing is `ERR(CLOSED)` (sending never raises SIGPIPE), a timeout
 | `net.tcp_accept(fd)` | block for a client: its socket |
 | `net.tcp_connect(host, port, timeout_ms = 0)` | a connected socket; `host` is a name or `"1.2.3.4"` |
 | `net.udp_bind(port = 0, host = "0.0.0.0")` | a udp socket |
+| `net.udp_connect(host, port)` | a udp socket tied to one peer: `send_str` / `recv` work on it |
+| `net.unix_listen(path, backlog = 16)` · `net.unix_connect(path)` | a unix domain stream socket at a file path (accept with `tcp_accept`; delete a stale path first). Linux, and Windows 10 1803 on |
+| `net.hostname()` | this machine's name (a fresh string) |
 | `net.send_to(fd, host, port, s)` · `send_to(fd, addr, buf, n)` | one datagram |
 | `net.recv_from(fd, buf, n, from)` | one datagram into `buf`, its sender into `from` (a `net.address`) |
 | `net.send_all(fd, buf, n)` · `net.send_str(fd, s)` | all of it, however many writes that takes |
@@ -2104,111 +2047,6 @@ a DNS query over UDP to the first `nameserver` in `/etc/resolv.conf` (two
 tries of 2 s); Windows asks winsock's `getaddrinfo`. Sockets are made
 close-on-exec, so a spawned child doesn't inherit them.
 
-`import "web"` (lib/web.cp) is HTTP/1.1 on top of net, in two submodules:
-`web.request`, the client, and `web.http_server`. `web` itself holds what
-both use. Plain http only: an `https://` url is `ERR(INVALID)` (no TLS).
-
-| function | what |
-|---|---|
-| `request.get(url, timeout_ms = 30000)` | a `request.response { status, reason, headers, body, size }`, whatever its status; `r.header(name)` (any case) is an `OPTION<char *>`; prints as `200 OK` |
-| `request.post(url, body, content_type = form)` · `request.send(method, url, body = null, headers = "", timeout_ms)` | other methods; `headers`: `"Name: value"` lines separated by `\n` |
-| `request.fetch(url)` | just the body (a fresh string); 404 is `NOT_FOUND`, 401 / 403 `DENIED`, other 4xx / 5xx `INVALID` |
-| `http_server.serve(port, handler, host = "0.0.0.0")` | answer every request, a thread per connection; returns only if it can't listen |
-| `http_server.handle_connection(fd, handler)` | the requests of one accepted connection (your own accept loop) |
-| `q.reply(status, body, content_type = "text/plain; charset=utf-8", headers = "")` · `q.reply_bytes(status, data, n, ...)` · `q.redirect(location, status = 302)` | answer an `http_server.req { method, path, query, headers, body, size, fd }` |
-| `q.param(name)` · `q.header(name)` | a decoded query parameter · a header (`OPTION<char *>`) |
-| `web.parse_url(s)` · `web.url_encode(s)` / `url_decode` · `web.query_value(query, name)` · `web.status_text(404)` | a `web.url { scheme, host, port, path }` · `%XX` · `a=1&b=2` lookup · `"Not Found"` |
-
-```c
-import "web"
-from "web" import request, http_server
-
-let r = request.get("http://example.com/")
-println(r, r.size, r.header("content-type"))          // 200 OK 1256 text/html
-println(request.fetch("http://example.com/missing"))   // error: not found
-
-void hello(http_server.req & q)
-{
-    if (str_eq(q.path, "/api")) { q.reply(200, q.body, "application/json"); return }
-    let name = or_else(q.param("name"), to_str("you"))
-    let s = f"hi {name}\n"
-    q.reply(200, s)
-    free(name)
-}                                         // no reply: the server answers 404
-
-int main() { http_server.serve(8080, hello) }   // curl 'localhost:8080/?name=web' -> hi web
-```
-
-The client follows up to 5 redirects (a 303, or a 301 / 302 after a POST,
-becomes a GET) and reads content-length, chunked and until-close bodies.
-The server keeps HTTP/1.1 connections alive, answers `Expect: 100-continue`,
-reads content-length and chunked bodies (over 16 MiB: 413), answers 400 to
-what isn't HTTP and drops a client idle for 30 s.
-
-`import "ds"` (lib/ds.cp, not part of std) adds the containers:
-
-| function | notes |
-|---|---|
-| `ds.split(s, sep)` → `ds.vector<char *>` · `ds.join(parts, sep)` · `ds.free_all(parts)` | `split` allocates each part: `free_all` frees them |
-| `sort(v)` / `sort(v, less)` · `reverse` · `find(v, x)` · `binary_search(v, x)` | on a `ds.vector`; `find` / `binary_search` give an index or -1 |
-| `ds.vector<T>` | growable array: `push pop last insert remove_at clear reserve sort(v)` / `sort(v, less)`; `v[i]` is bounds checked (a panic with a trace); `v.count`; frees its buffer at scope exit |
-| `ds.hashmap<K, V>` | hash map: `set get(k)` (a `V*`, `null` when missing) `get(k, fallback) has remove`; `m[k]` inserts a zero value when missing (`m[w] += 1`); `char *` keys are copied in; other key types need `uint hash(K)` and `==` (or `key_eq`); frees everything at scope exit |
-| `ds.hashset<T>` | hash set: `add(x)` (`true` when new) `has remove clear union_with intersect_with subtract is_subset`; keys as in `ds.hashmap`; frees everything at scope exit |
-| `ds.data_view<T>` | a borrowed slice `{items, count}`: `ds.view(p, n)`, `ds.view(v)` (a vector), `ds.view("text")`, `slice(lo, hi)` (on a view or a vector) `find starts_with ends_with sort reverse binary_search to_vector`, `==`; `d[i]` is bounds checked. Owns nothing: valid while its owner lives and isn't resized. `data_view<char>` is a string view: prints as its text, `to_str(d)` copies it, `ds.split_view(s, sep)` cuts `s` (a string or a view) into views without allocating |
-| `ds.deque<T>` | ring buffer, O(1) at both ends and by index: `push_back push_front pop_back pop_front front back` (pointers) `clear`; `d[i]` is bounds checked; frees its buffer at scope exit |
-
-`import "regex"` (lib/regex.cp) adds regular expressions with Python's `re`
-syntax:
-- characters and classes: `.`, `[abc]`, `[^a-z]`, `\d \w \s \D \W \S`;
-- anchors: `\b \B ^ $`;
-- groups and alternatives: `( )`, `(?: )`, `|`;
-- repeats: `* + ? {n} {n,} {,m} {n,m}`, and their lazy forms with `?` after;
-- `(?i)` at the very start ignores case.
-
-There are no backreferences, and `^` / `$` mean the start and end of the
-whole string. Matching takes at most (pattern size × text length) steps, so a
-pattern like `(a+)+$` can't hang the way it does in Python or Perl. The
-engine keeps a visited set over a backtracking instruction list (RE2's
-"bit state").
-
-| function | notes |
-|---|---|
-| `regex.compile(pat)` → `regex.pattern` | a bad pattern stops the program with what is wrong; `regex.is_valid(pat)` checks first; frees itself |
-| `re.search(s)` / `re.search(s, from)` → `regex.found` | the leftmost match: `if (m)`, `m.group(i)` (a fresh string, `""` for a group that didn't take part), `m.start(i)` `m.end(i)` (-1 for none), `m.count` (groups + 1), `println(m)` |
-| `re.test(s)` · `re.full(s)` | a match anywhere · the whole string matches |
-| `re.matches(s)` | every match, for `for (let m in ...)` |
-| `re.find_all(s)` · `re.count(s)` | the matched texts (a `ds.vector<char *>`, `free_all`) · how many |
-| `re.replace(s, with)` | a fresh string; `\1` .. `\9` (`\0`: the whole match) in `with` insert groups |
-| `re.split(s)` | the text between matches (`free_all`) |
-| `regex.test(pat, s)` · `regex.replace(pat, s, with)` | one-off: compile, use, free |
-
-```c
-import "regex"
-
-let re = regex.compile("(\\w+)@(\\w+)\\.com")
-let m = re.search("mail bob@example.com today")
-if (m) println(m.group(1), m.group(2), m.start(), m.end())   // bob example 5 20
-println(regex.compile("-?\\d+").find_all("x=10, y=-3"))       // ["10", "-3"]
-println(regex.replace("(\\w+)=(\\w+)", "a=1 b=2", "\\2=\\1"))  // 1=a 2=b
-for (let w in regex.compile("\\b\\w").matches("the quick fox")) println(w.start(), w)   // 0 t, 4 q, 10 f
-regex.compile("a(b")                                       // panic: regex: missing ) at 3 in 'a(b'
-```
-
-```c
-println("x =", x, "pt =", p, 2.5)          // x = 3 pt = (1, 2) 2.500000
-eprintln("error:", code)                  // to stderr
-
-let fd = files.open("log.txt", "a")       // import "files"
-write(fd, "one line\n", 9)
-close(fd)
-
-write("progress: 50%\r")                 // raw, no newline
-flush()
-
-println(max(3, 9.5, 4), min(5u, 2u))       // 9.500000 2
-uint t0 = now()
-
-
 ### 8.8 Builtins (handled by the compiler, not std)
 
 | builtin | meaning |
@@ -2216,7 +2054,8 @@ uint t0 = now()
 | `min(...)`, `max(...)` on numbers | see 8.7 |
 | `__sb_hole(builder, v)` | append `v` to a string builder exactly as the f-string hole `{v}` does (backs `println(a, b, ...)`) |
 | `syscall(n, a1..a6)` | raw Linux syscall; returns `int` (negative errno on failure). Arguments must be integers or pointers. On Windows, it goes through the shim (11.6). |
-| `__clone(flags, stack_top, ctid, fn, arg)` | create a kernel thread; returns the child tid, or -1 on Windows (where `spawn` uses `CreateThread`). The child runs `fn(arg)` and then `exit` (thread only). |
+| `__clone(flags, stack_top, ctid, fn, arg)` | create a kernel thread; returns the child tid, or -1 on Windows (where `spawn` uses `CreateThread`). The child runs `fn(arg)` and then `exit` (thread only). With `CLONE_SETTLS` its thread pointer is `stack_top + __tls_size() - 16` (its `thread_local` block is above its stack). |
+| `__tls_size()` | the bytes a new thread needs for its `thread_local` block and thread pointer; 0 when the program has none |
 | `__windows()` | `true` when compiling for Windows: a constant, so the other branch costs nothing |
 | `__wincall("Name", args...)` | call a Win32 function (Microsoft x64 ABI, up to 12 integer / pointer arguments); `"dll!Name"` for a dll other than kernel32. Returns `rax` as an `int`. On Linux it compiles to 0. (std's own Windows code uses it; programs declare Win32 functions with `extern "user32" { ... }`, 8.11) |
 | `__libc("name")`, `__libc("name", "lib")` | the address of a C runtime function when the program links the C runtime anyway (it declares an extern library), else `null`. A *weak* import: it never makes a program depend on C. std uses it to cooperate with C (8.11) |
@@ -2602,6 +2441,30 @@ int n = {5}                                     // a scalar in braces
 - Global initializers run in `__global_init`, in source order (std's first,
   since std is spliced in first), before `main`. Initializers may call
   functions.
+- **`thread_local`** before a typed global gives every thread its own copy:
+
+  ```c
+  thread_local int depth                 // each thread counts its own
+  thread_local char scratch[256]
+  void worker(int id) { depth++ }        // main's depth is untouched
+  ```
+
+  Each copy starts zeroed, in every thread, so a `thread_local` takes no
+  initializer (set it in the thread). Values are not destroyed when a thread
+  ends (`_on_destroy` doesn't run for them). Reading or writing one costs a
+  load of the thread pointer, then a plain access. `&x` is this thread's
+  copy; hand that address to another thread and it reads yours.
+
+  How: Linux keeps the copies in the thread's TLS block, just below the
+  thread pointer `fs:[0]`. A program without the C runtime sets that up
+  itself: `_start` for the main thread (its block is in bss), and
+  `thread.spawn` for each new one (its block sits above its stack;
+  `__clone` passes it with `CLONE_SETTLS`). A program linked with libc
+  declares a `PT_TLS` segment instead, so `ld.so` and `pthread_create` place
+  the blocks. The layout is the same either way. Windows uses the image's
+  TLS directory, so the loader gives every thread a block, threads that C
+  code or Windows starts included, and the code reads
+  `TEB.ThreadLocalStoragePointer[_tls_index]`.
 
 ### 9.4 The heap (std, not the compiler)
 

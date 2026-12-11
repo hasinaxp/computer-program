@@ -4,19 +4,29 @@
 //      println(time.now_utc())                          // 2026-09-18 12:30:00
 //      let t = time.timer_start()
 //      work()
-//      println(f"{t.elapsed_ms()} ms")
+//      println(f"{t.elapsed_ms()} ms")                  // 12.5 ms
 //
-//  time_unix time_unix_ms     wall clock: seconds / ms since 1970 (UTC)
-//  time_ns                    monotonic ns, for measuring
-//  datetime                   { year month day hour minute second }, println
-//  now_utc datetime_from_unix unix_from_datetime
-//  day_of_week (0 = sunday) weekday_name
-//  timer                      timer_start elapsed_ns elapsed_ms elapsed_s restart
-//  (sleep_ms and time_ms are std)
+//  CLOCKS
+//      time_unix() -> int                  wall clock: seconds since 1970 (UTC)
+//      time_unix_ms() -> int               the same in milliseconds
+//      time_ns() -> int                    monotonic nanoseconds: for measuring
 //
-//  UTC only: no timezone database. the calendar math is howard hinnant's
-//  days <-> civil algorithm. linux: clock_gettime; windows: the compiler's
-//  syscall shim (GetSystemTimeAsFileTime / GetTickCount64).
+//  DATES                                   datetime { year month day hour minute second }
+//      now_utc() -> datetime               the current date and time; println(dt)
+//      datetime_from_unix(secs)            unix seconds -> datetime
+//      unix_from_datetime(dt) -> int       datetime -> unix seconds
+//      day_of_week(secs) -> int            0 = sunday ... 6 = saturday
+//      weekday_name(dow) -> char *         "sunday" ... (static: don't free)
+//
+//  TIMERS                                  timer: a stopwatch on the monotonic clock
+//      timer_start() -> timer              started now
+//      t.elapsed_ns() / elapsed_ms() / elapsed_s()     time since the start
+//      t.restart()                         start again from now
+//
+//  NOTES
+//      UTC only: no timezone database. sleep_ms and time_ms are in std.
+//      the calendar math is howard hinnant's days <-> civil algorithm.
+//      linux: clock_gettime. windows: GetSystemTimeAsFileTime / GetTickCount64.
 // ============================================================================
 
 

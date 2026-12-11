@@ -42,7 +42,7 @@ static void usage()
 }
 
 // lib/<name>.cp in --lib's directory or next to cpc, or 0
-// a library by name: "net" (net.cp), a package "nums" (nums/_package.cp), "nums.tensor"
+// a library by name: "net" (net.cp), a package "geo" (geo/_package.cp), "geo.shapes"
 static FILE * open_lib(const char * lib_dir, const char * name)
 {
     char * path = str_format("%s", name);
@@ -62,7 +62,7 @@ static FILE * open_lib(const char * lib_dir, const char * name)
 static int manual(const char * lib_dir, const char * name)
 {
     static const char * libs[] = { "std", "ds", "files", "math", "net", "pipe", "process",
-                                   "regex", "signal", "thread", "time", "web", "nums", 0 };
+                                   "regex", "signal", "thread", "time", 0 };
     char line[1024];
     if (!name)
     {

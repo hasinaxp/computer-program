@@ -7,21 +7,34 @@
 //      for (let x in re.matches(text)) println(x)
 //      println(regex.replace("\\d+", "a1b22", "#"))         // a#b#
 //
-//  compile is_valid           a pattern (frees itself) / is the syntax right
-//  search(p, s, from)         the first match: found (if (m), println(m))
-//  test full                  any match / the whole string
-//  matches count              iterate over / count non overlapping matches
-//  replace(p, s, with)        every match replaced
-//  group start end            a match's group text and offsets (0: whole)
-//  test / replace also take the pattern as a string.
+//  PATTERNS
+//      compile(src) -> pattern        a bad pattern stops the program
+//      is_valid(src) -> bool          check first
 //
-//  syntax is python's re (the common part):
+//  MATCHING                           p: a pattern
+//      p.search(s, from = 0) -> found the first match; if (m) / println(m)
+//      p.test(s) -> bool              a match anywhere
+//      p.full(s) -> bool              the whole string matches
+//      p.matches(s)                   for-in over the non overlapping matches
+//      p.count(s) -> int
+//      p.find_all(s) -> vector<char *>   the matched texts (ds.free_all)
+//      p.split(s) -> vector<char *>      the text between matches (ds.free_all)
+//      p.replace(s, with) -> char *      every match replaced
+//      test(src, s) replace(src, s, with)   the same with the pattern as a string
+//
+//  A MATCH                            m: found (g: a group, 0 = the whole match)
+//      m.group(g) -> char *           its text (fresh)
+//      m.start(g) m.end(g) -> int     its offsets in s
+//
+//  SYNTAX (python's re, the common part)
 //      .  [abc]  [^a-z]  \d \w \s \D \W \S  \b \B  ^  $
 //      ( )  (?: )  a|b  * + ? {n} {n,} {,m} {n,m}  and lazy *? +? ?? {n,m}?
 //      (?i) at the very start: ignore case.   \n \t \r \. \\ ... escapes
-//  no backreferences; ^ and $ are the ends of the whole string. matching
-//  backtracks with a visited set: time at most pattern * text, never
-//  exponential.
+//
+//  NOTES
+//      no backreferences; ^ and $ are the ends of the whole string. matching
+//      backtracks with a visited set: time at most pattern * text, never
+//      exponential. a pattern frees itself at scope exit.
 // ============================================================================
 import "ds"
 

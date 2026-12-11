@@ -1155,9 +1155,18 @@ static void gen_function(sema_t & sema, func_inst_t * inst)
 // ============================================================================
 
 // a global's storage in bss: at least a word, aligned to at least 8
-static void alloc_global(sema_t & sema, const char * name, type_t * t)
+static void alloc_global(sema_t & sema, const char * name, type_t * t, bool tls = false)
 {
-    global_var_t gv = { name, t, 0 };
+    global_var_t gv = { name, t, 0, tls };
+    if (tls) // the thread_local block: 16 byte alignment at most (the block's own)
+    {
+        int al = type_align(t) < 8 ? 8 : type_align(t) > 16 ? 16 : type_align(t);
+        sema.ir->tls_size = (sema.ir->tls_size + al - 1) & ~(al - 1);
+        gv.offset = sema.ir->tls_size;
+        sema.ir->tls_size += type_size(t) < 8 ? 8 : type_size(t);
+        add_global(sema, gv);
+        return;
+    }
     int align = type_align(t) < 8 ? 8 : type_align(t);
     sema.ir->globals_size = (sema.ir->globals_size + align - 1) & ~(align - 1);
     gv.offset = sema.ir->globals_size;
@@ -1174,6 +1183,7 @@ static ir_t * generate_ir(ast_node_t * program)
     sema.ir->init_index  = -1;
     sema.ir->argc_offset = -1;
     sema.ir->argv_offset = -1;
+    sema.ir->tls_area    = -1;
     sema.ir->runtime_init_index = -1;
     sema.ir->runtime_fini_index = -1;
     sema.ir->crash_index = -1;
@@ -1294,7 +1304,18 @@ static ir_t * generate_ir(ast_node_t * program)
                 error_at(decl->pos, "array '%s[]' needs an initializer list to size it", decl->name);
             t = type_array(t->inner, init->children.count);
         }
-        alloc_global(sema, decl->name, t);
+        bool tls = decl->op && str_eq(decl->op, "thread_local");
+        if (tls && decl->children.count > 1)
+            error_at(decl->pos, "a thread_local starts zeroed in every thread: '%s' can't have an "
+                     "initializer (set it in the thread)", decl->name);
+        alloc_global(sema, decl->name, t, tls);
+    }
+    if (sema.ir->tls_size) // the block's room in bss: see ir_t::tls_area
+    {
+        sema.ir->tls_size = (sema.ir->tls_size + 15) & ~15;
+        sema.ir->globals_size = (sema.ir->globals_size + 15) & ~15;
+        sema.ir->tls_area = sema.ir->globals_size;
+        sema.ir->globals_size += sema.ir->tls_size + 16;
     }
 
     // ---- pass 3: build __global_init (also registers `let` globals) ----

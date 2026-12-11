@@ -1,28 +1,44 @@
 // ============================================================================
-//  std.cp - the computer program standard library
+//  std.cp - the computer program standard library             (always loaded)
 //
 //      let name = read_line()                          // a line of stdin
 //      let n = or_else(parse_int(name), 0)             // a RESULT: OK(42) or ERR
 //      println(f"[{n:6}] [{n:-6}] {n:04}", hex(n))     // [    42] [42    ] 0042 0x2a
 //      int k = parse_int("7")                          // used plainly: an ERR stops
 //
-//  errors     ERROR RESULT<T> OPTION<T> os_result os_error or_else unwrap error
-//             message assert exit
-//  memory     alloc allocate realloc free memcpy memmove memset memcmp mem_eq
-//             alloc_pages free_pages
-//  strings    len str_eq concat substr index_of contains starts_with ends_with
-//             replace trim to_lower to_upper (fresh strings: free them)
-//  numbers    to_str parse_int parse_float hex format(spec) min max abs clamp swap
-//  io         print println eprint eprintln putstr flush read_line
-//             raw: open read write close seek tell (a negative errno)
-//  system     argc arg system exit process_exit sleep_ms time_ms now
-//  dynamic    load_dynamic_lib load_dynamic_func dynamic_error
+//  ERRORS
+//      RESULT<T>  OK(value) | ERR(ERROR)    what a function that can fail returns
+//      OPTION<T>  SOME(value) | NONE        a value that may be missing
+//      ERROR      NOT_FOUND EXISTS DENIED INVALID EOF TIMEOUT CLOSED NO_MEMORY OS(code)
+//      or_else(r, fallback) unwrap(r) error(r) message(e)
+//      os_result(n) os_error(n)             a raw call's negative errno -> RESULT / ERROR
+//      assert(cond, msg) exit(code)
+//  MEMORY
+//      alloc(n) (zeroed) allocate(n) realloc(p, n) free(p)
+//      memcpy memmove memset memcmp mem_eq(a, b, n)  alloc_pages free_pages
+//  STRINGS                                  every returned string is fresh: free it
+//      len str_eq concat substr(s, at, n) index_of contains starts_with ends_with
+//      replace(s, from, to) trim to_lower to_upper
+//  NUMBERS
+//      to_str(x) parse_int(s) parse_float(s) hex(v) format(x, spec)
+//      min max abs clamp(v, lo, hi) swap(a, b)
+//  OUTPUT / INPUT
+//      print println eprint eprintln (any values)  putstr(s) flush()
+//      read_line() -> char *                a line of stdin, without its \n
+//      raw fds: open read write close seek tell     (a negative errno on failure)
+//  SYSTEM
+//      argc() arg(i) system(cmd) exit(code) sleep_ms(ms) time_ms() now()
+//  DYNAMIC LIBRARIES
+//      load_dynamic_lib(path) load_dynamic_func(lib, name) dynamic_error()
 //
-//  automatically included into every program. it is written in the language
-//  itself and talks to the linux kernel directly through syscall() - there is
-//  no libc anywhere underneath. on windows the same functions call win32
-//  through __wincall where a linux syscall has no one to one translation
-//  (see compile_windows.hpp for the ones that do).
+//  NOTES
+//      a RESULT used like a plain value (`let n = parse_int(s)`) is its value,
+//      and an ERR stops the program with its message; `?`, or_else, `if (r)`
+//      or a match handle it instead. std is written in the language itself
+//      and talks to the linux kernel directly through syscall(): there is no
+//      libc underneath. on windows the same functions call win32 through
+//      __wincall where a syscall has no one to one translation (see
+//      compile_windows.hpp for those that do). a crash prints a stack trace.
 // ============================================================================
 
 // ---- errors -------------------------------------------------------------------

@@ -4,19 +4,36 @@
 //      let p = pipe.create()
 //      p.write("hello\n")
 //      p.close_write()
-//      println(p.read_line())         // hello
+//      println(p.read_line())                    // hello
 //
-//  pipe          { read_fd, write_fd } (-1 once closed)
-//  create        a new pipe (try_create: the RESULT instead of stopping)
-//  read write    read(p, buf, n), write(p, buf, n) / write(p, str)
-//  read_all      the text until every write end closes
-//  read_line     OPTION: NONE at the end of input
-//  close_read close_write close
+//  TYPE
+//      pipe { read_fd, write_fd }              bytes written to write_fd come out
+//                                              of read_fd; -1 once an end is closed
+//  MAKING ONE
+//      create() -> pipe                        a new pipe (failure stops the program)
+//      try_create() -> RESULT<pipe>            the same, the error yours to handle
 //
-//  reading blocks until there is data. hand an end to a child with
-//  process.spawn_io (process.output does it for you). linux: pipe2 with
-//  O_CLOEXEC; windows: CreatePipe. writing to a pipe nobody reads is
-//  ERR(CLOSED) (linux: only after signal.ignore(signal.PIPE)).
+//  READING (blocks until there is data)
+//      read(p, buf, n) -> RESULT<int>          up to n bytes; OK(0) at the end
+//      read_all(p) -> RESULT<char *>           everything until every writer closes
+//      read_line(p) -> OPTION<char *>          one line without its \n; NONE at the end
+//
+//  WRITING
+//      write(p, buf, n) / write(p, str)        all of it: OK(bytes written)
+//
+//  CLOSING
+//      close_read(p) close_write(p) close(p)   one end / both; closing twice is fine
+//
+//  NAMED PIPES
+//      make_fifo(path, mode = 0644)            a fifo on disk that unrelated processes
+//                                              open (linux only)
+//
+//  NOTES
+//      hand an end to a child with process.spawn_io (process.output does it
+//      for you). close your copy of the write end, or the reader never sees
+//      the end of input. writing when no reader is left is ERR(CLOSED)
+//      (linux: after signal.ignore(signal.PIPE), else the program ends).
+//      linux: pipe2 with O_CLOEXEC. windows: CreatePipe.
 // ============================================================================
 
 // a pipe's two ends: bytes written to write_fd come out of read_fd
@@ -131,3 +148,12 @@ void close_read(pipe & p)  { if (p.read_fd >= 0)  close(p.read_fd);  p.read_fd =
 // close the write end: the reader then sees the end of input
 void close_write(pipe & p) { if (p.write_fd >= 0) close(p.write_fd); p.write_fd = -1 }
 void close(pipe & p) { close_read(p); close_write(p) }   // close both ends
+
+// a named pipe (fifo) at path: unrelated processes open it like a file,
+// one to read and one to write (opening one end waits for the other).
+// linux only: windows' named pipes are a different thing (ERR(INVALID))
+RESULT<int> make_fifo(const char * path, int mode = 420)
+{
+    if (__windows()) return ERR(INVALID)
+    return os_result(syscall(259, -100, path, 0x1000 | (mode & 4095), 0))   // mknodat(AT_FDCWD, S_IFIFO)
+}

@@ -1,5 +1,5 @@
 // ============================================================================
-//  net.cp - tcp and udp over ipv4                             import "net"
+//  net.cp - tcp, udp (ipv4) and unix sockets                  import "net"
 //
 //      let s = net.tcp_connect("example.com", 80)     // a host name or "1.2.3.4"
 //      net.set_timeout(s, 5000)                       // reads / writes give up: ERR(TIMEOUT)
@@ -11,27 +11,55 @@
 //      let srv = net.tcp_listen(8080)                 // a server
 //      let c = net.tcp_accept(srv); net.send_str(c, "hi\n"); close(c)
 //
-//  addresses   address { ip, port } (prints a.b.c.d:port) parse_ip ip_str resolve
-//  tcp         tcp_listen(port, backlog, host) tcp_accept tcp_connect(host, port,
-//              timeout_ms) close_write
-//  udp         udp_bind(port, host) send_to(fd, addr | host, port, ..) recv_from
-//  send/recv   send_all send_str recv (OK(0): closed) recv_exact recv_str
-//              recv_line recv_all
-//  reader      reader_of(fd) read read_exact read_line read_all buffered
-//  waiting     poll(pollfd[], n, ms) (READ / WRITE) wait_readable
-//  options     set_timeout set_nodelay set_keepalive set_broadcast set_blocking
-//              set_option
-//  info        peer local sock_port
+//  ADDRESSES                     address { ip, port }: prints as a.b.c.d:port
+//      parse_ip("1.2.3.4") -> RESULT<int>     ip_str(ip) -> char *
+//      resolve(host) -> RESULT<int>           a name or dotted quad -> an ip
 //
-//  a socket is an int (std's read / write / close work on it too). failures
-//  are RESULTs: ERR(CLOSED) when the peer closed (never SIGPIPE),
-//  ERR(TIMEOUT), ERR(NOT_FOUND) for a host that doesn't resolve. names
-//  resolve without libc: dotted quads, localhost, /etc/hosts, then dns to
-//  /etc/resolv.conf's nameserver. web.cp builds http on top.
+//  TCP                           a socket is an fd (int)
+//      tcp_listen(port, backlog = 16, host = "0.0.0.0")   port 0: any free port
+//      tcp_accept(server) -> RESULT<int>      wait for the next client
+//      tcp_connect(host, port, timeout_ms = 0)  > 0: give up after it (ERR(TIMEOUT))
+//      close_write(fd)                        send end of input, keep reading
 //
-//  windows: winsock (ws2_32). sockets aren't file handles there, so this
-//  file installs std's __win_socket_hook, through which std's read / write
-//  / close reach recv / send / closesocket: a socket is used as on linux.
+//  UDP
+//      udp_bind(port = 0, host = "0.0.0.0")
+//      send_to(fd, address | host, port, buf, n | str)
+//      recv_from(fd, buf, n, address & from) -> RESULT<int>
+//      udp_connect(host, port)                one peer only: send_str / recv work
+//
+//  UNIX SOCKETS                  a stream to a local process, named by a path
+//      unix_listen(path, backlog = 16)        accept with tcp_accept
+//      unix_connect(path)
+//
+//  SEND / RECEIVE                OK(0) from a recv: the peer closed
+//      send_all(fd, buf, n) send_str(fd, s)   all of it, however many writes
+//      recv(fd, buf, n)                       what is there, up to n bytes
+//      recv_exact(fd, buf, n)                 exactly n bytes
+//      recv_str(fd, max = 4096) recv_line(fd) recv_all(fd)   fresh strings
+//
+//  READER                        buffered reads: no syscall per byte
+//      reader_of(fd, size = 8192) -> reader   frees its buffer at scope exit
+//      r.read(buf, n) read_exact(buf, n) read_line() read_all() buffered()
+//
+//  WAITING
+//      poll(pollfd[], n, ms = -1)             pollfd { fd, events, ready }:
+//                                             READ / WRITE bits; OK(how many ready)
+//      wait_readable(fd, ms = -1) -> RESULT<bool>
+//
+//  OPTIONS AND INFO
+//      set_timeout(fd, ms) set_nodelay set_keepalive set_broadcast
+//      set_blocking(fd, on) set_option(fd, level, name, value)
+//      peer(fd) local(fd) -> RESULT<address>  sock_port(fd) -> RESULT<int>
+//      hostname() -> char *                   this machine's name
+//
+//  NOTES
+//      std's read / write / close work on sockets too. failures are RESULTs:
+//      ERR(CLOSED) when the peer closed (never SIGPIPE), ERR(TIMEOUT),
+//      ERR(NOT_FOUND) for a host that doesn't resolve. names resolve without
+//      libc: dotted quads, localhost, /etc/hosts, then dns to
+//      /etc/resolv.conf's nameserver. windows: winsock (ws2_32); std's read
+//      / write / close reach recv / send / closesocket through
+//      __win_socket_hook, so a socket is used exactly as on linux. no ipv6 yet.
 // ============================================================================
 
 import "ds"     // the windows socket set
@@ -137,6 +165,63 @@ RESULT<int> tcp_connect(const char * host, int port, int timeout_ms = 0)
 // this side can still read its reply. close(fd) still frees the socket
 RESULT<int> close_write(int fd) => os_result(__sock_call(48, fd, 1))   // shutdown(SHUT_WR)
 
+// ---- unix sockets: a stream to another process, named by a file path ----------------
+
+// a sockaddr_un for path: its length, or 0 when the path is too long
+int __sockaddr_un(char * sa, const char * path)
+{
+    let n = len(path)
+    memset(sa, 0, 110)
+    if (n == 0 || n > 107) return 0
+    sa[0] = 1                                       // AF_UNIX
+    memcpy(sa + 2, path, n)
+    return 2 + n + 1
+}
+
+// listen on the socket file path (it must not exist yet: delete a stale
+// one first). accept clients with tcp_accept. OK(the listening
+// socket). linux, and windows 10 (1803) on
+RESULT<int> unix_listen(const char * path, int backlog = 16)
+{
+    char sa[110]
+    let n = __sockaddr_un(sa, path)
+    if (n == 0) return ERR(INVALID)
+    let fd = __socket(1, 1)
+    if (fd < 0) return os_result(fd)
+    let r = __sock_call(49, fd, sa, n)                              // bind
+    if (r >= 0) r = __sock_call(50, fd, backlog)                    // listen
+    if (r < 0) { close(fd); return os_result(r) }
+    return OK(fd)
+}
+
+// connect to the unix socket at path; OK(the socket)
+RESULT<int> unix_connect(const char * path)
+{
+    char sa[110]
+    let n = __sockaddr_un(sa, path)
+    if (n == 0) return ERR(INVALID)
+    let fd = __socket(1, 1)
+    if (fd < 0) return os_result(fd)
+    let r = __sock_call(42, fd, sa, n)
+    if (r < 0) { close(fd); return ERR(__net_error(r)) }
+    return OK(fd)
+}
+
+// this machine's name (a fresh string)
+char * hostname()
+{
+    char buf[400]
+    memset(buf, 0, 400)
+    if (__windows())
+    {
+        __winsock_init()
+        __wincall("ws2_32!gethostname", buf, 256)
+        return to_str(buf)
+    }
+    syscall(63, buf)                                // uname: nodename is its 2nd 65 byte field
+    return to_str(buf + 65)
+}
+
 // ---- udp --------------------------------------------------------------------------
 
 // a udp socket bound to port (0: any free port) on every interface or host's
@@ -149,6 +234,20 @@ RESULT<int> udp_bind(int port = 0, const char * host = "0.0.0.0")
     __sockaddr_in(sa, ip, port)
     let r = __sock_call(49, fd, sa, 16)                             // bind
     if (r < 0) { close(fd); return os_result(r) }
+    return OK(fd)
+}
+
+// a udp socket that talks to host:port only: send_str / send_all / recv
+// work on it, and datagrams from anyone else are dropped
+RESULT<int> udp_connect(const char * host, int port)
+{
+    let ip = resolve(host)?
+    let fd = __socket(2)
+    if (fd < 0) return os_result(fd)
+    char sa[16]
+    __sockaddr_in(sa, ip, port)
+    let r = __sock_call(42, fd, sa, 16)                             // connect: sets the peer
+    if (r < 0) { close(fd); return ERR(__net_error(r)) }
     return OK(fd)
 }
 
@@ -755,11 +854,12 @@ RESULT<int> __win_resolve(const char * host)
 // ---- the system calls ---------------------------------------------------------------
 
 // a new ipv4 socket: kind 1 tcp, 2 udp. or a negative error
-int __socket(int kind)
+int __socket(int kind, int family = 2)
 {
-    if (!__windows()) return syscall(41, 2, kind | 0x80000, 0)     // socket(AF_INET, type | SOCK_CLOEXEC, 0)
+    if (!__windows()) return syscall(41, family, kind | 0x80000, 0)   // socket(AF_INET / AF_UNIX, type | SOCK_CLOEXEC, 0)
     __winsock_init()
-    let s = __wincall("ws2_32!WSASocketW", 2, kind, kind == 1 ? 6 : 17, 0, 0, 0x80)  // IPPROTO_TCP / UDP,
+    let proto = family == 1 ? 0 : kind == 1 ? 6 : 17
+    let s = __wincall("ws2_32!WSASocketW", family, kind, proto, 0, 0, 0x80)  // IPPROTO_TCP / UDP,
     if (s == -1) return __wsa_error()                               //   WSA_FLAG_NO_HANDLE_INHERIT
     __sockets_add(s)
     return s

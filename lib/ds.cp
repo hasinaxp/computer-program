@@ -1,25 +1,42 @@
 // ============================================================================
 //  ds.cp - data structures and algorithms                     import "ds"
 //
-//      let v = ds.vector<int>{}; v.push(3); v.push(1); v.sort()   // [1, 3]
+//      let v = ds.vector<int>{}; v.push(3); v.push(1); v.sort()      // [1, 3]
 //      let m = ds.hashmap<char *, int>{}; m.set("a", 1); m["b"] += 2
-//      for (let k in m) println(k, m.get(k, 0))                       // keys
+//      for (let k in m) println(k, m.get(k, 0))                      // keys
 //      let parts = ds.split("a,b,c", ","); defer ds.free_all(parts)
-//      println(ds.join(parts, "-"))                                    // a-b-c
+//      println(ds.join(parts, "-"))                                   // a-b-c
 //
-//  vector<T>     push pop last clear reserve insert remove_at v[i] .count
-//  hashmap<K,V>  set get(k) -> V* | get(k, fallback) has remove m[k] (inserts 0)
-//  hashset<T>    add has remove clear union_with subtract intersect_with is_subset
-//  deque<T>      push_back push_front pop_back pop_front front back d[i]
-//  data_view<T>  a borrowed slice: view(p, n) view(v) view(str) slice(x, lo, hi)
-//                == != starts_with ends_with to_vector to_str (for <char>)
-//  algorithms    sort(x[, less]) reverse find binary_search  (vector or view)
-//  strings       split(s, sep) / split_view (no copies) join free_all
+//  vector<T>                     a growable array
+//      v.push(x) pop() last() clear() reserve(n) insert(i, x) remove_at(i)
+//      v[i] v.count
+//  hashmap<K, V>                 keys hashed by value (char * by its text)
+//      m.set(k, v) has(k) remove(k)
+//      m.get(k) -> V *           null when absent
+//      m.get(k, fallback) -> V   the value, or fallback
+//      m[k]                      a V&, inserting 0 when absent
+//  hashset<T>
+//      s.add(x) -> bool          true when x was new
+//      has remove clear union_with subtract intersect_with is_subset
+//  deque<T>                      a ring buffer
+//      push_back push_front pop_back pop_front front() back() (T *) d[i]
+//  data_view<T>                  a borrowed slice: { items, count }, frees nothing
+//      view(p, n) view(v) view(str) slice(x, lo, hi)
+//      == != starts_with ends_with to_vector to_str (a view<char>)
+//  algorithms                    on a vector or a view
+//      sort(x) sort(x, less) reverse(x) find(x, v) -> index | -1
+//      binary_search(x, v) -> index | -1      (x sorted)
+//  strings
+//      split(s, sep) -> vector<char *>        fresh copies: free with free_all
+//      split_view(s, sep) -> vector<data_view<char>>   no copies
+//      join(parts, sep) -> char *             free_all(v)
 //
-//  every container frees its memory at scope exit (copying it out moves
-//  it) and speaks the python protocol: for-in, len(), `x in c`, if (c),
-//  println(c) / f"{c}". elements are copied as plain bytes, not destroyed
-//  with the container (free strings with free_all).
+//  NOTES
+//      every container frees its memory at scope exit; returning or copying
+//      it out of a local moves it. they all speak the python protocol:
+//      for-in, len(x), `x in c`, if (c), println(c) / f"{c}". elements are
+//      copied as plain bytes and not destroyed with the container (free
+//      strings with free_all).
 // ============================================================================
 
 // ---- vector<T>: a growable array ----------------------------------------------------

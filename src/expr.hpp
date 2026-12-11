@@ -290,6 +290,12 @@ static type_t * gen_call_named(genfn_t & g, const char * name,
         emit(g, IR_SYSCALL, args.count);
         return type_prim(TYPE_INT);
     }
+    if (str_eq(name, "__tls_size")) // a new thread's thread_local block + thread pointer (0: none)
+    {
+        if (args.count) error_at(pos, "__tls_size() takes no arguments");
+        emit(g, IR_PUSH_INT, g.sema->ir->tls_size ? g.sema->ir->tls_size + 16 : 0);
+        return type_prim(TYPE_INT);
+    }
     if (str_eq(name, "__clone"))
     {
         if (args.count != 5)
@@ -970,7 +976,7 @@ static type_t * pure_lvalue(genfn_t & g, ast_node_t * node, addr_t * out)
             return ref ? local->type->inner : local->type;
         }
         global_var_t * global = find_global(*g.sema, node->name);
-        if (global)
+        if (global && !global->tls)
         {
             *out = { IR_GLOBAL_ADDR, global->offset, false, 0 };
             return global->type;
@@ -1339,6 +1345,12 @@ static type_t * gen_addr(genfn_t & g, ast_node_t * node)
                 return local->type;
             }
             global_var_t * global = find_global(*g.sema, node->name);
+            if (global && global->tls) // this thread's copy: its block + the offset
+            {
+                emit(g, IR_PUSH_RT, 7);
+                if (global->offset) { emit(g, IR_PUSH_INT, global->offset); emit(g, IR_ADD); }
+                return global->type;
+            }
             if (global)
             {
                 emit(g, IR_GLOBAL_ADDR, global->offset);

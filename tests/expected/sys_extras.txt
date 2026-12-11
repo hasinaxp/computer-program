@@ -1,0 +1,24 @@
+5050 false 0 none true
+false
+true 1 5 true
+3000 42 true
+4000 4000 0 true false
+none
+two child two
+
+[]
+ error: invalid
+3 true
+/usr
+ 0
+error: not found
+["one", "two", "", "last"] 4
+error: try again
+0 0
+1000000000
+/usr
+
+5 true
+hello unix
+dgram true
+false false

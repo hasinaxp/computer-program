@@ -278,6 +278,26 @@ static void gen_float_op(codegen_t & cg, ir_op_t op)
 // spawn a thread: pops [arg, fn, ctid, stack_top, flags] (pushed in the
 // opposite order), pushes the child tid. the child runs fn(arg) on the new
 // stack and exits via SYS_exit (which, under CLONE_THREAD, ends only itself).
+// r = this thread's thread_local block. linux: the thread pointer fs:[0]
+// points at itself, and the block is the tls_size bytes below it (glibc's
+// layout for the program's PT_TLS, and the one _start / spawn build without
+// libc): the caller subtracts tls_size. windows: the loader's block for the
+// image, TEB.ThreadLocalStoragePointer[_tls_index] (r11 is clobbered)
+static void x_tls_base(codegen_t & cg, int r)
+{
+    uint8_t rex = (uint8_t)(REX_W | (r >= 8 ? REX_R : 0));
+    if (!cg.windows) { B(0x64, rex, OP_MOV_LOAD, MODRM(MOD_IND, r, RSP), 0x25, 0, 0, 0, 0); return; }  // mov r, fs:[0]
+    B(0x65, rex, OP_MOV_LOAD, MODRM(MOD_IND, r, RSP), 0x25, 0x58, 0, 0, 0);    // mov r, gs:[0x58]
+    B(REX_W | REX_B, OP_MOV_IMM + LO3(R11));                                  // mov r11, &_tls_index
+    add_fixup(cg, fixup_t::BSS_ABS64, cg.ir->tls_area + cg.ir->tls_size);
+    b8(cg, 0);
+    B(REX_R | REX_B, OP_MOV_LOAD, MODRM(MOD_IND, R11, R11));                  // mov r11d, [r11]
+    uint8_t rx = (uint8_t)(REX_W | REX_X | (r >= 8 ? REX_R | REX_B : 0));
+    uint8_t sib = (uint8_t)((3 << 6) | (LO3(R11) << 3) | LO3(r));             // [r + r11*8]
+    if (LO3(r) == RBP) B(rx, OP_MOV_LOAD, MODRM(MOD_DISP8, r, RSP), sib, 0);
+    else               B(rx, OP_MOV_LOAD, MODRM(MOD_IND, r, RSP), sib);
+}
+
 static void gen_clone(codegen_t & cg)
 {
     if (cg.windows) // threads are linux-only: report failure (-1) cleanly
@@ -299,7 +319,10 @@ static void gen_clone(codegen_t & cg)
     B(REX_W, OP_GRP1_IMM8, MODRM_RR(EXT_SUB, RSI), 16);       // sub rsi, 16
     B(REX_W | REX_B, OP_MOV_STORE, MODRM_RR(RDX, R10));       // mov r10, rdx  (child_tid, cleared on exit)
     B(OP_XOR, MODRM_RR(RDX, RDX));                            // xor edx, edx  (parent_tid: unused)
-    B(REX_R | REX_B, OP_XOR, MODRM_RR(R8, R8));               // xor r8d, r8d  (tls: unused)
+    // tls (used with CLONE_SETTLS): the thread pointer, tls_size bytes above the
+    // stack top: spawn puts the thread's block there (see __tls_size)
+    B(REX_W | REX_R, OP_LEA, MODRM(MOD_DISP32, R8, RSI));     // lea r8, [rsi + tls_size + 16]
+    b4(cg, (uint32_t)(cg.ir->tls_size + 16));
     x_mov_r32_imm(cg, RAX, SYS_CLONE);                        // mov eax, SYS_clone
     B(OP_ESC, OP2_SYSCALL);                                   // syscall
 
@@ -581,6 +604,13 @@ static void gen_ins(codegen_t & cg, ir_func_t * fn, ir_ins_t & ins,
         case IR_PUSH_RT: // runtime anchor address, or 0 when this target lacks it
         {
             if (ins.a == 3) { x_push(cg, R11); break; } // a closure's record (r11 on entry)
+            if (ins.a == 7)                              // this thread's thread_local block
+            {
+                x_tls_base(cg, RAX);
+                if (!cg.windows) { B(REX_W, OP_GRP1_IMM32, MODRM_RR(EXT_SUB, RAX)); b4(cg, (uint32_t)cg.ir->tls_size); }
+                x_push_rax(cg);
+                break;
+            }
             if (ins.a == 6) // a C entry (a callback's address)
             {
                 B(REX_W, OP_MOV_IMM + RAX);
@@ -763,6 +793,16 @@ static void gen_start(codegen_t & cg, int c_exit, int c_atexit, bool c_inits)
         B(OP_XOR, MODRM_RR(RSI, RSI));                          // xor esi, esi
         B(OP_XOR, MODRM_RR(RDX, RDX));                          // xor edx, edx
         x_call_import(cg, c_atexit);                            // __cxa_atexit(rtld_fini, 0, 0)
+    }
+    if (ir->tls_size && c_exit < 0) // no libc to set up thread_locals: the main thread's block is in bss
+    {
+        B(REX_W, OP_MOV_IMM + RSI);                             // mov rsi, &thread pointer
+        add_fixup(cg, fixup_t::BSS_ABS64, ir->tls_area + ir->tls_size);
+        b8(cg, 0);
+        B(REX_W, OP_MOV_STORE, MODRM(MOD_IND, RSI, RSI));       // mov [rsi], rsi   (it points at itself)
+        x_mov_r32_imm(cg, RDI, 0x1002);                         // ARCH_SET_FS
+        x_mov_r32_imm(cg, RAX, 158);                            // arch_prctl
+        B(OP_ESC, OP2_SYSCALL);
     }
     B(OP_XOR, MODRM_RR(RBP, RBP));                              // xor ebp, ebp
     B(REX_W, OP_MOV_LOAD, MODRM(MOD_IND, RAX, RSP), SIB_RSP);   // mov rax, [rsp]      (argc)
@@ -1242,7 +1282,8 @@ static void compile_to_elf(ir_t * ir, const char * out_path)
     const int ET_EXEC = 2, EM_X86_64 = 0x3e;
     const int PT_LOAD = 1, PT_DYNAMIC = 2, PT_INTERP = 3, PF_X = 1, PF_W = 2, PF_R = 4;
     const uint32_t PT_GNU_STACK = 0x6474e551;
-    int phnum = dynamic ? 5 : 3;
+    const int PT_TLS = 7;
+    int phnum = (dynamic ? 5 : 3) + (ir->tls_size ? 1 : 0);
     const int EHDR_SIZE = 64, PHDR_SIZE = 56;
 
     // elf header (64 bytes)
@@ -1285,6 +1326,14 @@ static void compile_to_elf(ir_t * ir, const char * out_path)
         W4(PT_DYNAMIC); W4(PF_R | PF_W);
         W8(data_off + (dyn.dynamic - data_vaddr)); W8(dyn.dynamic); W8(dyn.dynamic);
         W8(dyn.dynamic_size); W8(dyn.dynamic_size); W8(8);
+    }
+
+    if (ir->tls_size) // thread_locals: zeroed (no initial image), placed by the loader / libc
+    {
+        uint64_t at = bss_vaddr + (uint64_t)ir->tls_area;
+        W4(PT_TLS); W4(PF_R);
+        W8(data_off + (at - data_vaddr)); W8(at); W8(at);
+        W8(0); W8((uint64_t)ir->tls_size); W8(16);
     }
 
     // a stack that is not executable

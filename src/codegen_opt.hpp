@@ -1980,7 +1980,16 @@ static void gen_ins_opt(opt_t & o, int i)
             gen_fallback(o, ins, pops, 1);
             break;
         }
-        case IR_PUSH_RT:  gen_fallback(o, ins, 0, 1); break;
+        case IR_PUSH_RT:
+            if (ins.a == 7) // the thread_local block: a register (linux: tls_size below the thread pointer)
+            {
+                int r = alloc_reg(o, reg_bit(R11));
+                x_tls_base(cg, r);
+                vpush(o, v_reg(r, cg.windows ? 0 : -(int64_t)cg.ir->tls_size));
+                break;
+            }
+            gen_fallback(o, ins, 0, 1);
+            break;
     }
 
     // a compare result stays in the flags only for a jump / not / pop right after

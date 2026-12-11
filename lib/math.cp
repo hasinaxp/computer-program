@@ -1,25 +1,35 @@
 // ============================================================================
 //  math.cp - numbers beyond + - * /                           import "math"
 //
-//      println(math.sin(math.PI / 2), math.pow(2.0, 0.5))         // 1 1.414..
-//      math.seed(42); let d = math.rand_range(1, 7)              // a die roll
+//      println(math.sin(math.PI / 2), math.pow(2.0, 0.5))       // 1 1.414..
+//      math.seed(42); let d = math.rand_range(1, 7)            // a die roll
 //      let f = math.big(1)
 //      for (let i = 1; i <= 30; i++) f = f * i
-//      println(f, f.digits())                                      // 30! and 33
+//      println(f, f.digits())                                    // 30! and 33
 //
-//  constants   PI TAU E SQRT2 LN2 LN10  inf() nan() is_nan is_inf
-//  roots       cbrt hypot      (sqrt is std)
-//  rounding    floor ceil trunc round fmod
-//  exp / log   exp log log2 log10 pow
-//  trig        sin cos tan asin acos atan atan2 sinh cosh tanh
-//  integers    gcd lcm
-//  random      seed rand (64 bits) random [0,1) rand_range [lo,hi) uniform
-//  bigint      big(int) big("123..")  + - * / % == < (also with int) clone
-//              divmod is_zero sign abs to_int pow digits, println / f"{b}"
+//  CONSTANTS       PI TAU E SQRT2 LN2 LN10
+//                  inf() nan() is_nan(x) is_inf(x)
+//  FLOATS          (all take and give float)
+//      roots       cbrt hypot(x, y)                    (sqrt is std)
+//      rounding    floor ceil trunc round fmod(a, b)
+//      exp / log   exp log log2 log10 pow(x, y)
+//      trig        sin cos tan asin acos atan atan2(y, x) sinh cosh tanh
+//  INTEGERS        gcd(a, b) lcm(a, b)
+//  RANDOM          seed(s)           the same seed, the same numbers
+//                  rand() -> uint    64 random bits
+//                  random()          a float in [0, 1)
+//                  rand_range(lo, hi)  an int in [lo, hi)
+//                  uniform(lo, hi)     a float in [lo, hi)
+//  BIGINT          arbitrary precision integers
+//      big(int) big("123..")            make one
+//      + - * / % == < (with a bigint or an int)   println(b) / f"{b}"
+//      clone divmod(a, b, q, r) pow(b, e) abs sign is_zero to_int digits
 //
-//  floats are written over + - * / and sqrtsd (no libm), about 1 ulp on the
-//  usual ranges (sin / cos lose precision past |x| ~ 1e6). random is
-//  xorshift64: not for cryptography. min, max, abs, clamp, swap are std.
+//  NOTES
+//      floats are written over + - * / and sqrtsd (no libm), about 1 ulp on
+//      the usual ranges (sin / cos lose precision past |x| ~ 1e6). random is
+//      xorshift64, not for cryptography. min, max, abs, clamp, swap are std.
+//      a bigint frees itself at scope exit; clone copies one.
 // ============================================================================
 
 // ---- constants -------------------------------------------------------------------

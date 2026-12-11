@@ -46,6 +46,7 @@ for src in examples/*.cp tests/programs/*.cp tests/windows/*.cp; do
     [ "$name" = "c_static" ] && [ ! -f tests/programs/c_static.a ] && continue
     [ "$name" = "c_link" ] && [ ! -f tests/windows/c_link_msvc_archive.lib ] && continue
     [ "$name" = "files_api" ] && continue   # symlinks / unix permissions: linux only
+    [ "$name" = "sys_extras" ] && continue  # sh, fifos, symlinks: linux only
     expected="tests/expected/$name.txt"
     case "$src" in tests/windows/*) expected="tests/windows/expected/$name.txt" ;; esac
 

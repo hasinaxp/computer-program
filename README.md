@@ -790,19 +790,6 @@ TCP and UDP, DNS without libc, raw sockets over syscalls on Linux, winsock on Wi
 through `read` / `write` / `close` just the same) - `examples/netping.cp`
 runs a server thread and a client in one process.
 
-### HTTP (lib/web.cp)
-
-```c
-import "web"
-from "web" import request, http_server
-
-let r = request.get("http://example.com/")      // status, headers, body; redirects followed
-println(r.status, r.header("content-type"))
-
-void hello(http_server.req & q) => q.reply(200, f"hi {q.path}\n")
-http_server.serve(8080, hello)                 // a thread per connection, keep-alive
-```
-
 ### Threads (lib/thread.cp, linux)
 
 ```c
@@ -827,8 +814,9 @@ int main()
 
 Real kernel threads: `spawn` is built on the compiler's `__clone` builtin
 (clone(2) with a fresh stack), `join`, `mutex` and `condition` on futex(2),
-and the compiler's atomic builtins. `detach`, `try_lock`, `yield` and `id`
-are there too. Read lib/thread.cp; it is short.
+and the compiler's atomic builtins. `rwlock`, `semaphore`, `atomic`,
+`channel<T>`, `detach`, `try_lock`, `yield`, `id` and `cpu_count` are there
+too. `thread_local int x` (the language) gives each thread its own global.
 
 ### Calling C
 

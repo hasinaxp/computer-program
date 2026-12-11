@@ -1,20 +1,45 @@
-nums: a numpy / pytorch style tensor package, and vector registers in the optimizer
+lib: drop web and nums for now; clearer manuals at the top of every lib file
 
-- lib/nums/ (new package): _package.cp re-exports nums.tensor. tensor.cp: nums.tensor<T>,
-  n-d strided views over a refcounted buffer (views share memory); creation (zeros ones full
-  arange linspace eye array rand randn ...), views (reshape transpose permute slice t[i]
-  squeeze unsqueeze expand), broadcasting + - * / and op=, unary math, masks / where,
-  reductions (all or per dim), matmul / @ (batched; register tiled f32x4 / f64x2 kernels,
-  threaded), numpy style printing with summaries. dims merge so contiguous ops are one loop.
-- compiler, templates: a bare T param already bound by another param (tensor<T>, T*) converts
-  numbers (t + 2 on a float tensor); params not mentioning T convert normally (sema.hpp
-  fit_params). (T)x casts parse inside templates (ast.hpp).
-- compiler, named array sizes / bytes<N> resolve in the declaring module (nums.tensor<float>
-  used from another file).
-- optimizer: 16 byte vector locals used only whole live in xmm4..15 (ir_util.hpp
-  ir_vector_slots, codegen_opt.hpp plan_frame / IR_SIMD / IR_COPY, simd_x64.hpp register
-  operands); v = a op b / v += e computes into v (expr.hpp, simd.hpp); lane-typed scalars in
-  memory splat with movss/movsd + pshufd. f32 matmul 1.3 -> 22 GFLOPS per core, f64 2.6 -> 10.
-- cpc --manual knows packages (nums, nums.tensor).
-- tests/programs/tensors.cp (+ expected). docs: language_manual.md 2.4 (nums), 8.4 template
-  conversions and (T)x, vector speed notes, 15 vector locals; cheatsheet import "nums".
+- removed lib/web.cp and the lib/nums package, with their tests (web_api, tensors), their
+  sections in README.md, cheatsheet.md and language_manual.md, and their entries in
+  cpc --manual. the compiler work that came with nums (template number conversion, vector
+  registers in the optimizer) stays; its doc examples now use vec_t instead of tensor.
+- lib/*.cp top comments (what cpc --manual prints) rewritten in one layout: the summary line,
+  an example, then sections (CLOCKS, FILES, MATCHING, ...) listing each name with its
+  arguments, its return type where it matters and a few words on what it does, then NOTES
+  (errors, ownership, platform details). regex now lists find_all and split; net no longer
+  points at web.cp.
+
+systems libs: the missing pieces of a general purpose low level language
+
+- thread: cpu_count, condition wait_ms (a timeout), semaphore (acquire release try_acquire),
+  atomic (load store add sub exchange compare_swap), channel<T> (send recv try_recv close,
+  len, for-in until closed and empty). thread.cp now imports ds.
+- process: env / set_env / unset_env / environment (linux keeps its own copy once changed, and
+  spawn / exec pass it on; windows uses the process environment), run (spawn + wait: the
+  exit code), exe_path.
+- files: read_lines, temp_file (O_EXCL, 0600), sync (fsync), lock / unlock (flock /
+  LockFileEx, advisory); path.link (hard), path.read_link, path.set_modified (utimensat /
+  SetFileTime).
+- pipe: make_fifo (mkfifo, linux only).
+- net: unix_listen / unix_connect (AF_UNIX streams, accepted with tcp_accept), udp_connect,
+  hostname. __socket takes the address family.
+- headers, cheatsheet and language manual list them; tests/programs/sys_extras.cp covers them
+  (skipped on windows: it uses sh, fifos and symlinks).
+
+thread_local, rwlock, and a working directory for child processes
+
+- language: `thread_local int x` before a typed global: one zeroed copy per thread (no
+  initializer: an error says so). ir: global_var_t.tls, ir->tls_size / tls_area; an access is
+  IR_PUSH_RT 7 (this thread's block) + the offset, kept in a register by the optimizer.
+  linux: the block sits below the thread pointer fs:[0] (glibc's variant II layout): static
+  programs set fs in _start (main's block in bss) and spawn puts each thread's block above
+  its stack (__clone passes it with CLONE_SETTLS; new builtin __tls_size()); programs with
+  libc get a PT_TLS segment so ld.so / pthread place them. windows: an IMAGE_TLS_DIRECTORY64,
+  read through TEB.ThreadLocalStoragePointer[_tls_index].
+- thread: rwlock (read_lock read_unlock write_lock write_unlock try_*), writer preferring,
+  futex based with no syscall when uncontended.
+- process: options { dir stdin_fd stdout_fd stderr_fd } + spawn_with, run_in, output_in
+  (linux: chdir in the child before exec, failure reported like a failed exec; windows:
+  CreateProcessW's current directory).
+- tests: sys_extras covers them; errors/thread_local_init.cp. vscode highlights thread_local.

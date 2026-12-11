@@ -1,24 +1,37 @@
 // ============================================================================
 //  signal.cp - signals: Ctrl-C, SIGTERM, ...                  import "signal"
 //
-//      void on_int(int sig) { println("bye") ; exit(130) }
-//      signal.register(signal.INT, on_int)    // a function the kernel calls
-//      signal.catch(signal.TERM)               // or just count them: no handler code
+//      signal.catch(signal.TERM)                // count it quietly: no handler code
 //      while (!signal.caught(signal.TERM)) work()
 //
-//  HUP INT QUIT KILL USR1 USR2 PIPE ALRM TERM CHLD CONT STOP WINCH
-//  register(sig, handler)   run handler(sig) the moment it comes
-//  ignore restore           drop it / back to the default action
-//  catch caught(sig)        count it quietly / take the count (resets to 0)
-//  wait(sig)                block until it comes
-//  raise(sig) send(pid, sig) name(sig)
+//      void on_int(int sig) { write("bye\n"); exit(130) }
+//      signal.register(signal.INT, on_int)      // or run a function the moment it comes
 //
-//  a handler interrupts the program like C's signal(): it should only set
-//  a flag, write() or exit(), not allocate or print. catch / caught / wait
-//  are the safe way. linux: rt_sigaction with SA_RESTART; SEGV, FPE, BUS
-//  stay std's (the crash trace). windows has no signals: Ctrl-C is INT,
-//  Ctrl-Break QUIT, closing the console TERM, on a thread of their own;
-//  send ends the other process.
+//  SIGNALS
+//      HUP INT QUIT KILL USR1 USR2 PIPE ALRM TERM CHLD CONT STOP WINCH
+//
+//  THE SAFE WAY: COUNT THEM
+//      catch(sig)                    count sig instead of acting on it
+//      caught(sig) -> int            how many came since the last look (resets to 0)
+//      wait(sig) -> RESULT<int>      block until it comes: OK(how many times)
+//
+//  HANDLERS AND ACTIONS
+//      register(sig, handler)        run handler(sig) the moment it comes
+//      ignore(sig)                   drop it (ignore(PIPE): a dead reader is ERR(CLOSED))
+//      restore(sig)                  back to the default action (most end the program)
+//
+//  SENDING
+//      raise(sig)                    to this program (output is flushed first)
+//      send(pid, sig)                to another process; sig 0 only checks it exists
+//      name(sig) -> char *           "SIGINT", ... (a fresh string)
+//
+//  NOTES
+//      a handler interrupts the program wherever it is, like C's signal(): it
+//      should only set a flag, write() or exit(), never allocate or print.
+//      catch / caught / wait have no such limits. linux: rt_sigaction with
+//      SA_RESTART; SEGV, FPE, BUS stay std's (the crash trace). windows has no
+//      signals: Ctrl-C is INT, Ctrl-Break QUIT, closing the console TERM, each
+//      on a thread of its own; send ends the other process.
 // ============================================================================
 
 define HUP   1     // the terminal went away

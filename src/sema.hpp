@@ -243,7 +243,8 @@ struct global_var_t
 {
     const char * name;
     type_t *     type;
-    int          offset; // in bss
+    int          offset; // in bss, or in the thread_local block when tls
+    bool         tls;    // thread_local: one per thread
 };
 
 struct func_inst_t // one concrete, compilable function
@@ -1369,7 +1370,7 @@ static bool fit_params(sema_t & sema, ast_node_t * fn, int n, int * slot, list_t
     ast_node_t * params = func_params_node(fn);
     bool templ = fn->template_params.count > 0;
     // a template's bare `T` parameters wait until the others have bound T:
-    // `tensor<T> + T` then takes `t + 2` with T = float (2 converts).
+    // `vec_t<T> + T` then takes `v + 2` with T = float (2 converts).
     // bare Ts bound only by each other stay exact (max(1, 2.5) is an error).
     int bound0 = 0; // bindings made by the non-bare parameters
     for (int pass = 0; pass < (templ ? 2 : 1); pass++, bound0 = cand.bindings.count)

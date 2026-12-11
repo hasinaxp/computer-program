@@ -2,21 +2,42 @@
 //  process.cp - child processes: spawn, wait, signal, exec    import "process"
 //
 //      let pid = process.spawn("ls", "-l")
-//      println(process.wait(pid))                     // its exit code
+//      println(process.wait(pid))                     // its exit code: 0
 //      let out = process.output("git", "status")      // what it printed
 //
-//  id parent_id                    this process, its parent
-//  spawn(path, args..)             start a child, give its pid
-//  spawn_io(in, out, err, path..)  the same, with its stdin / stdout / stderr fds
-//  output(path, args..)            run to the end, give its stdout as a string
-//  wait(pid)                       its exit code (128 + signal when killed)
-//  exit_code(pid)                  the same, without blocking
-//  terminate(pid) kill(pid)        SIGTERM / SIGKILL
-//  exec(path, args..)              replace this process
+//  THIS PROCESS
+//      id() -> int                             its pid
+//      parent_id() -> int                      its parent's pid (windows may say 0)
+//      exec(path, args..)                      replace it with another program
+//      exe_path() -> RESULT<char *>            its executable file
 //
-//  linux: fork + execve, wait4 and kill through syscall(). windows:
-//  CreateProcessW, the child's handle kept by pid until waited for, and
-//  TerminateProcess for the signals.
+//  ENVIRONMENT                                 children get it as it is when they start
+//      env(name) -> OPTION<char *>             its value (fresh), NONE when unset
+//      set_env(name, value) unset_env(name)    change it for us and later children
+//      environment() -> vector<char *>         every "NAME=value" (ds.free_all)
+//
+//  CHILDREN                                    a path without / is searched in $PATH
+//      spawn(path, args..) -> RESULT<int>      start one, OK(its pid)
+//      spawn_io(in, out, err, path, args..)    the same, with its stdin / stdout /
+//                                              stderr set to these fds (pipe.cp)
+//      output(path, args..) -> RESULT<char *>  run it to the end, OK(its stdout)
+//      run(path, args..) -> RESULT<int>        run it to the end, OK(its exit code)
+//      run_in(dir, ..) output_in(dir, ..)      the same, the child working in dir
+//      spawn_with(opts, path, args..)          options { dir stdin_fd stdout_fd
+//                                              stderr_fd }: zero is "as ours"
+//      wait(pid) -> RESULT<int>                block until it ends: OK(exit code),
+//                                              128 + n when signal n killed it
+//      exit_code(pid) -> RESULT<int>           the same without blocking: OS(11)
+//                                              while it still runs
+//      terminate(pid) / kill(pid)              ask it to stop (SIGTERM) / end it
+//                                              at once (SIGKILL)
+//
+//  NOTES
+//      every call that can fail returns a RESULT: use it as a plain value
+//      and an error stops the program, or handle it (or_else, `?`, match).
+//      linux: fork + execve, wait4, kill through syscall(). windows:
+//      CreateProcessW; the child's handle is kept by pid until waited for,
+//      and terminate / kill are TerminateProcess (wait still says 143 / 137).
 // ============================================================================
 
 // this process's id (pid)
@@ -41,6 +62,7 @@ int parent_id()
 }
 
 import "pipe"
+import "ds"
 
 // spawn("ls", "-l", dir): run a program as a child, OK(its pid), or
 // the error when it can't be started (NOT_FOUND: no such program). a
@@ -93,12 +115,208 @@ RESULT<char *> output(const char * path, ...args)
     return text
 }
 
-// start argv (freed here) with stdin / stdout / stderr from these fds (-1: ours)
-RESULT<int> _start(int fd_in, int fd_out, int fd_err, char ** argv)
+// how to start a child: spawn_with(opts, path, args..). zero is "as ours":
+//     process.options o = {.dir = "build", .stdout_fd = log_fd}
+struct options
+{
+    const char * dir       // its working directory (null: ours)
+    int stdin_fd           // its stdin / stdout / stderr (0: ours)
+    int stdout_fd
+    int stderr_fd
+}
+
+// spawn with options: a working directory, stdin / stdout / stderr
+RESULT<int> spawn_with(const options & o, const char * path, ...args)
+{
+    char ** argv = (char **)alloc(8 * (args.len + 2))
+    argv[0] = (char *)path
+    int i = 1
+    for (const let& v in args) { const char * s = v; argv[i] = (char *)s; i++ }
+    return _start(o.stdin_fd > 0 ? o.stdin_fd : -1, o.stdout_fd > 0 ? o.stdout_fd : -1,
+                  o.stderr_fd > 0 ? o.stderr_fd : -1, argv, o.dir)
+}
+
+// run_in("build", "make", "-j8"): run in that directory and wait: OK(its exit code)
+RESULT<int> run_in(const char * dir, const char * path, ...args)
+{
+    char ** argv = (char **)alloc(8 * (args.len + 2))
+    argv[0] = (char *)path
+    int i = 1
+    for (const let& v in args) { const char * s = v; argv[i] = (char *)s; i++ }
+    int pid = _start(-1, -1, -1, argv, dir)?
+    return wait(pid)
+}
+
+// output_in("repo", "git", "status"): output, run in that directory
+RESULT<char *> output_in(const char * dir, const char * path, ...args)
+{
+    RESULT<pipe.pipe> made = pipe.try_create()
+    if (!made) return ERR(made.error())
+    pipe.pipe p = unwrap(made)
+    char ** argv = (char **)alloc(8 * (args.len + 2))
+    argv[0] = (char *)path
+    int i = 1
+    for (const let& v in args) { const char * s = v; argv[i] = (char *)s; i++ }
+    RESULT<int> pid = _start(-1, p.write_fd, -1, argv, dir)
+    p.close_write()
+    if (!pid) { p.close(); return ERR(pid.error()) }
+    RESULT<char *> text = p.read_all()
+    p.close()
+    wait(pid)
+    return text
+}
+
+// run("make", "-j8"): spawn and wait for it: OK(its exit code)
+RESULT<int> run(const char * path, ...args)
+{
+    char ** argv = (char **)alloc(8 * (args.len + 2))
+    argv[0] = (char *)path
+    int i = 1
+    for (const let& v in args) { const char * s = v; argv[i] = (char *)s; i++ }
+    int pid = _start(-1, -1, -1, argv)?
+    return wait(pid)
+}
+
+// the path of this program's executable file (a fresh string)
+RESULT<char *> exe_path()
+{
+    char buf[8192]
+    if (__windows())
+    {
+        let n = __u32(__wincall("GetModuleFileNameW", 0, buf, 4096))   // utf-16 units
+        if (n == 0) return ERR(os_error(__win_last_error()))
+        return OK(__win_utf8(buf, n))
+    }
+    let n = syscall(89, "/proc/self/exe", buf, 8192)   // readlink
+    if (n < 0) return ERR(os_error(n))
+    return OK(substr(buf, 0, n))
+}
+
+// ---- environment ------------------------------------------------------------------
+// children (spawn, output, run, exec) get the environment as it is then.
+// linux: the first change copies it into __env, which owns its strings.
+// windows: the process environment itself (Get / SetEnvironmentVariableW)
+
+char ** __env          // "NAME=value" strings, null terminated; null: still the one we started with
+int     __env_count
+
+char ** __environ() => __env != null ? __env : __argv + __argc + 1
+
+// the index of name's entry, or -1
+int __env_find(const char * name)
+{
+    let n = len(name)
+    let e = __environ()
+    for (let i = 0; e[i] != null; i++)
+        if (memcmp(e[i], name, n) == 0 && e[i][n] == '=') return i
+    return -1
+}
+
+// make __env our own copy, so entries can change
+void __env_own()
+{
+    if (__env != null) return
+    let e = __argv + __argc + 1
+    int n = 0
+    while (e[n] != null) n++
+    __env = (char **)alloc(8 * (n + 1))
+    for (let i = 0; i < n; i++) __env[i] = to_str(e[i])
+    __env_count = n
+}
+
+// env("HOME"): SOME(its value, a fresh string), NONE when it isn't set
+OPTION<char *> env(const char * name)
+{
+    if (__windows())
+    {
+        let w = __win_wide(name)
+        let n = __u32(__wincall("GetEnvironmentVariableW", w, 0, 0))   // units, with the 0
+        if (n == 0) { free(w); return NONE }
+        let buf = alloc(2 * n)
+        let got = __u32(__wincall("GetEnvironmentVariableW", w, buf, n))
+        let s = __win_utf8(buf, got)
+        free(w); free(buf)
+        return SOME(s)
+    }
+    let i = __env_find(name)
+    if (i < 0) return NONE
+    return SOME(to_str(__environ()[i] + len(name) + 1))
+}
+
+// set name to value for this process and the children it starts from now
+// on. INVALID for an empty name or one holding '='
+RESULT<int> set_env(const char * name, const char * value)
+{
+    if (len(name) == 0 || index_of(name, '=') >= 0) return ERR(INVALID)
+    if (__windows())
+    {
+        let w = __win_wide(name), v = __win_wide(value)
+        let ok = __u32(__wincall("SetEnvironmentVariableW", w, v))
+        free(w); free(v)
+        return ok != 0 ? OK(0) : os_result(__win_last_error())
+    }
+    __env_own()
+    let entry = to_str(f"{name}={value}")               // the f-string is freed at the block end
+    let i = __env_find(name)
+    if (i >= 0) { free(__env[i]); __env[i] = entry; return OK(0) }
+    __env = (char **)realloc((char *)__env, 8 * (__env_count + 2))
+    __env[__env_count] = entry
+    __env_count++
+    __env[__env_count] = null
+    return OK(0)
+}
+
+// remove name from the environment (fine when it isn't there)
+RESULT<int> unset_env(const char * name)
+{
+    if (len(name) == 0 || index_of(name, '=') >= 0) return ERR(INVALID)
+    if (__windows())
+    {
+        let w = __win_wide(name)
+        __wincall("SetEnvironmentVariableW", w, 0)
+        free(w)
+        return OK(0)
+    }
+    __env_own()
+    let i = __env_find(name)
+    if (i < 0) return OK(0)
+    free(__env[i])
+    __env_count--
+    __env[i] = __env[__env_count]                    // order doesn't matter
+    __env[__env_count] = null
+    return OK(0)
+}
+
+// every variable as "NAME=value" (fresh strings: ds.free_all)
+ds.vector<char *> environment()
+{
+    ds.vector<char *> out = {}
+    if (__windows())
+    {
+        let block = (char *)__wincall("GetEnvironmentStringsW")
+        let p = block
+        while (p[0] != 0 || p[1] != 0)
+        {
+            let n = 0                                // utf-16 units up to the 0
+            while (p[2 * n] != 0 || p[2 * n + 1] != 0) n++
+            if (p[0] != '=') out.push(__win_utf8(p, n))   // "=C:=C:\x": the hidden per-drive dirs
+            p += 2 * (n + 1)
+        }
+        __wincall("FreeEnvironmentStringsW", block)
+        return out
+    }
+    let e = __environ()
+    for (let i = 0; e[i] != null; i++) out.push(to_str(e[i]))
+    return out
+}
+
+// start argv (freed here) with stdin / stdout / stderr from these fds (-1:
+// ours), in directory dir (null: ours)
+RESULT<int> _start(int fd_in, int fd_out, int fd_err, char ** argv, const char * dir = null)
 {
     let path = argv[0]
     __out_sync()                                    // output so far comes before the child's
-    if (__windows()) { let child = __win_spawn(argv, fd_in, fd_out, fd_err); free((char *)argv); return os_result(child) }
+    if (__windows()) { let child = __win_spawn(argv, fd_in, fd_out, fd_err, dir); free((char *)argv); return os_result(child) }
 
     // a failed exec reports its error through a close-on-exec pipe; a
     // successful one closes the pipe unwritten
@@ -107,7 +325,7 @@ RESULT<int> _start(int fd_in, int fd_out, int fd_err, char ** argv)
     if (r < 0) { free((char *)argv); return os_result(r) }
     let rd = fds & 0xffffffff
     let wr = fds >> 32
-    char ** envp = __argv + __argc + 1
+    char ** envp = __environ()
     int pid = syscall(57)                           // fork
     if (pid != 0)
     {
@@ -125,7 +343,8 @@ RESULT<int> _start(int fd_in, int fd_out, int fd_err, char ** argv)
     }
     int io[3] = { fd_in, fd_out, fd_err }
     for (let k = 0; k < 3; k++) if (io[k] >= 0 && io[k] != k) syscall(33, io[k], k)   // dup2: not close-on-exec
-    int failed = __exec_search(path, argv, envp)    // only returns on failure
+    int failed = dir != null ? syscall(80, dir) : 0 // chdir: a relative path runs from there
+    if (failed == 0) failed = __exec_search(path, argv, envp)   // only returns on failure
     syscall(1, wr, &failed, 8)
     syscall(231, 127)
     return OK(-1)
@@ -224,7 +443,7 @@ RESULT<int> exec(const char * path, ...args)
         if (child < 0) return os_result(child)
         exit(__win_wait(child))
     }
-    let err = __exec_search(path, argv, __argv + __argc + 1)
+    let err = __exec_search(path, argv, __environ())
     free((char *)argv)
     return os_result(err)
 }
@@ -295,7 +514,7 @@ void __win_quote_arg(__sb_t & b, const char * a)
     __sb_char(b, '"')
 }
 
-int __win_spawn(char ** argv, int fd_in, int fd_out, int fd_err)   // the child's stdin / stdout / stderr, -1: ours
+int __win_spawn(char ** argv, int fd_in, int fd_out, int fd_err, const char * dir = null)   // the child's stdin / stdout / stderr, -1: ours
 {
     let prog = argv[0]
     if (index_of(prog, '"') >= 0) return -22        // EINVAL: the program name takes no escapes
@@ -329,8 +548,10 @@ int __win_spawn(char ** argv, int fd_in, int fd_out, int fd_err)   // the child'
     si[11] = std_h[1]
     si[12] = std_h[2]
     int pi[3] = {0}
-    let ok = __u32(__wincall("CreateProcessW", 0, wline, 0, 0, 1, 0, 0, 0, si, pi)) != 0
+    let wdir = dir != null ? __win_wide(dir) : null // its working directory
+    let ok = __u32(__wincall("CreateProcessW", 0, wline, 0, 0, 1, 0, 0, wdir, si, pi)) != 0
     let err = ok ? 0 : __win_last_error()           // before any other call resets it
+    if (wdir != null) free(wdir)
     for (let i = 0; i < 3; i++) if (std_h[i] != 0) __wincall("CloseHandle", std_h[i])
     free(wline)
     if (!ok) return err

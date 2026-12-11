@@ -1465,6 +1465,11 @@ static ast_node_t * parse_program(list_t<token_t> & tokens)
             continue;
         }
 
+        // `thread_local int hits`: a global with one copy per thread
+        bool tls = cur(p).kind == TOK_IDENT && str_eq(cur(p).text, "thread_local")
+                && !tok_is_punct(peek(p, 1), "(") && !tok_is_punct(peek(p, 1), "=");
+        if (tls) advance(p);
+
         // everything else starts with a type: either a function or a global.
         ast_node_t * type = parse_type(p);
 
@@ -1528,6 +1533,7 @@ static ast_node_t * parse_program(list_t<token_t> & tokens)
 
         if (is_punct(p, "(") || is_kw(p, "operator"))
         {
+            if (tls) error_at(cur(p).pos, "thread_local applies to global variables, not functions");
             ast_node_t * fn = parse_func_decl(p, type, name, template_params);
             if (value_params)
             {
@@ -1542,12 +1548,14 @@ static ast_node_t * parse_program(list_t<token_t> & tokens)
             if (template_params.count) error_at(cur(p).pos, "templates only apply to functions and structs");
             ast_node_t * var = make_node(AST_VAR, cur(p).pos);
             var->name = name;
+            if (tls) var->op = "thread_local";
             add_child(var, parse_array_suffix(p, type));
             if (match_punct(p, "=")) add_child(var, parse_initializer(p));
             add_child(program, var);
             while (match_punct(p, ","))
             {
                 ast_node_t * more = make_node(AST_VAR, cur(p).pos);
+                if (tls) more->op = "thread_local";
                 more->name = expect_ident(p);
                 add_child(more, parse_array_suffix(p, type));
                 if (match_punct(p, "=")) add_child(more, parse_initializer(p));
