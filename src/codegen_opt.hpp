@@ -100,7 +100,13 @@ static const int g_saved_pool_count = sizeof(g_saved_pool) / sizeof(g_saved_pool
 static const int g_free_pool[] = { R10, R9 };
 static const int g_free_pool_count = sizeof(g_free_pool) / sizeof(g_free_pool[0]);
 
-static bool is_pool(int r) { return r >= 0 && r != RBX && r != RSP && r != RBP && r < R9; }
+// pool registers lent to locals in call-free stretches of the current
+// function (rdi r8: never needed by a fixed-register sequence). rax rcx rdx
+// rsi stay temporaries, enough for divmod / shifts
+static const int g_lend_pool[] = { RDI, R8 };
+static uint32_t g_lent = 0;
+
+static bool is_pool(int r) { return r >= 0 && r != RBX && r != RSP && r != RBP && r < R9 && !(g_lent & (1u << r)); }
 
 // xmm0..xmm3 hold temporaries; xmm4..xmm7 hold float locals whose life
 // contains no call; xmm8..xmm15 hold float locals (preserved by every function)
@@ -148,6 +154,8 @@ struct opt_t
     int             abi_save_off;// 64 bytes for xmm8..15 around C calls (system v), 0 if none
     int             frame;       // bytes below the saved registers
     list_t<int>     inl_open;    // code offsets of inlined bodies not closed yet
+    int             skip;        // instructions already done by a fused one
+    bool *          loop_head;   // per label: a backward jump's target
 };
 
 static vval_t & top(opt_t & o) { return o.stack[o.stack.count - 1]; }
@@ -247,7 +255,7 @@ static int alloc_reg(opt_t & o, uint32_t avoid)
 {
     for (;; spill_lowest(o, "general"))
         for (int k = 0; k < g_pool_count; k++)
-            if (!(avoid & reg_bit(g_pool[k])) && !reg_in_use(o, g_pool[k])) return g_pool[k];
+            if (!(avoid & reg_bit(g_pool[k])) && is_pool(g_pool[k]) && !reg_in_use(o, g_pool[k])) return g_pool[k];
 }
 
 // a free temporary xmm register outside `avoid`, spilling if needed
@@ -548,12 +556,19 @@ static frame_plan_t plan_frame(opt_t & o)
     // calls_upto[i]: calls among the first i instructions (anything that may
     // clobber xmm4..xmm7: calls, syscalls (the windows shim calls kernel32))
     int * calls_upto = (int *)calloc((size_t)n + 2, sizeof(int));
+    int * clob_upto  = (int *)calloc((size_t)n + 2, sizeof(int));
+    bool lend = true;
+    g_lent = 0;
     for (int i = 0; i < n; i++)
     {
         ir_op_t op = fn->code[i].op;
         bool call = op == IR_CALL || op == IR_CALL_PTR || op == IR_SYSCALL || op == IR_CALL_C
                  || op == IR_CLONE || op == IR_U2F;
         calls_upto[i + 1] = calls_upto[i] + (call ? 1 : 0);
+        // ... and what the -O0 fallback runs with rdi / rsi / rcx (rep movsb / stosb)
+        bool rep = op == IR_MEMCOPY || op == IR_MEMFILL || ((op == IR_COPY || op == IR_ZERO) && fn->code[i].a > 64);
+        if (op == IR_SIMD) lend = false; // up to three addresses at once: keep the whole pool
+        clob_upto[i + 1] = clob_upto[i] + (call || rep ? 1 : 0);
     }
 
     int depth = 0;
@@ -650,16 +665,19 @@ static frame_plan_t plan_frame(opt_t & o)
         if (isv[best] && !call_free) continue; // a call keeps only the low 8 bytes of xmm8..15
         int xfirst = call_free ? XMM_FREE_FIRST : XMM_SAVED_FIRST;
         int nfree = isf[best] || !call_free ? 0 : p.nparams < 6 ? 2 : 1;
-        int npool = isf[best] ? 16 - xfirst : nfree + g_saved_pool_count;
+        int nlend = !isf[best] && lend && clob_upto[last[best] + 1] == clob_upto[first[best]] ? 2 : 0;
+        int npool = isf[best] ? 16 - xfirst : nfree + nlend + g_saved_pool_count;
         for (int k = 0; k < npool; k++)
         {
-            int r = isf[best] ? XREG(xfirst + k) : k < nfree ? g_free_pool[k] : g_saved_pool[k - nfree];
+            int r = isf[best] ? XREG(xfirst + k) : k < nfree ? g_free_pool[k]
+                  : k < nfree + nlend ? g_lend_pool[k - nfree] : g_saved_pool[k - nfree - nlend];
             bool clash = false;
             for (int c = 0; c < ncand && !clash; c++)
                 if (assigned[c] == r && first[c] <= last[best] && first[best] <= last[c]) clash = true;
             if (clash) continue;
             assigned[best] = r;
             reg_used[r] = true;
+            if (r == RDI || r == R8) g_lent |= reg_bit(r);
             break;
         }
     }
@@ -707,7 +725,7 @@ static frame_plan_t plan_frame(opt_t & o)
     }
     o.frame = at - 8 * o.nsaved;
 
-    free(assigned); free(first); free(last); free(isf); free(isv); free(vec); free(vec_until); free(calls_upto);
+    free(assigned); free(first); free(last); free(isf); free(isv); free(vec); free(vec_until); free(calls_upto); free(clob_upto);
     free(loop_lo.items); free(loop_hi.items);
     free(label_pos); free(nest); free(escapes); free(weight); free(used);
     return p;
@@ -1085,7 +1103,7 @@ static void gen_int_op(opt_t & o, ir_op_t op)
         int64_t k = b.val;
         // identities
         if ((k == 0 && (op == IR_ADD || op == IR_SUB || op == IR_OR || op == IR_XOR
-                        || op == IR_SHL || op == IR_SHR || op == IR_SAR))
+                        || op == IR_SHL || op == IR_SHR || op == IR_SAR || op == IR_ROR64))
             || (k == 1 && op == IR_MUL) || (k == -1 && op == IR_AND))
         {
             vpush(o, a);
@@ -1106,6 +1124,12 @@ static void gen_int_op(opt_t & o, ir_op_t op)
             else { o_mov_ri(cg, R11, k, true); e_rr(cg, TWO(OP2_IMUL), true, r, R11); }
         }
         else if (op == IR_SHL || op == IR_SHR || op == IR_SAR) o_shift_ri(cg, shift_ext(op), r, (int)(k & 63));
+        else if (op == IR_ROR32 || op == IR_ROR64)
+        {
+            bool w = op == IR_ROR64; // (a count of 0 may leave the high half: mov r32, r32)
+            if (!(k & (w ? 63 : 31))) e_rr(cg, OP_MOV_STORE, false, r, r);
+            else { e_rr(cg, OP_GRP2_IMM, w, EXT_ROR, r); b1(cg, (uint8_t)(k & (w ? 63 : 31))); }
+        }
         else if (op == IR_AND && k == 0xFFFFFFFFll) e_rr(cg, OP_MOV_STORE, false, r, r); // mov r32, r32: the low half
         else if (fits_i32(k)) o_alu_ri(cg, alu_ext(op), r, (int32_t)k);
         else { o_mov_ri(cg, R11, k, true); e_rr(cg, alu_op(op), true, R11, r); }
@@ -1115,7 +1139,7 @@ static void gen_int_op(opt_t & o, ir_op_t op)
 
     if (op == IR_DIV || op == IR_MOD || op == IR_UDIV || op == IR_UMOD) { gen_divmod(o, op, a, b); return; }
 
-    if (op == IR_SHL || op == IR_SHR || op == IR_SAR) // count must be in cl
+    if (op == IR_SHL || op == IR_SHR || op == IR_SAR || op == IR_ROR32 || op == IR_ROR64) // count must be in cl
     {
         int rb = reg_of(o, b, owned(a));
         int ra = own_left(o, a, inplace, reg_bit(rb));
@@ -1130,7 +1154,9 @@ static void gen_int_op(opt_t & o, ir_op_t op)
             evict(o, RCX, reg_bit(ra) | reg_bit(rb));
             o_mov_rr(cg, RCX, rb);
         }
-        e_rr(cg, OP_GRP2_CL, true, shift_ext(op), ra);
+        bool ror = op == IR_ROR32 || op == IR_ROR64;
+        e_rr(cg, OP_GRP2_CL, op != IR_ROR32, ror ? EXT_ROR : shift_ext(op), ra);
+        if (op == IR_ROR32) e_rr(cg, OP_MOV_STORE, false, ra, ra); // a count of 0 writes nothing
         vpush(o, v_reg(ra));
         return;
     }
@@ -1541,6 +1567,7 @@ static void gen_ins_opt(opt_t & o, int i)
     ir_ins_t & ins = fn->code[i];
     ir_op_t next = i + 1 < fn->code.count ? fn->code[i + 1].op : IR_NOP;
     o.at = i;
+    if (o.skip) { o.skip--; return; }
 
     int64_t k;
     if (o.stack.count && top(o).kind == V_IMM && eval_unary(ins.op, top(o).val, &k, ins.a))
@@ -1605,6 +1632,23 @@ static void gen_ins_opt(opt_t & o, int i)
                 break;
             }
             mem_t m = mem_of(o, addr, 0);
+            ir_op_t nop = next;
+            if ((ins.b & LD_FLOAT) && !(ins.b & LD_F32) && o.stack.count && top(o).kind != V_SRA && top(o).kind != V_PLOCAL
+                && (nop == IR_FADD || nop == IR_FSUB || nop == IR_FMUL || nop == IR_FDIV))
+            {   // the right operand of a float op: straight from memory (addsd x, [m])
+                o.at = i + 1; // what follows is seen from the float op (store targets)
+                o.skip = 1;
+                vval_t a = vpop(o, owned(addr));
+                vval_t none = v_imm(0);
+                int xa = inplace_target_x(o, a);
+                if (xa >= 0) unshare_x(o, xa);
+                else if ((xa = store_target_x(o, none)) >= 0) { unshare_x(o, xa); o_xset(o, xa, a); }
+                else xa = to_xreg(o, a, 0);
+                int op2 = nop == IR_FADD ? OP2_ADDSD : nop == IR_FSUB ? OP2_SUBSD : nop == IR_FMUL ? OP2_MULSD : OP2_DIVSD;
+                o_sse_rm(cg, PFX_F2, op2, xa, m);
+                vpush(o, v_xreg(xa));
+                break;
+            }
             if (ins.b & LD_FLOAT) // a float: straight into an xmm register
             {
                 int x = alloc_xreg(o, 0);
@@ -1725,7 +1769,7 @@ static void gen_ins_opt(opt_t & o, int i)
 
         case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
         case IR_UDIV: case IR_UMOD: case IR_AND: case IR_OR: case IR_XOR:
-        case IR_SHL: case IR_SHR: case IR_SAR:
+        case IR_SHL: case IR_SHR: case IR_SAR: case IR_ROR32: case IR_ROR64:
             gen_int_op(o, ins.op);
             break;
 
@@ -1857,6 +1901,7 @@ static void gen_ins_opt(opt_t & o, int i)
                 if (o.label_depth[l] < 0) o.label_depth[l] = o.label_depth_pre[l];
                 if (o.label_depth[l] < 0) break; // no path reaches it: still dead code
                 set_canonical(o, o.label_depth[l]);
+                if (o.loop_head[l]) while (cg.code.count % 16) b1(cg, 0x90); // a rotated loop's body: only jumped to
             }
             o.dead = false;
             cg.label_offsets[l] = cg.code.count;
@@ -2022,6 +2067,15 @@ static void gen_func_code_opt(codegen_t & cg, int index)
 
     frame_plan_t plan = plan_frame(o);
     o.plan = &plan;
+    o.loop_head = (bool *)calloc((size_t)fn->label_count + 1, sizeof(bool));
+    int * lpos = (int *)calloc((size_t)fn->label_count + 1, sizeof(int)); // label position + 1
+    for (int i = 0; i < fn->code.count; i++)
+    {
+        ir_ins_t & ins = fn->code[i];
+        if (ins.op == IR_LABEL) lpos[ins.a] = i + 1;
+        else if ((ins.op == IR_JMP || ins.op == IR_JZ || ins.op == IR_JNZ) && lpos[ins.a]) o.loop_head[ins.a] = true;
+    }
+    free(lpos);
 
     // prologue: frame pointer (the crash tracer walks the rbp chain), saved
     // registers, locals, then promoted parameters into their registers
@@ -2031,6 +2085,7 @@ static void gen_func_code_opt(codegen_t & cg, int index)
     x_alloc_frame(cg, o.frame);
     for (int i = 0; i < o.nxsaved; i++)
         o_sse_rm(cg, PFX_F2, OP2_MOVSD_STORE, o.xsaved[i], M(RBP, o.xsave_off[i]));
+    int lent_dst[2], lent_src[2], nlent = 0;
     for (int w = 0; w < plan.nparams; w++)
     {
         int r = plan.param_reg[w];
@@ -2038,12 +2093,17 @@ static void gen_func_code_opt(codegen_t & cg, int index)
         {
             int in = g_arg_regs[plan.nparams - 1 - w];
             if (r >= 16)     o_movq_xr(cg, r - 16, in);
+            else if (r >= 0 && (g_lent & reg_bit(r))) { lent_dst[nlent] = r; lent_src[nlent++] = in; }
             else if (r >= 0) o_mov_rr(cg, r, in);
             else if (plan.param_home[w]) o_store(cg, 8, in, M(RBP, plan.param_home[w]));
         }
         else if (r >= 16) o_sse_rm(cg, PFX_F2, OP2_MOVSD_LOAD, r - 16, M(RBP, 16 + 8 * w));
         else if (r >= 0)  o_load(cg, 8, r, M(RBP, 16 + 8 * w));
     }
+    // lent registers are argument registers too: a parallel move through r11
+    if (nlent == 2) o_mov_rr(cg, R11, lent_src[1]);
+    if (nlent >= 1) o_mov_rr(cg, lent_dst[0], lent_src[0]);
+    if (nlent == 2) o_mov_rr(cg, lent_dst[1], R11);
 
     for (int i = 0; i < fn->code.count; i++)
     {
@@ -2065,4 +2125,5 @@ static void gen_func_code_opt(codegen_t & cg, int index)
     free(o.label_depth);
     free(o.label_depth_pre);
     free(o.inl_open.items);
+    free(o.loop_head);
 }

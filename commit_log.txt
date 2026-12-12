@@ -1,45 +1,21 @@
-lib: drop web and nums for now; clearer manuals at the top of every lib file
+optimizer: rotates, single use temporaries, lent registers, loop invariant loads
 
-- removed lib/web.cp and the lib/nums package, with their tests (web_api, tensors), their
-  sections in README.md, cheatsheet.md and language_manual.md, and their entries in
-  cpc --manual. the compiler work that came with nums (template number conversion, vector
-  registers in the optimizer) stays; its doc examples now use vec_t instead of tensor.
-- lib/*.cp top comments (what cpc --manual prints) rewritten in one layout: the summary line,
-  an example, then sections (CLOCKS, FILES, MATCHING, ...) listing each name with its
-  arguments, its return type where it matters and a few words on what it does, then NOTES
-  (errors, ownership, platform details). regex now lists find_all and split; net no longer
-  points at web.cp.
-
-systems libs: the missing pieces of a general purpose low level language
-
-- thread: cpu_count, condition wait_ms (a timeout), semaphore (acquire release try_acquire),
-  atomic (load store add sub exchange compare_swap), channel<T> (send recv try_recv close,
-  len, for-in until closed and empty). thread.cp now imports ds.
-- process: env / set_env / unset_env / environment (linux keeps its own copy once changed, and
-  spawn / exec pass it on; windows uses the process environment), run (spawn + wait: the
-  exit code), exe_path.
-- files: read_lines, temp_file (O_EXCL, 0600), sync (fsync), lock / unlock (flock /
-  LockFileEx, advisory); path.link (hard), path.read_link, path.set_modified (utimensat /
-  SetFileTime).
-- pipe: make_fifo (mkfifo, linux only).
-- net: unix_listen / unix_connect (AF_UNIX streams, accepted with tcp_accept), udp_connect,
-  hostname. __socket takes the address family.
-- headers, cheatsheet and language manual list them; tests/programs/sys_extras.cp covers them
-  (skipped on windows: it uses sh, fifos and symlinks).
-
-thread_local, rwlock, and a working directory for child processes
-
-- language: `thread_local int x` before a typed global: one zeroed copy per thread (no
-  initializer: an error says so). ir: global_var_t.tls, ir->tls_size / tls_area; an access is
-  IR_PUSH_RT 7 (this thread's block) + the offset, kept in a register by the optimizer.
-  linux: the block sits below the thread pointer fs:[0] (glibc's variant II layout): static
-  programs set fs in _start (main's block in bss) and spawn puts each thread's block above
-  its stack (__clone passes it with CLONE_SETTLS; new builtin __tls_size()); programs with
-  libc get a PT_TLS segment so ld.so / pthread place them. windows: an IMAGE_TLS_DIRECTORY64,
-  read through TEB.ThreadLocalStoragePointer[_tls_index].
-- thread: rwlock (read_lock read_unlock write_lock write_unlock try_*), writer preferring,
-  futex based with no syscall when uncontended.
-- process: options { dir stdin_fd stdout_fd stderr_fd } + spawn_with, run_in, output_in
-  (linux: chdir in the child before exec, failure reported like a failed exec; windows:
-  CreateProcessW's current directory).
-- tests: sys_extras covers them; errors/thread_local_init.cp. vscode highlights thread_local.
+- rotates: new IR ops ror32 / ror64 (dtypes, -O0 and optimized backends, folding). fuse_rotates
+  (optimize.hpp) turns (x >> n) | (x << (64 - n)) into ror64, and the masked 32 bit form into
+  ror32 when x is a local known to be below 2^32 (a fixpoint over its stores).
+- sink_temps (optimize.hpp): an inlined call's argument stores are put in order; a slot stored
+  once with a pure expression and read once in the same straight code moves the expression to
+  its read; a slot stored once in a loop with address arithmetic on loop invariant locals is
+  recomputed at each read, so loads through it can be hoisted.
+- reuse / hoist: a pointer load also hoists out of a loop that surely runs
+  (for v = c0; v < c1 with c0 < c1) when it sits in the straight start of the body.
+- codegen_opt: rdi and r8 are lent to integer locals in call-free stretches (9 registers for
+  locals in a call-free loop; not in functions with SIMD ops; lent register parameters moved
+  last through r11); a float load that is the right operand of + - * / becomes the memory
+  operand; rotated loop bodies are aligned to 16 bytes.
+- bench/run.sh drops samples where the clock stepped back (wsl gave negative times).
+- results vs gcc -O2: sha256 1.54x -> 1.36x, kmeans 1.67x -> 1.41x, the rest unchanged.
+  memory was already at or below gcc's on every benchmark.
+- tests/programs/opt_temps.cp pins the new passes (rotates on values above 2^32, sinking past
+  writes, a loop that never runs, register pressure around division). manual section 15 and
+  the IR table describe them.

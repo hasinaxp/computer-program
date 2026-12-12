@@ -283,6 +283,7 @@ enum ir_op_t
     // integer arithmetic (pop b, pop a, push a OP b)
     IR_ADD, IR_SUB, IR_MUL, IR_DIV, IR_MOD, IR_UDIV, IR_UMOD,
     IR_AND, IR_OR, IR_XOR, IR_SHL, IR_SHR, IR_SAR,
+    IR_ROR32, IR_ROR64, // rotate right; ror32 works on (and leaves) the low 32 bits (made by the optimizer)
     IR_NEG, IR_BNOT, IR_LNOT,
 
     // integer compares (push 0/1)

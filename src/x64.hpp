@@ -103,6 +103,7 @@
 #define EXT_SUB   5
 #define EXT_CMP   7
 #define EXT_SHL   4   // grp2
+#define EXT_ROR   1
 #define EXT_SHR   5
 #define EXT_SAR   7
 #define EXT_TEST  0   // grp3

@@ -3204,6 +3204,7 @@ Notation: `[a, b]` means `b` is on top of the stack.
 | `DIV MOD` | | [a, b] → | signed (`idiv`); traps on /0 and `INT_MIN/-1` |
 | `UDIV UMOD` | | [a, b] → | unsigned; traps on /0 |
 | `SHL SHR SAR` | | [a, b] → | count = `b & 63` |
+| `ROR32 ROR64` | | [a, b] → | rotate right by `b & 31` / `b & 63`; `ror32` uses and leaves only the low 32 bits. Only the optimizer makes them (`fuse_rotates`) |
 | `NEG BNOT` | | a → | two's-complement negation / bitwise not |
 | `LNOT` | | a → (a == 0) | |
 | `EQ NE LT LE GT GE` | | [a, b] → 0/1 | signed |
@@ -3463,6 +3464,42 @@ grows linearly with the size of an expression.
      life ends at its last read, including reads through the copy's result.
    - `dead zeroing`: a zeroing that is fully overwritten before any read is
      removed.
+   - `rotates` (`fuse_rotates`): `(x >> n) | (x << (64 - n))` becomes
+     `ror64 x, n` (one `ror`), in either order of the shifts, x a local.
+     The 32-bit form `((x >> n) | (x << (32 - n))) & 0xffffffff` becomes
+     `ror32 x, n` only when x is known to be below 2^32: every store to it
+     writes a constant that fits, an unsigned load of at most 4 bytes,
+     `& k` (k < 2^32), `>> 32` or more, a `ror32`, or another such local.
+     Otherwise it stays shifts (bits above 31 would rotate in).
+
+     ```c
+     uint rotr(uint x, uint n) => ((x >> n) | (x << (32u - n))) & 0xffffffffu
+     uint a = h[0]                        // h: uint32 *, so a < 2^32
+     a = (t1 + t2) & 0xffffffffu          // still < 2^32
+     let s0 = rotr(a, 2u) ^ rotr(a, 13u)  // ror eax, 2 ... ror ecx, 13
+     ```
+   - `temporaries` (`sink_temps`): an inlined call's argument stores are
+     first put in order (`<a> <b> store y; store x` becomes `<a> store x;
+     <b> store y` when b is pure and doesn't read x). Then:
+     - a slot stored once with a pure expression and read once, later in
+       the same straight-line code, with nothing in between that changes
+       what the expression reads (a store to one of its locals; any memory
+       store or call if it reads memory; any call if it could crash), loses
+       its slot: the expression moves to the read. It costs no register and
+       no frame slot.
+     - a slot stored once inside a loop with address arithmetic on locals
+       the loop never writes, and read only later in that loop, is
+       recomputed at each read (it folds into the operand). What is loaded
+       through it then looks loop invariant to `reuse`.
+
+     ```c
+     let s0 = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u)
+     let maj = (a & b) ^ (a & c) ^ (b & c)
+     let t2 = s0 + maj          // s0 and maj are computed right here: no slots
+     for (let j = 1; j < k; j++)
+         let dd = dist2(pts[i], centers[j])   // &pts[i] recomputed, so pts[i].a .. d
+                                              // are loaded once, before the loop
+     ```
    - `reuse`: a pure expression (constants, addresses, loads, arithmetic)
      that reads memory through a pointer or a global, or divides, is
      computed once when it repeats: again later in the same block with no
@@ -3470,7 +3507,10 @@ grows linearly with the size of an expression.
      inside a loop that can't change it (hoisted before the loop). A hoisted
      expression must not crash where the loop wouldn't have run: a pointer
      load is hoisted only when its base was dereferenced on the way in (the
-     start of the condition, or the code just before the loop).
+     start of the condition, or the code just before the loop), or when the
+     loop surely runs (`for (v = c0; v < c1; ...)` with constants c0 < c1)
+     and the load sits in the straight start of its body, before any label,
+     jump, store through a pointer or call.
 
      ```c
      for (int i = 0; i < v->len; i++)   // v->len and v->data: loaded once, before the loop
@@ -3518,6 +3558,13 @@ grows linearly with the size of an expression.
        `r12`–`r15`. Floats go to `xmm4`–`xmm7` when no call happens while
        they live, otherwise to `xmm8`–`xmm15`. Expression temporaries use
        `rax rcx rdx rsi rdi r8`.
+     - The pool lends `rdi` and `r8` to integer locals whose life holds no
+       call and no `rep movsb` / `stosb` fallback (big copies, `memcopy`,
+       `memfill`), in functions without `SIMD` operations (which may need
+       three addresses at once). That is 9 integer registers for a
+       call-free loop; `rax rcx rdx rsi` stay temporaries, enough for
+       division and shifts. A register parameter promoted into a lent
+       register (itself an argument register) is moved last, through `r11`.
      - **Vector locals** (16-byte slots, `ir_vector_slots`) whose every use
        of the address is a whole operand of `SIMD`, `COPY 16` or `ZERO 16`
        get one xmm register (`xmm4`–`xmm15`). Their addresses must be used up
@@ -3529,6 +3576,11 @@ grows linearly with the size of an expression.
        (`mem_t` with scale 0).
    - `x & 0xffffffff` is `mov r32, r32`. `global[i]` keeps the index in the
      address: `mov rcx, &global` then `[rcx + i*8]`.
+   - A float load that is the right operand of `+ - * /` is the operation's
+     memory operand: `subsd xmm4, [r9 + 8]`, no separate `movsd`.
+   - A rotated loop's body label, only ever jumped to, is aligned to 16
+     bytes (the padding never runs), so a loop's speed doesn't shift with the
+     size of unrelated code before it.
    - `math.sqrt` (`fsqrt 1` in the IR: 0 for x <= 0) is branch free:
      `sqrt(max(0, x))` with `maxsd`, then the sign bit cleared so `-0`
      gives `+0`. A NaN stays a NaN. Values waiting on the stack around a

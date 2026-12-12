@@ -387,6 +387,8 @@ static bool eval_binary(ir_op_t op, int64_t a, int64_t b, int64_t * out)
         case IR_SHL: *out = (int64_t)(ua << (b & 63)); return true;
         case IR_SHR: *out = (int64_t)(ua >> (b & 63)); return true;
         case IR_SAR: *out = a >> (b & 63); return true;
+        case IR_ROR64: { int n = (int)(b & 63); *out = (int64_t)(n ? ua >> n | ua << (64 - n) : ua); return true; }
+        case IR_ROR32: { uint32_t x = (uint32_t)ua; int n = (int)(b & 31); *out = (int64_t)(uint32_t)(n ? x >> n | x << (32 - n) : x); return true; }
         case IR_DIV: case IR_MOD:
             if (b == 0 || (a == INT64_MIN && b == -1)) return false;
             *out = op == IR_DIV ? a / b : a % b;

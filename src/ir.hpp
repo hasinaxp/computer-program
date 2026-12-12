@@ -1422,7 +1422,7 @@ static void dump_ir(ir_t * ir)
         "nop", "push_int", "push_str", "push_func", "local_addr", "global_addr",
         "load", "store", "copy", "zero", "pop", "dup",
         "add", "sub", "mul", "div", "mod", "udiv", "umod",
-        "and", "or", "xor", "shl", "shr", "sar", "neg", "bnot", "lnot",
+        "and", "or", "xor", "shl", "shr", "sar", "ror32", "ror64", "neg", "bnot", "lnot",
         "eq", "ne", "lt", "le", "gt", "ge", "ult", "ule", "ugt", "uge",
         "fadd", "fsub", "fmul", "fdiv", "fneg",
         "feq", "fne", "flt", "fle", "fgt", "fge",

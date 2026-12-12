@@ -211,6 +211,8 @@ static void gen_int_binop(codegen_t & cg, ir_op_t op)
         case IR_SHL:  B(REX_W, OP_GRP2_CL, MODRM_RR(EXT_SHL, RAX)); break;  // shl rax, cl
         case IR_SHR:  B(REX_W, OP_GRP2_CL, MODRM_RR(EXT_SHR, RAX)); break;
         case IR_SAR:  B(REX_W, OP_GRP2_CL, MODRM_RR(EXT_SAR, RAX)); break;
+        case IR_ROR64: B(REX_W, OP_GRP2_CL, MODRM_RR(EXT_ROR, RAX)); break; // ror rax, cl
+        case IR_ROR32: B(OP_GRP2_CL, MODRM_RR(EXT_ROR, RAX), OP_MOV_STORE, MODRM_RR(RAX, RAX)); break; // ror eax, cl; mov eax, eax
         case IR_DIV:  B(REX_W, OP_CQO,                                       // cqo
                         REX_W, OP_GRP3, MODRM_RR(EXT_IDIV, RCX)); break;     // idiv rcx
         case IR_MOD:  B(REX_W, OP_CQO,
@@ -490,7 +492,7 @@ static void gen_ins(codegen_t & cg, ir_func_t * fn, ir_ins_t & ins,
 
         case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
         case IR_UDIV: case IR_UMOD: case IR_AND: case IR_OR: case IR_XOR:
-        case IR_SHL: case IR_SHR: case IR_SAR:
+        case IR_SHL: case IR_SHR: case IR_SAR: case IR_ROR32: case IR_ROR64:
             gen_int_binop(cg, ins.op);
             break;
 

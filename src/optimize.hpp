@@ -1376,6 +1376,17 @@ static bool hoist_one(reuse_t & r)
         }
         int always_end = entry + 1; // the condition's start: runs on every entry
         while (always_end < hi && is_pure(fn->code[always_end].op)) always_end++;
+        // `v = c0; jmp cond; body ... cond: v < c1; jnz body` with c0 < c1: the body runs
+        // at least once, and so does its straight start (up to a label, jump or effect)
+        ir_ins_t * c = fn->code.items;
+        bool once = lo >= 5 && c[lo - 5].op == IR_PUSH_INT && c[lo - 4].op == IR_LOCAL_ADDR && c[lo - 3].op == IR_STORE
+                 && c[lo - 2].op == IR_POP && entry + 5 == hi && c[hi].op == IR_JNZ && c[entry + 1].op == IR_LOCAL_ADDR
+                 && c[entry + 1].a == c[lo - 4].a && c[entry + 2].op == IR_LOAD && c[entry + 3].op == IR_PUSH_INT
+                 && c[entry + 4].op == IR_LT && c[lo - 5].a < c[entry + 3].a;
+        int body_start_end = lo + 1;
+        while (once && body_start_end < entry && !is_label_ref(c[body_start_end].op) && c[body_start_end].op != IR_LABEL
+               && writes_at(r, body_start_end) != -2 && c[body_start_end].op != IR_RET && c[body_start_end].op != IR_RET_VOID)
+            body_start_end++;
         for (int e = hi; e >= lo && !done; e--) // the largest expressions first
         {
             int s = expr_start(fn, e);
@@ -1385,7 +1396,8 @@ static bool hoist_one(reuse_t & r)
             bool invariant = true;
             bool early = s > entry && e < always_end; // runs on every entry anyway
             for (int k = s; k <= e && faults && !early && invariant; k++)
-                if (op_faults(fn, k)) invariant = fn->code[k].op == IR_LOAD && load_proven(r, k, lo, entry, always_end);
+                if (op_faults(fn, k)) invariant = fn->code[k].op == IR_LOAD && ((once && e < body_start_end)
+                                                                                 || load_proven(r, k, lo, entry, always_end));
             for (int k = s + 1; k <= e && invariant; k++)
                 if (fn->code[k].op == IR_LOAD && fn->code[k - 1].op == IR_LOCAL_ADDR)
                 {
@@ -1422,6 +1434,283 @@ static void reuse_values(ir_func_t * fn)
     }
 }
 
+// ---- single use temporaries ---------------------------------------------------
+//
+// `let t = <pure expr>` read exactly once, later in the same straight-line
+// code, with nothing in between that changes what the expression reads: the
+// expression moves to the read and t disappears. a temporary in a register
+// costs one, one spilled to the frame costs a store and a load; computed at
+// its use it costs neither (s0 / maj in sha256's round: 12 values, 9 registers).
+// slot s, stored once at st (`<expr> local_addr s; store 8; pop`) inside a
+// loop, read only after that in the same loop: is <expr> address arithmetic
+// on locals the loop never writes? then every read recomputes it (folding into
+// the operand), and what is loaded through it becomes visibly loop invariant
+// for hoist_one: an inlined `f(a[i])` inside a loop over j passes &a[i] in a
+// parameter slot written on every iteration
+static bool remat_ok(reuse_t & r, int s, int st, int * label_pos)
+{
+    ir_func_t * fn = r.fn;
+    ir_ins_t * c = fn->code.items;
+    int n = fn->code.count, lo = -1, hi = n;
+    for (int k = st; k < n; k++) // the innermost loop around st: the nearest backward jump over it
+    {
+        ir_op_t op = c[k].op;
+        if ((op == IR_JMP || op == IR_JZ || op == IR_JNZ) && label_pos[c[k].a] < st
+            && (lo < 0 || label_pos[c[k].a] > lo)) { lo = label_pos[c[k].a]; hi = k; break; }
+    }
+    if (lo < 0) return false;
+    int es = st - 1, len = 0;
+    for (int need = 1; es >= 0; es--)
+    {
+        ir_op_t op = c[es].op;
+        bool addr = op == IR_PUSH_INT || op == IR_LOCAL_ADDR || op == IR_GLOBAL_ADDR || op == IR_ADD || op == IR_SUB
+                 || op == IR_MUL || op == IR_SHL || (op == IR_LOAD && c[es].a == 8 && es > 0 && c[es - 1].op == IR_LOCAL_ADDR);
+        if (!addr || ++len > 12) return false;
+        if (op == IR_LOCAL_ADDR) // a local that is read: not written in the loop, not escaping
+        {
+            if (es + 1 >= st || c[es + 1].op != IR_LOAD) return false;
+            int id = local_id(fn, c[es].a);
+            if (id < 0 || r.escapes[id] || id == s) return false;
+            for (int k = lo; k <= hi; k++) if (writes_at(r, k) == id) return false;
+        }
+        int pops, pushes;
+        stack_effect(c[es], &pops, &pushes);
+        need += pops - pushes;
+        if (need == 0) break;
+    }
+    if (es < lo) return false;
+    for (int k = st + 3; k < n; k++) // every read inside the loop, after the store
+        if (c[k].op == IR_LOCAL_ADDR && c[k].a == fn->slots[s].offset && k > hi) return false;
+    return true;
+}
+
+static bool sink_one(reuse_t & r)
+{
+    ir_func_t * fn = r.fn;
+    ir_ins_t * c = fn->code.items;
+    int n = fn->code.count, ns = fn->slots.count;
+    int * loads = (int *)calloc((size_t)ns + 1, sizeof(int)), * stores = (int *)calloc((size_t)ns + 1, sizeof(int));
+    int * load_at = (int *)calloc((size_t)ns + 1, sizeof(int)), * store_at = (int *)calloc((size_t)ns + 1, sizeof(int));
+    for (int i = 0; i + 1 < n; i++)
+    {
+        if (c[i].op != IR_LOCAL_ADDR || c[i].a >= 0) continue;
+        int s = slot_index(fn, c[i].a);
+        if (s < 0) continue;
+        bool whole = c[i].a == fn->slots[s].offset && fn->slots[s].size == 8 && c[i + 1].a == 8 && !(c[i + 1].b & LD_F32);
+        if (whole && c[i + 1].op == IR_LOAD) { loads[s]++; load_at[s] = i; }
+        else if (whole && c[i + 1].op == IR_STORE && i + 2 < n && c[i + 2].op == IR_POP) { stores[s]++; store_at[s] = i; }
+        else loads[s] = stores[s] = 99; // any other access
+    }
+    // loops (backward jumps): the innermost one around each store
+    int * label_pos = (int *)calloc((size_t)fn->label_count + 1, sizeof(int));
+    for (int i = 0; i < n; i++) if (c[i].op == IR_LABEL) label_pos[c[i].a] = i;
+    bool did = false;
+    for (int s = 0; s < ns && !did; s++)
+    {
+        int st = store_at[s], ld = load_at[s];
+        if (stores[s] != 1 || loads[s] < 1 || loads[s] > 8 || ld < st || r.escapes[s]) continue;
+        if (loads[s] > 1 && !remat_ok(r, s, st, label_pos)) continue;
+        if (loads[s] > 1)
+        {
+            int es = st - 1; // remat_ok checked the shape
+            for (int need = 1; ; es--) { int po, pu; stack_effect(c[es], &po, &pu); need += po - pu; if (!need) break; }
+            list_t<ir_ins_t> out = {};
+            for (int k = 0; k < n; k++)
+            {
+                if (k == es) { k = st + 2; continue; } // the expression, its store and pop
+                if (k + 1 < n && c[k].op == IR_LOCAL_ADDR && c[k].a == fn->slots[s].offset && c[k + 1].op == IR_LOAD)
+                {
+                    for (int j = es; j < st; j++) push(out, c[j]);
+                    k++;
+                    continue;
+                }
+                push(out, c[k]);
+            }
+            free(fn->code.items);
+            fn->code = out;
+            did = true;
+            break;
+        }
+        // the expression [es, st): pure, inlined bodies (markers) whole
+        int es = -1, open = 0;
+        for (int k = st - 1, need = 1; k >= 0; k--)
+        {
+            ir_op_t op = c[k].op;
+            if (op == IR_INLINE_END) { open++; continue; }
+            if (op == IR_INLINE_BEGIN) { if (--open < 0) break; continue; }
+            if (!is_pure(op)) break;
+            int pops, pushes;
+            stack_effect(c[k], &pops, &pushes);
+            need += pops - pushes;
+            if (need == 0) { es = k; break; }
+        }
+        while (es > 0 && open > 0 && c[es - 1].op == IR_INLINE_BEGIN) { es--; open--; } // the first inlined body's start
+        if (es < 0 || open != 0) continue;
+        bool mem, faults, ok = true;
+        expr_facts(r, es, st - 1, &mem, &faults);
+        for (int k = st + 3; k < ld && ok; k++)
+        {
+            ir_op_t op = c[k].op;
+            if (op == IR_LABEL || op == IR_JMP || op == IR_JZ || op == IR_JNZ || op == IR_JTABLE
+                || op == IR_RET || op == IR_RET_VOID) ok = false;
+            int w = writes_at(r, k);
+            if (w == -1) continue;
+            if ((w == -2 && faults) || expr_facts(r, es, st - 1, &mem, &faults, w)) ok = false;
+        }
+        if (!ok) continue;
+        list_t<ir_ins_t> out = {};
+        for (int k = 0; k < es; k++) push(out, c[k]);
+        for (int k = st + 3; k < ld; k++) push(out, c[k]);
+        for (int k = es; k < st; k++) push(out, c[k]);
+        for (int k = ld + 2; k < n; k++) push(out, c[k]);
+        free(fn->code.items);
+        fn->code = out;
+        did = true;
+    }
+    free(loads); free(stores); free(load_at); free(store_at); free(label_pos);
+    return did;
+}
+
+// ---- rotates ------------------------------------------------------------------
+//
+// (x >> n) | (x << (64 - n))                  -> ror64 x, n
+// ((x >> n) | (x << (32 - n))) & 0xffffffff   -> ror32 x, n   when x < 2^32
+// (either order of the shifts, x a local). x < 2^32 is known of a local whose
+// every store writes a value below 2^32: a constant, an unsigned load of at
+// most 4 bytes, `& k`, `>> 32+`, a ror32, or another such local (a fixpoint).
+static bool small_value(ir_func_t * fn, int v, bool * u32) // does the value ending at v fit in 32 bits?
+{
+    ir_ins_t * c = fn->code.items;
+    if (v < 0) return false;
+    ir_ins_t & e = c[v];
+    bool k_before = v > 0 && c[v - 1].op == IR_PUSH_INT;
+    uint64_t k = k_before ? (uint64_t)c[v - 1].a : 0;
+    switch (e.op)
+    {
+        case IR_PUSH_INT: return (uint64_t)e.a <= 0xffffffffull;
+        case IR_ROR32:    return true;
+        case IR_AND:      return k_before && k <= 0xffffffffull;
+        case IR_SHR:      return k_before && k >= 32 && k < 64;
+        case IR_LOAD:
+            if (e.a <= 4) return !(e.b & (LD_SIGNED | LD_F32));
+            if (e.a == 8 && v > 0 && c[v - 1].op == IR_LOCAL_ADDR && c[v - 1].a < 0)
+            {
+                int s = slot_index(fn, c[v - 1].a);
+                return s >= 0 && c[v - 1].a == fn->slots[s].offset && u32[s];
+            }
+            return false;
+        default: return false;
+    }
+}
+
+static void fuse_rotates(ir_func_t * fn)
+{
+    int n = fn->code.count, ns = fn->slots.count;
+    if (!ns || n < 9) return;
+    ir_ins_t * c = fn->code.items;
+    bool * u32 = (bool *)malloc((size_t)ns + 1);
+    for (int s = 0; s < ns; s++) u32[s] = fn->slots[s].size == 8;
+    for (bool changed = true; changed; )
+    {
+        changed = false;
+        for (int i = 0; i + 1 < n; i++)
+        {
+            if (c[i].op != IR_LOCAL_ADDR || c[i].a >= 0) continue;
+            int s = slot_index(fn, c[i].a);
+            if (s < 0 || !u32[s]) continue;
+            ir_ins_t & nx = c[i + 1];
+            bool whole = c[i].a == fn->slots[s].offset && nx.a == 8 && !(nx.b & LD_F32);
+            bool ok = whole && (nx.op == IR_LOAD || (nx.op == IR_ZERO && i + 2 < n && c[i + 2].op == IR_POP)
+                               || (nx.op == IR_STORE && small_value(fn, i - 1, u32)));
+            if (!ok) { u32[s] = false; changed = true; }
+        }
+    }
+    list_t<ir_ins_t> out = {};
+    for (int i = 0; i < n; i++)
+    {
+        //  local_addr x; load 8; push p; shr|shl; local_addr x; load 8; push q; shl|shr; or
+        ir_ins_t * w = c + i;
+        bool shape = i + 8 < n && w[0].op == IR_LOCAL_ADDR && w[1].op == IR_LOAD && w[1].a == 8
+                  && w[4].op == IR_LOCAL_ADDR && w[4].a == w[0].a && w[5].op == IR_LOAD && w[5].a == 8
+                  && w[2].op == IR_PUSH_INT && w[6].op == IR_PUSH_INT && w[8].op == IR_OR
+                  && ((w[3].op == IR_SHR && w[7].op == IR_SHL) || (w[3].op == IR_SHL && w[7].op == IR_SHR))
+                  && !((w[1].b | w[5].b) & LD_F32);
+        if (shape)
+        {
+            int64_t r = w[3].op == IR_SHR ? w[2].a : w[6].a, l = w[3].op == IR_SHR ? w[6].a : w[2].a;
+            int s = w[0].a < 0 ? slot_index(fn, w[0].a) : -1;
+            bool x32 = s >= 0 && w[0].a == fn->slots[s].offset && u32[s];
+            bool masked = i + 10 < n && w[9].op == IR_PUSH_INT && w[9].a == 0xffffffffll && w[10].op == IR_AND;
+            ir_op_t op = r > 0 && r < 64 && r + l == 64 ? IR_ROR64
+                       : r > 0 && r < 32 && r + l == 32 && x32 && masked ? IR_ROR32 : IR_NOP;
+            if (op != IR_NOP)
+            {
+                push(out, w[0]); push(out, w[1]);
+                ir_ins_t k = { IR_PUSH_INT, r, 0 }, ro = { op, 0, 0 };
+                push(out, k); push(out, ro);
+                i += op == IR_ROR32 ? 10 : 8; // ror32 leaves the high half zero: the mask goes too
+                continue;
+            }
+        }
+        push(out, c[i]);
+    }
+    free(fn->code.items);
+    fn->code = out;
+    free(u32);
+}
+
+// an inlined call stores its arguments last to first:
+//   <a> <b> local_addr y; store 8; pop; local_addr x; store 8; pop
+// becomes <a> local_addr x; store 8; pop; <b> local_addr y; store 8; pop
+// (b pure, not reading x): each store right after its value, as sink_one wants
+static void order_arg_stores(ir_func_t * fn)
+{
+    for (bool changed = true; changed; )
+    {
+        changed = false;
+        ir_ins_t * c = fn->code.items;
+        int n = fn->code.count;
+        for (int j = 1; j + 5 < n && !changed; j++)
+        {
+            ir_ins_t * w = c + j;
+            if (w[0].op != IR_LOCAL_ADDR || w[1].op != IR_STORE || w[1].a != 8 || w[2].op != IR_POP
+                || w[3].op != IR_LOCAL_ADDR || w[4].op != IR_STORE || w[4].a != 8 || w[5].op != IR_POP
+                || w[0].a >= 0 || w[3].a >= 0 || w[0].a == w[3].a) continue;
+            int bs = expr_start(fn, j - 1);
+            if (bs < 1) continue;
+            bool reads_x = false;
+            for (int k = bs; k < j; k++) reads_x |= c[k].op == IR_LOCAL_ADDR && slot_index(fn, c[k].a) == slot_index(fn, w[3].a);
+            if (reads_x) continue;
+            list_t<ir_ins_t> out = {};
+            for (int k = 0; k < bs; k++) push(out, c[k]);
+            for (int k = j + 3; k < j + 6; k++) push(out, c[k]);
+            for (int k = bs; k < j + 3; k++) push(out, c[k]);
+            for (int k = j + 6; k < n; k++) push(out, c[k]);
+            free(fn->code.items);
+            fn->code = out;
+            changed = true;
+        }
+    }
+}
+
+static void sink_temps(ir_func_t * fn)
+{
+    order_arg_stores(fn);
+    for (int round = 0; round < 256; round++)
+    {
+        reuse_t r = { fn, (bool *)calloc((size_t)fn->slots.count + fn->arg_words + 1, sizeof(bool)) };
+        for (int i = 0; i + 1 < fn->code.count; i++)
+        {
+            ir_op_t next = fn->code[i + 1].op;
+            int id = fn->code[i].op == IR_LOCAL_ADDR ? local_id(fn, fn->code[i].a) : -1;
+            if (id >= 0 && next != IR_LOAD && next != IR_STORE && next != IR_ZERO) r.escapes[id] = true;
+        }
+        bool did = sink_one(r);
+        free(r.escapes);
+        if (!did) break;
+    }
+}
+
 // every pass over one function. `evaluate`: also run calls with constant
 // arguments at compile time (needs every function it may reach to have its
 // final, dense label ids: not yet the case while inlining)
@@ -1450,6 +1739,8 @@ static void optimize_function(ir_t * ir, ir_func_t * fn, bool evaluate)
         if (fn->code.count == before) break;
     }
     drop_dead_zeroing(ir, fn);
+    fuse_rotates(fn);
+    sink_temps(fn);
     reuse_values(fn);
     if (drop_dead_stores(fn)) cleanup_function(ir, fn);
     compact_frame(fn);

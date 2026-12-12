@@ -26,9 +26,11 @@ measure()
         /usr/bin/time -f "%M" -o $out/rss.txt "$1" > $out/result.txt
         t1=$(date +%s%N)
         t=$(( (t1 - t0) / 1000000 ))
+        [ $t -lt 0 ] && continue  # the clock stepped back (wsl): drop the sample
         [ -z "$best" ] || [ $t -lt $best ] && best=$t
         rss=$(cat $out/rss.txt)
     done
+    [ -z "$best" ] && best=0
     printf "%d.%03d %s" $((best / 1000)) $((best % 1000)) "$rss"
 }
 
